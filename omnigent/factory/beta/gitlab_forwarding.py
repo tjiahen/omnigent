@@ -1,7 +1,8 @@
 """Deterministic GitLab webhook forwarding into Factory tickets.
 
 Events are mapped by rule, never by a model: hard rules first (confidential
-issues skipped, the bot's own notes and labels ignored), then the link's event
+issues skipped, the bot's own notes and labels ignored, a bot-opened MR
+tracked without forwarding), then the link's event
 toggles, then the owner's optional CEL filter. A delivery that would forward
 to the Lead is refused, audited and before anything is saved, while the Lead
 cannot take input, so GitLab's webhook retry redelivers it instead of the
@@ -291,24 +292,38 @@ def handle_delivery(
         record(store, project.id, "delivery_skipped", binding_id=binding_id, reason="confidential")
         return {"object": "gitlab_delivery", "status": "skipped", "reason": "confidential"}
     bot = binding.get("bot_username")
-    if bot and event["author"] == bot and event["kind"] != "pipeline":
+    # A bot-opened MR is tracked, not forwarded: the mapping must exist so
+    # later pipeline events match, but it is not a person asking for work.
+    tracking_only = bool(
+        bot
+        and event["author"] == bot
+        and event["kind"] == "merge_request"
+        and event["action"] in ("open", "reopen")
+    )
+    if bot and event["author"] == bot and event["kind"] != "pipeline" and not tracking_only:
         return {"object": "gitlab_delivery", "status": "ignored", "reason": "bot event"}
 
     mapped = _mapped_ticket(store, project.id, binding, event)
     event["tracked"] = mapped is not None
     if event["kind"] == "pipeline" and not event["tracked"]:
         return {"object": "gitlab_delivery", "status": "ignored", "reason": "untracked MR"}
+    if tracking_only and event["tracked"]:
+        return {"object": "gitlab_delivery", "status": "ignored", "reason": "already tracked"}
 
-    policy = {**DEFAULT_POLICY, **(binding.get("policy") or {})}
-    if not _toggle_allows(policy, event):
-        return {"object": "gitlab_delivery", "status": "ignored", "reason": "toggle off"}
-    expression = binding.get("cel_filter")
-    if expression and not _cel_allows(expression, {key: event[key] for key in _sample_event()}):
-        return {"object": "gitlab_delivery", "status": "ignored", "reason": "CEL filter"}
+    if not tracking_only:
+        policy = {**DEFAULT_POLICY, **(binding.get("policy") or {})}
+        if not _toggle_allows(policy, event):
+            return {"object": "gitlab_delivery", "status": "ignored", "reason": "toggle off"}
+        expression = binding.get("cel_filter")
+        if expression and not _cel_allows(
+            expression, {key: event[key] for key in _sample_event()}
+        ):
+            return {"object": "gitlab_delivery", "status": "ignored", "reason": "CEL filter"}
 
     # Refuse before saving anything while the Lead cannot take input, so
-    # GitLab's retry redelivers instead of the event being lost.
-    if not lead_available(factory, project):
+    # GitLab's retry redelivers instead of the event being lost. Tracking a
+    # bot MR forwards nothing, so it never waits on the Lead.
+    if not tracking_only and not lead_available(factory, project):
         record(
             store,
             project.id,
@@ -371,12 +386,14 @@ def handle_delivery(
         event_action=event["action"],
         ticket_id=ticket_id,
         created=created,
+        tracking_only=tracking_only,
     )
     return {
         "object": "gitlab_delivery",
         "status": "processed",
         "ticket_id": ticket_id,
         "created": created,
+        "tracking_only": tracking_only,
     }
 
 

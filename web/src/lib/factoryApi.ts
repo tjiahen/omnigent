@@ -661,6 +661,7 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  gitlabLinks: (projectId: string) => ["factory", projectId, "gitlab-links"] as const,
   connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -716,6 +717,42 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+/** Per-link GitLab event toggles; the server owns the defaults. */
+export interface GitLabPolicy {
+  issue_opened: boolean;
+  mr_lifecycle: boolean;
+  mr_updates: boolean;
+  pipeline_failed: boolean;
+  notes: boolean;
+}
+
+/** One GitLab project link; policy and webhook fields are present only for the owner. */
+export interface GitLabLink {
+  id: string;
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path: string | null;
+  state: "starting" | "active" | "needs_repair";
+  linked_at: number | null;
+  last_delivery_at: number | null;
+  linked_by?: string | null;
+  bot_username?: string | null;
+  policy?: GitLabPolicy;
+  cel_filter?: string | null;
+  webhook_path?: string;
+  triggers?: string[];
+  /** Present once, on link and repair responses only. */
+  webhook_secret?: string;
+}
+
+export interface GitLabLinkInput {
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path?: string;
+  bot_username?: string;
+  allow_private_instance?: boolean;
 }
 
 export interface ProjectConnections {
@@ -1009,6 +1046,53 @@ export function unlinkSlackChannel(
   linkId: string,
 ): Promise<{ id: string; deleted: boolean }> {
   return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
+    method: "DELETE",
+  });
+}
+
+/** One page of GitLab links; policy and webhook fields are returned only to the owner. */
+export function listGitLabLinks(
+  projectId: string,
+  after: string | null = null,
+): Promise<Page<GitLabLink>> {
+  return request(projectPath(projectId, `/gitlab/links${query({ after, limit: PAGE })}`));
+}
+
+/** Link a GitLab project (owner only); the response carries the webhook secret once. */
+export function linkGitLabProject(projectId: string, link: GitLabLinkInput): Promise<GitLabLink> {
+  return send(projectPath(projectId, "/gitlab/links"), "POST", link, true);
+}
+
+/** Re-issue a GitLab link's webhook secret without unlinking (owner only). */
+export function repairGitLabLink(projectId: string, linkId: string): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Set a GitLab link's event toggles and CEL filter (owner only); invalid CEL is refused. */
+export function setGitLabPolicy(
+  projectId: string,
+  linkId: string,
+  change: { policy?: Partial<GitLabPolicy>; cel_filter?: string },
+): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/policy`),
+    "PATCH",
+    change,
+    true,
+  );
+}
+
+/** Unlink a GitLab project from a Factory project (owner only). */
+export function unlinkGitLabProject(
+  projectId: string,
+  linkId: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request(projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}`), {
     method: "DELETE",
   });
 }

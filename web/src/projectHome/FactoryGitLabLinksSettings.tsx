@@ -1,0 +1,510 @@
+import { useId, useState, type KeyboardEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
+import { getApiBasePath } from "@/lib/basePath";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import {
+  factoryKeys,
+  getFactoryOptInSettings,
+  linkGitLabProject,
+  listGitLabLinks,
+  repairGitLabLink,
+  setGitLabPolicy,
+  unlinkGitLabProject,
+  writeErrorMessage,
+  type GitLabLink,
+  type GitLabLinkInput,
+  type GitLabPolicy,
+} from "@/lib/factoryApi";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { ApiError } from "@/lib/sessionsApi";
+import { useFactoryFeature } from "./useFactoryProject";
+
+const POLICY_TOGGLES: { key: keyof GitLabPolicy; label: string }[] = [
+  { key: "issue_opened", label: "Issue opened" },
+  { key: "mr_lifecycle", label: "Merge request opened, merged or closed" },
+  { key: "mr_updates", label: "Every merge request update" },
+  { key: "pipeline_failed", label: "Pipeline failed (tracked merge requests)" },
+  { key: "notes", label: "Notes and mentions" },
+];
+
+const STATE_LABELS = {
+  starting: "Starting",
+  active: "Active",
+  needs_repair: "Needs repair",
+} as const;
+
+/** Mount GitLab-link requests only while Factory is available to this project reader. */
+export function FactoryGitLabLinksSettings({
+  projectId,
+  canManage,
+}: {
+  projectId: string;
+  canManage: boolean;
+}) {
+  const info = useServerInfo();
+  const sharedFactoryOn = useFactoryFeature();
+  const featureOn = canManage ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
+  return featureOn ? (
+    <ProjectGitLabLinksSettings projectId={projectId} canManage={canManage} />
+  ) : null;
+}
+
+function ProjectGitLabLinksSettings({
+  projectId,
+  canManage,
+}: {
+  projectId: string;
+  canManage: boolean;
+}) {
+  const settings = useQuery({
+    queryKey: factoryKeys.optIn(projectId),
+    queryFn: () => getFactoryOptInSettings(projectId),
+    retry: false,
+  });
+  if (settings.isPending) {
+    return (
+      <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
+        <Spinner className="size-4" aria-hidden="true" /> Loading GitLab settings…
+      </div>
+    );
+  }
+  if (settings.isError && settings.data === undefined) {
+    return (
+      <div className="flex flex-col items-start gap-2 text-sm">
+        <p role="alert">Couldn’t load GitLab settings.</p>
+        <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  if (settings.data?.enabled !== true || settings.data.beta_available !== true) {
+    return (
+      <p role="status">
+        GitLab {canManage ? "project management is" : "projects are"} unavailable for this project.
+      </p>
+    );
+  }
+  return <EnabledGitLabLinksSettings projectId={projectId} canManage={canManage} />;
+}
+
+function EnabledGitLabLinksSettings({
+  projectId,
+  canManage,
+}: {
+  projectId: string;
+  canManage: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const linksKey = factoryKeys.gitlabLinks(projectId);
+  const titleId = useId();
+  const [draft, setDraft] = useState({
+    instance_url: "",
+    gitlab_project_id: "",
+    project_path: "",
+    bot_username: "",
+    allow_private_instance: false,
+  });
+  // The secret is shown once, from the link/repair response that issued it.
+  const [issued, setIssued] = useState<GitLabLink | null>(null);
+  const links = useQuery({
+    queryKey: linksKey,
+    queryFn: () => listGitLabLinks(projectId),
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchInterval: (query) =>
+      query.state.data?.data.some((link) => link.state === "starting") ? 15000 : false,
+  });
+  const refresh = () => queryClient.invalidateQueries({ queryKey: linksKey });
+  const link = useMutation({
+    mutationFn: (submitted: GitLabLinkInput) => linkGitLabProject(projectId, submitted),
+    onSuccess: async (created) => {
+      setIssued(created.webhook_secret ? created : null);
+      await refresh();
+      setDraft({
+        instance_url: "",
+        gitlab_project_id: "",
+        project_path: "",
+        bot_username: "",
+        allow_private_instance: false,
+      });
+    },
+  });
+  const repair = useMutation({
+    mutationFn: (linkId: string) => repairGitLabLink(projectId, linkId),
+    onSuccess: async (repaired) => {
+      setIssued(repaired);
+      await refresh();
+    },
+  });
+  const unlink = useMutation({
+    mutationFn: async (linkId: string) => {
+      try {
+        return await unlinkGitLabProject(projectId, linkId);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) return;
+        throw error;
+      }
+    },
+    onSettled: refresh,
+  });
+  const currentLinks = links.data?.data ?? [];
+  const projectNumber = Number(draft.gitlab_project_id);
+  const canSubmit =
+    draft.instance_url.trim() !== "" &&
+    Number.isInteger(projectNumber) &&
+    projectNumber > 0 &&
+    !link.isPending;
+  const submit = () => {
+    if (!canSubmit) return;
+    link.mutate({
+      instance_url: draft.instance_url.trim(),
+      gitlab_project_id: projectNumber,
+      ...(draft.project_path.trim() ? { project_path: draft.project_path.trim() } : {}),
+      ...(draft.bot_username.trim() ? { bot_username: draft.bot_username.trim() } : {}),
+      ...(draft.allow_private_instance ? { allow_private_instance: true } : {}),
+    });
+  };
+  const submitOnEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter" || isImeCompositionKeyEvent(event)) return;
+    event.preventDefault();
+    submit();
+  };
+
+  if (canManage && links.error instanceof ApiError && links.error.status === 404) return null;
+
+  return (
+    <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>
+      <div>
+        <h3 id={titleId} className="flex items-center gap-2 font-medium text-ui">
+          GitLab projects <Badge variant="outline">Beta</Badge>
+        </h3>
+        <p className="text-muted-foreground text-sm">
+          {canManage
+            ? "Link GitLab projects whose issues, merge requests and pipelines should reach this project. A GitLab project can belong to only one project. Changes save immediately."
+            : "GitLab projects linked to this project send their events to its Lead. Your project role has read-only access to these connection details."}
+        </p>
+      </div>
+
+      {issued?.webhook_secret && (
+        <WebhookSetupNotice projectId={projectId} link={issued} onDismiss={() => setIssued(null)} />
+      )}
+
+      {links.isPending ? (
+        <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
+          <Spinner className="size-4" /> Loading linked GitLab projects…
+        </div>
+      ) : links.isError && links.data === undefined ? (
+        <div className="flex flex-col items-start gap-2">
+          <p role="alert" className="text-destructive text-sm">
+            {writeErrorMessage(links.error)}
+          </p>
+          <Button type="button" size="sm" variant="outline" onClick={() => void links.refetch()}>
+            Try again
+          </Button>
+        </div>
+      ) : currentLinks.length === 0 ? (
+        <p className="text-muted-foreground text-sm">No GitLab projects linked.</p>
+      ) : (
+        <ul className="flex flex-col gap-2" aria-label="Linked GitLab projects">
+          {currentLinks.map((current) => (
+            <GitLabLinkRow
+              key={current.id}
+              projectId={projectId}
+              link={current}
+              canManage={canManage}
+              busy={repair.isPending || unlink.isPending}
+              onRepair={() => repair.mutate(current.id)}
+              onUnlink={() => unlink.mutate(current.id)}
+            />
+          ))}
+        </ul>
+      )}
+      {canManage && repair.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(repair.error)}
+        </p>
+      )}
+      {canManage && unlink.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(unlink.error)}
+        </p>
+      )}
+
+      {canManage && (
+        <>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-sm">
+              <span>Instance URL</span>
+              <Input
+                value={draft.instance_url}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, instance_url: event.target.value }))
+                }
+                placeholder="https://gitlab.example.com"
+                maxLength={300}
+                onKeyDown={submitOnEnter}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span>GitLab project ID</span>
+              <Input
+                value={draft.gitlab_project_id}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, gitlab_project_id: event.target.value }))
+                }
+                placeholder="42"
+                inputMode="numeric"
+                maxLength={20}
+                onKeyDown={submitOnEnter}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span>Project path (optional)</span>
+              <Input
+                value={draft.project_path}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, project_path: event.target.value }))
+                }
+                placeholder="group/project"
+                maxLength={300}
+                onKeyDown={submitOnEnter}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span>Bot username (optional)</span>
+              <Input
+                value={draft.bot_username}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, bot_username: event.target.value }))
+                }
+                placeholder="factory-bot"
+                maxLength={100}
+                onKeyDown={submitOnEnter}
+              />
+            </label>
+            <label className="flex items-center gap-2 text-sm sm:col-span-2">
+              <Checkbox
+                checked={draft.allow_private_instance}
+                onCheckedChange={(checked) =>
+                  setDraft((current) => ({
+                    ...current,
+                    allow_private_instance: checked === true,
+                  }))
+                }
+              />
+              <span>Allow a private or self-hosted instance on a local network</span>
+            </label>
+          </div>
+          {link.isError && (
+            <p role="alert" className="text-destructive text-sm">
+              {writeErrorMessage(link.error)}
+            </p>
+          )}
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!canSubmit}
+              loading={link.isPending}
+              onClick={submit}
+            >
+              Connect GitLab project
+            </Button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+/** The paste-into-GitLab steps, with the secret that is shown only once. */
+function WebhookSetupNotice({
+  projectId,
+  link,
+  onDismiss,
+}: {
+  projectId: string;
+  link: GitLabLink;
+  onDismiss: () => void;
+}) {
+  const path = (
+    link.webhook_path ?? `/v1/projects/{project_id}/gitlab/webhooks/${link.id}`
+  ).replace("{project_id}", encodeURIComponent(projectId));
+  const receiverUrl = `${window.location.origin}${getApiBasePath()}${path}`;
+  return (
+    <div className="flex flex-col gap-2 rounded-md border px-3 py-2 text-sm" role="note">
+      <p className="font-medium">Finish setup in GitLab</p>
+      <p className="text-muted-foreground">
+        In the GitLab project, open Settings → Webhooks and add a webhook with this URL and secret,
+        ticking the issue, merge request and pipeline triggers. Send a test delivery; the link turns
+        Active when it arrives. The secret is shown only once.
+      </p>
+      <label className="flex flex-col gap-1">
+        <span>Webhook URL</span>
+        <Input readOnly value={receiverUrl} onFocus={(event) => event.target.select()} />
+      </label>
+      <label className="flex flex-col gap-1">
+        <span>Webhook secret</span>
+        <Input
+          readOnly
+          value={link.webhook_secret ?? ""}
+          onFocus={(event) => event.target.select()}
+        />
+      </label>
+      <div>
+        <Button type="button" size="sm" variant="outline" onClick={onDismiss}>
+          Done
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function GitLabLinkRow({
+  projectId,
+  link,
+  canManage,
+  busy,
+  onRepair,
+  onUnlink,
+}: {
+  projectId: string;
+  link: GitLabLink;
+  canManage: boolean;
+  busy: boolean;
+  onRepair: () => void;
+  onUnlink: () => void;
+}) {
+  const name = link.project_path ?? `Project ${link.gitlab_project_id}`;
+  return (
+    <li className="flex flex-col gap-2 rounded-md border px-3 py-2">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0 text-sm">
+          <p className="truncate font-medium">{name}</p>
+          <p className="truncate text-muted-foreground">
+            {link.instance_url} · project {link.gitlab_project_id}
+          </p>
+          <p className="text-muted-foreground text-xs">
+            {link.state === "starting"
+              ? "Waiting for the first verified delivery from GitLab."
+              : link.last_delivery_at
+                ? `Last delivery ${new Date(link.last_delivery_at * 1000).toLocaleString()}`
+                : "No deliveries yet."}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline">{STATE_LABELS[link.state]}</Badge>
+          {canManage && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={onRepair}
+              aria-label={`Repair ${name}`}
+            >
+              Repair
+            </Button>
+          )}
+          {canManage && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={onUnlink}
+              aria-label={`Unlink ${name}`}
+            >
+              Unlink
+            </Button>
+          )}
+        </div>
+      </div>
+      {canManage && link.policy && (
+        <GitLabPolicyEditor projectId={projectId} link={link} name={name} />
+      )}
+    </li>
+  );
+}
+
+/** Event toggles and the CEL filter; the server validates and refuses bad CEL. */
+function GitLabPolicyEditor({
+  projectId,
+  link,
+  name,
+}: {
+  projectId: string;
+  link: GitLabLink;
+  name: string;
+}) {
+  const queryClient = useQueryClient();
+  const [policy, setPolicy] = useState<GitLabPolicy>(link.policy as GitLabPolicy);
+  const [celFilter, setCelFilter] = useState(link.cel_filter ?? "");
+  const save = useMutation({
+    mutationFn: () => setGitLabPolicy(projectId, link.id, { policy, cel_filter: celFilter }),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) }),
+  });
+  const dirty =
+    JSON.stringify(policy) !== JSON.stringify(link.policy) || celFilter !== (link.cel_filter ?? "");
+  return (
+    <div className="flex flex-col gap-2 border-t pt-2 text-sm">
+      <p className="font-medium">Events</p>
+      <div className="grid gap-1 sm:grid-cols-2">
+        {POLICY_TOGGLES.map(({ key, label }) => (
+          <label key={key} className="flex items-center gap-2">
+            <Checkbox
+              checked={policy[key]}
+              onCheckedChange={(checked) =>
+                setPolicy((current) => ({ ...current, [key]: checked === true }))
+              }
+              aria-label={`${label} for ${name}`}
+            />
+            <span>{label}</span>
+          </label>
+        ))}
+      </div>
+      <label className="flex flex-col gap-1">
+        <span>CEL filter (optional)</span>
+        <Textarea
+          value={celFilter}
+          onChange={(event) => setCelFilter(event.target.value)}
+          placeholder={'"factory" in event.labels'}
+          maxLength={4096}
+          rows={2}
+          aria-label={`CEL filter for ${name}`}
+        />
+        <span className="text-muted-foreground text-xs">
+          Narrows which events come in, on top of the toggles. Confidential issues and the bot’s own
+          notes are always skipped.
+        </span>
+      </label>
+      {save.isError && (
+        <p role="alert" className="text-destructive">
+          {writeErrorMessage(save.error)}
+        </p>
+      )}
+      <div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={!dirty}
+          loading={save.isPending}
+          onClick={() => save.mutate()}
+          aria-label={`Save events for ${name}`}
+        >
+          Save events
+        </Button>
+      </div>
+    </div>
+  );
+}

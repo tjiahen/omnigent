@@ -175,7 +175,7 @@ async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
-    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
 
     untracked = await _deliver(client, project, binding, _pipeline(99))
@@ -195,15 +195,34 @@ async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
             "draft": False,
         },
     }
-    # The bot opening its MR is a bot event; a person opening one tracks it.
-    assert (await _deliver(client, project, binding, mr)).json()["status"] == "ignored"
-    mr["user"] = {"username": "dev"}
+    # The bot opening its MR tracks it without forwarding, so the red
+    # pipeline below matches; a second bot-open delivery adds nothing.
     created = await _deliver(client, project, binding, mr)
     assert created.json()["created"] is True
+    assert created.json()["tracking_only"] is True
+    again = await _deliver(client, project, binding, mr)
+    assert again.json()["status"] == "ignored"
+
+    # Bot notes stay ignored even on the tracked MR.
+    bot_note = await _deliver(
+        client,
+        project,
+        binding,
+        {
+            "object_kind": "note",
+            "user": {"username": "factory-bot"},
+            "project": {"id": 42},
+            "object_attributes": {"note": "working on it", "noteable_type": "MergeRequest"},
+        },
+    )
+    assert bot_note.json()["status"] == "ignored"
 
     red = await _deliver(client, project, binding, _pipeline(9))
     assert red.json()["status"] == "processed"
     assert red.json()["ticket_id"] == created.json()["ticket_id"]
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert [ticket.latest_update for ticket in items] == ["CI red"]
 
 
 @pytest.mark.asyncio
