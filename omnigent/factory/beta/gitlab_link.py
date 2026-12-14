@@ -1,0 +1,528 @@
+"""Linking a Factory project to GitLab projects.
+
+Each link is a ``gitlab_binding`` document under the project, keyed by its own
+id, that names one GitLab project on one instance. Each GitLab project is
+claimed once per workspace by a ``gitlab_project`` document written and
+deleted in the same transaction as its link, mirroring Slack channel links.
+Project readers see sanitized link metadata. Only the owner can change links,
+read their audit, or see the webhook secret, because linked projects reach
+agents using the owner's authority. No GitLab token is stored in PR 1:
+inbound is a webhook the owner configures in GitLab with the secret shown
+here, verified by its first delivery, which flips the link to active.
+"""
+
+# No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
+import asyncio
+import contextlib
+import ipaddress
+import json
+import logging
+import secrets
+import time
+import uuid
+from typing import Any
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.gitlab_forwarding import (
+    AUDIT_STREAM,
+    DEFAULT_POLICY,
+    claim_key,
+    handle_delivery,
+    record,
+    validate_cel_filter,
+    verify_delivery,
+)
+from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.store import (
+    DAY_RANGE_MAX,
+    PAGE_MAX,
+    BetaClaimTakenError,
+    Page,
+    SqlAlchemyBetaFactoryStore,
+    day_of,
+)
+from omnigent.factory.mentions import person_display_name
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.ticket_store import parse_id
+from omnigent.server.auth import LEVEL_READ
+
+_logger = logging.getLogger(__name__)
+
+BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
+LINK_LOOKUP_LIMIT = 100
+WEBHOOK_BODY_MAX = 1_000_000
+
+
+class GitLabLinkBody(BaseModel):
+    """The GitLab project to link the Factory project to."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    instance_url: str = Field(max_length=300, description="e.g. https://gitlab.example.com")
+    gitlab_project_id: int = Field(gt=0, description="The GitLab project's numeric id.")
+    project_path: str | None = Field(default=None, max_length=300)
+    bot_username: str | None = Field(default=None, max_length=100)
+    allow_private_instance: bool = False
+
+
+class GitLabPolicyBody(BaseModel):
+    """Event toggles and the optional CEL filter for one link."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    policy: dict[str, bool] | None = None
+    cel_filter: str | None = Field(default=None, max_length=4096)
+
+
+def _invalid(message: str) -> OmnigentError:
+    return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
+
+
+def _cleaned(body: GitLabLinkBody) -> str:
+    """The instance URL as stored, refusing unsafe targets.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a non-HTTPS or private target
+        the owner did not explicitly allow.
+    """
+    parsed = urlparse(body.instance_url.strip())
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise _invalid("Give the GitLab instance URL, like https://gitlab.example.com")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise _invalid("The instance URL must not carry credentials, a query or a fragment")
+    host = parsed.hostname
+    private = host in ("localhost",) or host.endswith(".local")
+    with contextlib.suppress(ValueError):
+        private = private or not ipaddress.ip_address(host).is_global
+    if private and not body.allow_private_instance:
+        raise _invalid(
+            "That instance looks private; allow a private instance explicitly to link it"
+        )
+    if parsed.scheme != "https" and not private:
+        raise _invalid("The instance URL must use https")
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+
+
+def _link_json(binding_id: str, payload: dict[str, Any], *, owner: bool) -> dict[str, Any]:
+    result = {
+        "object": "project.gitlab_link",
+        "id": binding_id,
+        "instance_url": payload.get("instance_url"),
+        "gitlab_project_id": payload.get("gitlab_project_id"),
+        "project_path": payload.get("project_path"),
+        "state": payload.get("state", "starting"),
+        "linked_at": payload.get("linked_at"),
+        "last_delivery_at": payload.get("last_delivery_at"),
+    }
+    if owner:
+        result.update(
+            linked_by=payload.get("linked_by"),
+            bot_username=payload.get("bot_username"),
+            policy={**DEFAULT_POLICY, **(payload.get("policy") or {})},
+            cel_filter=payload.get("cel_filter"),
+            webhook_path=(f"/v1/projects/{{project_id}}/gitlab/webhooks/{binding_id}"),
+            triggers=["issue", "merge_request", "pipeline"],
+        )
+    return result
+
+
+def list_links(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    *,
+    after: str | None = None,
+    limit: int = 50,
+    owner: bool = False,
+) -> Page[dict[str, Any]]:
+    """One page of the project's GitLab links, in id order."""
+    page = store.list_docs(project_id, BINDING_KIND, after=after, limit=limit)
+    return Page(
+        [
+            _link_json(doc.key, doc.payload, owner=owner)
+            for doc in page.items
+            if doc.payload["v"] == 1
+        ],
+        page.next_cursor,
+    )
+
+
+def _link_for(
+    store: SqlAlchemyBetaFactoryStore, project_id: str, key: str
+) -> dict[str, Any] | None:
+    page = list_links(store, project_id, limit=LINK_LOOKUP_LIMIT, owner=True)
+    if page.next_cursor is not None:
+        raise OmnigentError(
+            "This project has more GitLab links than a lookup can read",
+            code=ErrorCode.CONFLICT,
+        )
+    return next(
+        (
+            found
+            for found in page.items
+            if claim_key(found["instance_url"], found["gitlab_project_id"]) == key
+        ),
+        None,
+    )
+
+
+def _claim_conflict_message(
+    factory: FactoryRuntime, holder_project_id: str | None, actor: str | None
+) -> tuple[str, dict[str, Any] | None]:
+    """Name the holding project only to a caller who can open it, as Slack does."""
+    fallback = (
+        "That GitLab project is linked to another project. A GitLab project "
+        "belongs to one Factory project, so unlink it there first."
+    )
+    if holder_project_id is None:
+        return fallback, None
+    holder = factory.project(holder_project_id, refresh_gate=False)
+    if holder is None:
+        return fallback, None
+    if holder.user_id == actor:
+        return (
+            f"That GitLab project is linked to your project {holder.name}. "
+            "Open its GitLab settings and unlink it there first."
+        ), None
+    if not holder.user_id:
+        return fallback, None
+    level = (
+        factory.access_provider.level(holder, actor)
+        if factory.enabled_for(holder.user_id)
+        else None
+    )
+    if level is None or level < LEVEL_READ:
+        return fallback, None
+    owner_name = person_display_name(holder.user_id)
+    return (
+        f"That GitLab project is linked to {holder.name}, owned by {owner_name}. "
+        f"Ask {owner_name} to unlink it first."
+    ), {"holder_project": {"id": holder.id, "name": holder.name}}
+
+
+def _claim_link(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    body: GitLabLinkBody,
+    instance_url: str,
+    *,
+    actor: str | None,
+    factory: FactoryRuntime,
+) -> dict[str, Any]:
+    """Link and claim the GitLab project; an existing link to it is returned."""
+    key = claim_key(instance_url, body.gitlab_project_id)
+    existing = _link_for(store, project_id, key)
+    if existing is not None:
+        return existing
+    binding_id = uuid.uuid4().hex
+    secret = secrets.token_urlsafe(32)
+    payload = {
+        "v": 1,
+        "claim_key": key,
+        "instance_url": instance_url,
+        "gitlab_project_id": body.gitlab_project_id,
+        "project_path": (body.project_path or "").strip() or None,
+        "bot_username": (body.bot_username or "").strip() or None,
+        "secret": secret,
+        "state": "starting",
+        "policy": dict(DEFAULT_POLICY),
+        "cel_filter": None,
+        "linked_by": actor,
+        "linked_at": int(time.time()),
+        "last_delivery_at": None,
+    }
+    try:
+        claimed = store.put_with_claim(
+            project_id, BINDING_KIND, binding_id, payload, claim_kind=CLAIM_KIND
+        )
+    except BetaClaimTakenError as error:
+        existing = _link_for(store, project_id, key)
+        if existing is not None:
+            return existing
+        message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
+        raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
+    if claimed is None:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    record(
+        store,
+        project_id,
+        "linked",
+        actor=actor,
+        binding_id=binding_id,
+        gitlab_project_id=body.gitlab_project_id,
+        took_over=claimed.took_over,
+    )
+    result = _link_json(binding_id, payload, owner=True)
+    # Shown once, to the owner, so it can be pasted into GitLab's webhook form.
+    result["webhook_secret"] = secret
+    return result
+
+
+def _binding(
+    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
+) -> dict[str, Any]:
+    key = parse_id(binding_id)
+    doc = store.get_doc(project_id, BINDING_KIND, key) if key else None
+    if doc is None or doc.payload.get("v") != 1:
+        raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
+    return doc.payload
+
+
+def _update(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    binding_id: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    if not store.update_claim_metadata(
+        project_id, BINDING_KIND, binding_id, metadata, claim_kind=CLAIM_KIND
+    ):
+        raise OmnigentError("The GitLab link changed; retry", code=ErrorCode.CONFLICT)
+    return _binding(store, project_id, binding_id)
+
+
+def add_routes(router: APIRouter, gate: BetaGate) -> None:
+    """GitLab link routes; writes under this path remain owner-only."""
+    reader = Depends(gate.project())
+    owner = Depends(gate.project(owner_only=True))
+    base = "/v1/projects/{project_id}/gitlab"
+
+    def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
+        return request.app.state.factory.beta
+
+    @router.get(base + "/links")
+    async def get_gitlab_links(
+        request: Request,
+        caller: BetaCaller = reader,
+        after: str | None = Query(None, max_length=64),
+        limit: int = Query(50, ge=1, le=PAGE_MAX),
+    ) -> dict[str, Any]:
+        """One page of the GitLab projects the project is linked to."""
+        page = await asyncio.to_thread(
+            list_links,
+            beta(request),
+            caller.project.id,
+            after=after,
+            limit=limit,
+            owner=caller.is_owner,
+        )
+        return {"object": "list", "data": page.items, "next_cursor": page.next_cursor}
+
+    @router.post(base + "/links")
+    async def link_gitlab_project(
+        request: Request, body: GitLabLinkBody, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Link the project to a GitLab project, in starting state.
+
+        The response carries the webhook secret once: paste the webhook path
+        and secret into GitLab (Settings, Webhooks) with the issue, merge
+        request and pipeline triggers. A verified test delivery activates
+        the link. A GitLab project another Factory project holds is 409.
+        """
+        instance_url = _cleaned(body)
+        return await asyncio.to_thread(
+            _claim_link,
+            beta(request),
+            caller.project.id,
+            body,
+            instance_url,
+            actor=caller.user_id,
+            factory=request.app.state.factory,
+        )
+
+    @router.delete(base + "/links/{binding_id}")
+    async def unlink_gitlab_project(
+        request: Request, binding_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Remove a link, freeing its GitLab project for another project."""
+        key = parse_id(binding_id)
+        if key is None:
+            raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
+        store = beta(request)
+        removed = await asyncio.to_thread(
+            store.delete_with_claim,
+            caller.project.id,
+            BINDING_KIND,
+            key,
+            claim_kind=CLAIM_KIND,
+        )
+        if removed is None:
+            raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
+        record(store, caller.project.id, "unlinked", actor=caller.user_id, binding_id=key)
+        return {"object": "project.gitlab_link", "id": key, "deleted": True}
+
+    @router.post(base + "/links/{binding_id}/repair")
+    async def repair_gitlab_link(
+        request: Request, binding_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Re-issue the webhook secret without unlinking; back to starting."""
+        store = beta(request)
+        secret = secrets.token_urlsafe(32)
+
+        def repair() -> dict[str, Any]:
+            _binding(store, caller.project.id, binding_id)
+            payload = _update(
+                store,
+                caller.project.id,
+                binding_id,
+                {"secret": secret, "state": "starting"},
+            )
+            record(
+                store,
+                caller.project.id,
+                "repaired",
+                actor=caller.user_id,
+                binding_id=binding_id,
+            )
+            result = _link_json(binding_id, payload, owner=True)
+            result["webhook_secret"] = secret
+            return result
+
+        return await asyncio.to_thread(repair)
+
+    @router.patch(base + "/links/{binding_id}/policy")
+    async def set_gitlab_policy(
+        request: Request,
+        binding_id: str,
+        body: GitLabPolicyBody,
+        caller: BetaCaller = owner,
+    ) -> dict[str, Any]:
+        """Set the link's event toggles and CEL filter; invalid CEL is refused."""
+        if body.policy is not None and set(body.policy) - set(DEFAULT_POLICY):
+            raise _invalid("Unknown event toggle; use " + ", ".join(sorted(DEFAULT_POLICY)))
+        if body.cel_filter:
+            error = validate_cel_filter(body.cel_filter)
+            if error:
+                raise _invalid(error)
+        store = beta(request)
+
+        def change() -> dict[str, Any]:
+            payload = _binding(store, caller.project.id, binding_id)
+            metadata: dict[str, Any] = {}
+            if body.policy is not None:
+                metadata["policy"] = {
+                    **DEFAULT_POLICY,
+                    **(payload.get("policy") or {}),
+                    **body.policy,
+                }
+            if body.cel_filter is not None:
+                metadata["cel_filter"] = body.cel_filter or None
+            if metadata:
+                payload = _update(store, caller.project.id, binding_id, metadata)
+                record(
+                    store,
+                    caller.project.id,
+                    "policy_changed",
+                    actor=caller.user_id,
+                    binding_id=binding_id,
+                )
+            return _link_json(binding_id, payload, owner=True)
+
+        return await asyncio.to_thread(change)
+
+    @router.get(base + "/audit")
+    async def get_gitlab_link_audit(
+        request: Request,
+        caller: BetaCaller = owner,
+        days: int = Query(30, ge=1, le=DAY_RANGE_MAX),
+        after: str | None = Query(None, max_length=64),
+        limit: int = Query(50, ge=1, le=PAGE_MAX),
+    ) -> dict[str, Any]:
+        """The project's GitLab link changes and deliveries, oldest first."""
+        today = day_of(time.time())
+        page = await asyncio.to_thread(
+            beta(request).read_events,
+            caller.project.id,
+            AUDIT_STREAM,
+            first_day=today - days + 1,
+            last_day=today,
+            after=after,
+            limit=limit,
+        )
+        events = [
+            {
+                "id": event.id,
+                "created_at": event.created_at,
+                **{
+                    key: event.payload.get(key)
+                    for key in (
+                        "action",
+                        "actor",
+                        "binding_id",
+                        "kind",
+                        "code",
+                        "reason",
+                        "ticket_id",
+                        "created",
+                    )
+                    if key in event.payload
+                },
+            }
+            for event in page.items
+            if event.payload["v"] == 1
+        ]
+        return {"object": "list", "data": events, "next_cursor": page.next_cursor}
+
+    @router.post(base + "/webhooks/{binding_id}")
+    async def gitlab_webhook(request: Request, project_id: str, binding_id: str) -> dict[str, Any]:
+        """Receive one GitLab delivery for a link; authenticated by its secret.
+
+        No caller session: GitLab proves itself with the link secret. While
+        Factory is off, or for an unknown link, this answers 404 as if the
+        route weren't there. A refused forward is 409 with nothing saved, so
+        GitLab's retry redelivers.
+        """
+        factory = request.app.state.factory
+        if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        body = await request.body()
+        if len(body) > WEBHOOK_BODY_MAX:
+            raise _invalid("The delivery is too large")
+
+        def process() -> dict[str, Any]:
+            project = factory.project(project_id)
+            if project is None or not factory.project_active(project):
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            store = factory.beta
+            try:
+                binding = _binding(store, project.id, binding_id)
+            except OmnigentError:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND) from None
+            if not verify_delivery(binding.get("secret") or "", request.headers, body):
+                record(
+                    store,
+                    project.id,
+                    "delivery_rejected",
+                    binding_id=binding_id,
+                    reason="bad secret",
+                )
+                raise OmnigentError("The delivery could not be verified", code=ErrorCode.FORBIDDEN)
+            try:
+                payload = json.loads(body or b"{}")
+            except ValueError:
+                raise _invalid("The delivery is not JSON") from None
+            if not isinstance(payload, dict):
+                raise _invalid("The delivery is not a GitLab event")
+            gitlab_project = (payload.get("project") or {}).get("id")
+            if gitlab_project is not None and gitlab_project != binding["gitlab_project_id"]:
+                raise OmnigentError(
+                    "The delivery is for another GitLab project",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            delivery_id = (
+                request.headers.get("x-gitlab-event-uuid")
+                or request.headers.get("webhook-id")
+                or f"{binding_id}:{hash(body)}"
+            )
+            result = handle_delivery(factory, project, binding_id, binding, payload, delivery_id)
+            _update(
+                store,
+                project.id,
+                binding_id,
+                {"state": "active", "last_delivery_at": int(time.time())},
+            )
+            return result
+
+        return await asyncio.to_thread(process)
