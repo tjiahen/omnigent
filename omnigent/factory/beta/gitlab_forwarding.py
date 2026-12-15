@@ -18,6 +18,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import gitlab_api
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
@@ -234,14 +235,23 @@ def _mapped_ticket(
 
 
 def _create_ticket(
-    factory: FactoryRuntime, project: Project, binding: dict[str, Any], event: dict[str, Any]
+    factory: FactoryRuntime,
+    project: Project,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    enrichment: dict[str, Any] | None = None,
 ) -> str:
     label = "merge request" if event["kind"] == "merge_request" else "issue"
     title = defuse_tags(f"GitLab {label} !{event['iid']}: {event['title']}"[:200], WRAPPER_TAGS)
     description = fenced_data(
         "GITLAB_EVENT",
         f"From GitLab {label} {event['url']} by {event['author']}",
-        event["description"][:8000],
+        event["description"][:8000]
+        + (
+            f"\n\nGitLab enrichment: {gitlab_api.enrichment_text(enrichment)}"
+            if enrichment and gitlab_api.enrichment_text(enrichment)
+            else ""
+        ),
     )
 
     def choose(current: Project | None) -> tuple[str, dict[str, Any]]:
@@ -346,6 +356,9 @@ def handle_delivery(
     ):
         return {"object": "gitlab_delivery", "status": "duplicate"}
 
+    enrichment, token_rejected = gitlab_api.enrich(binding, event)
+    if token_rejected:
+        _mark_token_needs_repair(store, project.id, binding_id)
     ticket_id = mapped.get("ticket_id") if mapped else None
     created = False
     if (
@@ -357,7 +370,7 @@ def handle_delivery(
             "reopen",
         )
     ):
-        ticket_id = _create_ticket(factory, project, binding, event)
+        ticket_id = _create_ticket(factory, project, binding, event, enrichment)
         created = True
         store.put_doc(
             project.id,
@@ -376,6 +389,7 @@ def handle_delivery(
         _append_update(factory, project, ticket_id, event)
     if ticket_id is not None and event["kind"] == "pipeline":
         _record_ci_state(store, project.id, binding, event, ticket_id)
+        _outbound_ci(store, project, binding_id, binding, event, ticket_id, enrichment)
 
     record(
         store,
@@ -475,3 +489,105 @@ def _record_ci_state(
                 "ci_state": state,
             },
         )
+
+
+def _mark_token_needs_repair(
+    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
+) -> None:
+    """Surface a rejected/expired service token as needs-repair on the link."""
+    store.update_claim_metadata(
+        project_id,
+        "gitlab_binding",
+        binding_id,
+        {"state": "needs_repair", "token_state": "needs_repair"},
+        claim_kind="gitlab_project",
+    )
+    record(store, project_id, "token_needs_repair", binding_id=binding_id)
+
+
+def _outbound_ci(
+    store: SqlAlchemyBetaFactoryStore,
+    project: Project,
+    binding_id: str,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    ticket_id: str,
+    enrichment: dict[str, Any] | None,
+) -> None:
+    """Comment and label the MR as the service account; never fail delivery.
+
+    Each action is reserved in the outbound ledger first, so a redelivered
+    webhook or a retry never double-posts, and an unknown outcome is
+    recorded unconfirmed rather than retried. The bot's own resulting
+    note/label events are ignored inbound by the bot hard rule.
+    """
+    if not binding.get("service_token") or gitlab_api.token_expired(binding):
+        if binding.get("service_token"):
+            _mark_token_needs_repair(store, project.id, binding_id)
+        return
+    failed = event.get("status") == "failed"
+    jobs = (enrichment or {}).get("failed_jobs") or event.get("failed_jobs") or []
+    body = (
+        "Factory: CI is red for this merge request"
+        + (f" (failed jobs: {', '.join(jobs)})" if jobs else "")
+        + f". Tracked on Factory ticket {ticket_id}; the assigned role has been woken."
+        if failed
+        else f"Factory: CI is green again. Tracked on Factory ticket {ticket_id}."
+    )
+    actions = [
+        (
+            "comment",
+            lambda: gitlab_api.post_comment(binding, "merge_request", event["iid"], body),
+        ),
+        (
+            "label",
+            lambda: gitlab_api.set_labels(
+                binding,
+                "merge_request",
+                event["iid"],
+                add="factory::ci-red" if failed else None,
+                remove=None if failed else "factory::ci-red",
+            ),
+        ),
+    ]
+    for action, call in actions:
+        action_id = gitlab_api.outbound_id(
+            binding_id,
+            "merge_request",
+            event["iid"],
+            action,
+            event.get("status"),
+            event.get("sha"),
+        )
+        digest = gitlab_api.outbound_id(action, body if action == "comment" else "factory::ci-red")
+        reservation = gitlab_api.reserve_outbound(
+            store,
+            project.id,
+            action_id,
+            digest,
+            f"{binding_id}:merge_request:{event['iid']}",
+        )
+        if reservation.status != "reserved":
+            record(
+                store,
+                project.id,
+                "outbound_skipped",
+                binding_id=binding_id,
+                reason=reservation.status,
+                ticket_id=ticket_id,
+            )
+            continue
+        result = call()
+        outcome = "posted" if result.ok else "unconfirmed" if result.unconfirmed else "failed"
+        gitlab_api.record_outbound_outcome(store, project.id, action_id, outcome)
+        record(
+            store,
+            project.id,
+            "outbound_" + outcome,
+            binding_id=binding_id,
+            reason=action,
+            ticket_id=ticket_id,
+        )
+        if result.token_rejected:
+            _mark_token_needs_repair(store, project.id, binding_id)
+            return

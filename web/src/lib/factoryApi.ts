@@ -741,6 +741,13 @@ export interface GitLabLink {
   bot_username?: string | null;
   policy?: GitLabPolicy;
   cel_filter?: string | null;
+  /** Owner only; the token itself is never returned. */
+  service_account?: {
+    configured: boolean;
+    bot_username: string | null;
+    expires_at: number | null;
+    token_state: "ok" | "needs_repair" | null;
+  };
   webhook_path?: string;
   triggers?: string[];
   /** Present once, on link and repair responses only. */
@@ -1083,6 +1090,41 @@ export function setGitLabPolicy(
     projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/policy`),
     "PATCH",
     change,
+    true,
+  );
+}
+
+/** Store/rotate the service account token (owner only); it is never echoed back. */
+export function setGitLabServiceAccount(
+  projectId: string,
+  linkId: string,
+  change: { token: string; expires_at?: number },
+): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
+    "PATCH",
+    change,
+    true,
+  );
+}
+
+/** Remove the service account token (owner only); inbound webhooks keep working. */
+export function removeGitLabServiceAccount(projectId: string, linkId: string): Promise<GitLabLink> {
+  return request(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
+    { method: "DELETE" },
+  );
+}
+
+/** Create the project webhook in GitLab with the service token (owner only). */
+export function createGitLabWebhook(
+  projectId: string,
+  linkId: string,
+): Promise<{ url: string; created: boolean }> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/webhook`),
+    "POST",
+    {},
     true,
   );
 }

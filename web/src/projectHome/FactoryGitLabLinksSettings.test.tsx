@@ -1,6 +1,6 @@
 // A linked GitLab project shows its state; connecting reveals the one-time webhook secret.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -29,6 +29,12 @@ const LINK = {
     notes: false,
   },
   cel_filter: null,
+  service_account: {
+    configured: false,
+    bot_username: null,
+    expires_at: null,
+    token_state: null,
+  },
   webhook_path: "/v1/projects/{project_id}/gitlab/webhooks/link-1",
   triggers: ["issue", "merge_request", "pipeline"],
 };
@@ -39,6 +45,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   listGitLabLinks: vi.fn(async () => ({ data: [LINK], next_cursor: null })),
   linkGitLabProject: vi.fn(async () => ({ ...LINK, state: "starting", webhook_secret: "s3cret" })),
   setGitLabPolicy: vi.fn(async () => LINK),
+  setGitLabServiceAccount: vi.fn(async () => LINK),
 }));
 
 afterEach(() => {
@@ -100,7 +107,15 @@ describe("FactoryGitLabLinksSettings", () => {
 
   it("shows readers sanitized status without controls", async () => {
     vi.mocked(factoryApi.listGitLabLinks).mockResolvedValueOnce({
-      data: [{ ...LINK, policy: undefined, webhook_path: undefined, triggers: undefined }],
+      data: [
+        {
+          ...LINK,
+          policy: undefined,
+          webhook_path: undefined,
+          triggers: undefined,
+          service_account: undefined,
+        },
+      ],
       next_cursor: null,
     });
     renderSettings(false);
@@ -108,5 +123,19 @@ describe("FactoryGitLabLinksSettings", () => {
     expect(screen.queryByRole("button", { name: "Repair group/project" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Instance URL")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("CEL filter for group/project")).not.toBeInTheDocument();
+  });
+
+  it("saves a service account token without showing it back", async () => {
+    renderSettings();
+    const input = await screen.findByLabelText("Service account token for group/project");
+    fireEvent.change(input, { target: { value: "glpat-secret" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save service account token for group/project" }),
+    );
+    await waitFor(() =>
+      expect(factoryApi.setGitLabServiceAccount).toHaveBeenCalledWith("project-1", "link-1", {
+        token: "glpat-secret",
+      }),
+    );
   });
 });

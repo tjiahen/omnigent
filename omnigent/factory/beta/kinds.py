@@ -338,6 +338,16 @@ DOC_KINDS: dict[str, DocKind] = {
     # GitLab work item to Factory ticket, keyed by a hash of instance, project,
     # kind and iid; the mapping itself is in the payload.
     "gitlab_ticket": DocKind(code=124, cap=20_000, key=key_format(HASH)),
+    # Two documents per outbound action, enough for 20 an hour over 30 days.
+    "gitlab_msg": DocKind(
+        code=125,
+        cap=30_000,
+        key=one_of(
+            key_format(literal("r"), REPLY_ID),
+            key_format(HOUR, HASH, REPLY_ID),
+        ),
+        ttl_days=30,
+    ),
 }
 
 

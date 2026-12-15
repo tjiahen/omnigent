@@ -10,12 +10,15 @@ import { getApiBasePath } from "@/lib/basePath";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
+  createGitLabWebhook,
   factoryKeys,
   getFactoryOptInSettings,
   linkGitLabProject,
   listGitLabLinks,
+  removeGitLabServiceAccount,
   repairGitLabLink,
   setGitLabPolicy,
+  setGitLabServiceAccount,
   unlinkGitLabProject,
   writeErrorMessage,
   type GitLabLink,
@@ -431,6 +434,9 @@ function GitLabLinkRow({
       {canManage && link.policy && (
         <GitLabPolicyEditor projectId={projectId} link={link} name={name} />
       )}
+      {canManage && link.service_account && (
+        <GitLabServiceAccountEditor projectId={projectId} link={link} name={name} />
+      )}
     </li>
   );
 }
@@ -504,6 +510,132 @@ function GitLabPolicyEditor({
         >
           Save events
         </Button>
+      </div>
+    </div>
+  );
+}
+
+/** Service account token setup/rotation; the token is never shown back. */
+function GitLabServiceAccountEditor({
+  projectId,
+  link,
+  name,
+}: {
+  projectId: string;
+  link: GitLabLink;
+  name: string;
+}) {
+  const queryClient = useQueryClient();
+  const [token, setToken] = useState("");
+  const [expiry, setExpiry] = useState("");
+  const account = link.service_account as NonNullable<GitLabLink["service_account"]>;
+  const refresh = () =>
+    queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+  const save = useMutation({
+    mutationFn: () =>
+      setGitLabServiceAccount(projectId, link.id, {
+        token: token.trim(),
+        ...(expiry ? { expires_at: Math.floor(new Date(expiry).getTime() / 1000) } : {}),
+      }),
+    onSuccess: async () => {
+      setToken("");
+      setExpiry("");
+      await refresh();
+    },
+  });
+  const remove = useMutation({
+    mutationFn: () => removeGitLabServiceAccount(projectId, link.id),
+    onSuccess: refresh,
+  });
+  const webhook = useMutation({
+    mutationFn: () => createGitLabWebhook(projectId, link.id),
+    onSuccess: refresh,
+  });
+  return (
+    <div className="flex flex-col gap-2 border-t pt-2 text-sm">
+      <p className="font-medium">Service account</p>
+      <p className="text-muted-foreground text-xs">
+        {account.configured
+          ? account.token_state === "needs_repair"
+            ? `Token for ${account.bot_username ?? "the bot"} needs repair — rotate it below.`
+            : `Configured as ${account.bot_username ?? "the bot"}${
+                account.expires_at
+                  ? `, expires ${new Date(account.expires_at * 1000).toLocaleDateString()}`
+                  : ""
+              }. Used for enrichment and outbound comments and labels.`
+          : "Optional. A group access or service-user token (api scope) enables enrichment and outbound comments and labels as the bot."}
+      </p>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <label className="flex flex-col gap-1">
+          <span>{account.configured ? "Rotate token" : "Token"}</span>
+          <Input
+            type="password"
+            value={token}
+            onChange={(event) => setToken(event.target.value)}
+            placeholder="glpat-…"
+            maxLength={512}
+            autoComplete="off"
+            aria-label={`Service account token for ${name}`}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span>Expiry (optional)</span>
+          <Input
+            type="date"
+            value={expiry}
+            onChange={(event) => setExpiry(event.target.value)}
+            aria-label={`Token expiry for ${name}`}
+          />
+        </label>
+      </div>
+      {(save.isError || remove.isError || webhook.isError) && (
+        <p role="alert" className="text-destructive">
+          {writeErrorMessage(save.error ?? remove.error ?? webhook.error)}
+        </p>
+      )}
+      {webhook.isSuccess && (
+        <p role="status" className="text-muted-foreground text-xs">
+          {webhook.data.created
+            ? "Webhook created in GitLab."
+            : "Webhook already exists in GitLab."}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={token.trim() === ""}
+          loading={save.isPending}
+          onClick={() => save.mutate()}
+          aria-label={`Save service account token for ${name}`}
+        >
+          {account.configured ? "Rotate token" : "Save token"}
+        </Button>
+        {account.configured && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            loading={webhook.isPending}
+            onClick={() => webhook.mutate()}
+            aria-label={`Create webhook in GitLab for ${name}`}
+          >
+            Create webhook in GitLab
+          </Button>
+        )}
+        {account.configured && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            loading={remove.isPending}
+            onClick={() => remove.mutate()}
+            aria-label={`Remove service account token for ${name}`}
+          >
+            Remove token
+          </Button>
+        )}
       </div>
     </div>
   );

@@ -6,9 +6,12 @@ claimed once per workspace by a ``gitlab_project`` document written and
 deleted in the same transaction as its link, mirroring Slack channel links.
 Project readers see sanitized link metadata. Only the owner can change links,
 read their audit, or see the webhook secret, because linked projects reach
-agents using the owner's authority. No GitLab token is stored in PR 1:
-inbound is a webhook the owner configures in GitLab with the secret shown
-here, verified by its first delivery, which flips the link to active.
+agents using the owner's authority. Inbound is a webhook verified by its
+first delivery, which flips the link to active. The owner may also configure
+a service account token (group access or service-user token) for GraphQL
+enrichment and outbound comments/labels; it lives only in the sealed link
+payload, is never serialised back, and expiry or rejection surfaces as
+needs-repair.
 """
 
 # No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
@@ -27,6 +30,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import gitlab_api
 from omnigent.factory.beta.gitlab_forwarding import (
     AUDIT_STREAM,
     DEFAULT_POLICY,
@@ -67,6 +71,15 @@ class GitLabLinkBody(BaseModel):
     project_path: str | None = Field(default=None, max_length=300)
     bot_username: str | None = Field(default=None, max_length=100)
     allow_private_instance: bool = False
+
+
+class GitLabServiceAccountBody(BaseModel):
+    """The service account token to store, sealed, for one link."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=1, max_length=512)
+    expires_at: int | None = Field(default=None, gt=0)
 
 
 class GitLabPolicyBody(BaseModel):
@@ -118,9 +131,19 @@ def _link_json(binding_id: str, payload: dict[str, Any], *, owner: bool) -> dict
         "last_delivery_at": payload.get("last_delivery_at"),
     }
     if owner:
+        token_state = payload.get("token_state")
+        if payload.get("service_token") and gitlab_api.token_expired(payload):
+            token_state = "needs_repair"
+            result["state"] = "needs_repair"
         result.update(
             linked_by=payload.get("linked_by"),
             bot_username=payload.get("bot_username"),
+            service_account={
+                "configured": bool(payload.get("service_token")),
+                "bot_username": payload.get("bot_username"),
+                "expires_at": payload.get("service_token_expires_at"),
+                "token_state": token_state,
+            },
             policy={**DEFAULT_POLICY, **(payload.get("policy") or {})},
             cel_filter=payload.get("cel_filter"),
             webhook_path=(f"/v1/projects/{{project_id}}/gitlab/webhooks/{binding_id}"),
@@ -422,6 +445,135 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return await asyncio.to_thread(change)
 
+    @router.patch(base + "/links/{binding_id}/service-account")
+    async def set_gitlab_service_account(
+        request: Request,
+        binding_id: str,
+        body: GitLabServiceAccountBody,
+        caller: BetaCaller = owner,
+    ) -> dict[str, Any]:
+        """Store/rotate the service account token, sealed; never echoed back.
+
+        The token is validated against GitLab and the bot username is taken
+        from GitLab's answer, so loop prevention uses the real identity.
+        """
+        store = beta(request)
+        binding = _binding(store, caller.project.id, binding_id)
+        result = await asyncio.to_thread(
+            gitlab_api.validate_token, binding["instance_url"], body.token
+        )
+        if result.token_rejected:
+            raise _invalid("GitLab refused that token; check it and its scopes")
+        if not result.ok or not isinstance(result.data, dict):
+            raise OmnigentError(
+                "GitLab could not be reached to validate the token; retry",
+                code=ErrorCode.CONFLICT,
+            )
+        username = result.data.get("username")
+
+        def change() -> dict[str, Any]:
+            payload = _update(
+                store,
+                caller.project.id,
+                binding_id,
+                {
+                    "service_token": body.token,
+                    "service_token_expires_at": body.expires_at,
+                    "service_token_set_at": int(time.time()),
+                    "token_state": "ok",
+                    "bot_username": username or binding.get("bot_username"),
+                },
+            )
+            record(
+                store,
+                caller.project.id,
+                "service_account_set",
+                actor=caller.user_id,
+                binding_id=binding_id,
+            )
+            return _link_json(binding_id, payload, owner=True)
+
+        return await asyncio.to_thread(change)
+
+    @router.delete(base + "/links/{binding_id}/service-account")
+    async def remove_gitlab_service_account(
+        request: Request, binding_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Remove the service account token; inbound webhooks keep working."""
+        store = beta(request)
+
+        def change() -> dict[str, Any]:
+            _binding(store, caller.project.id, binding_id)
+            payload = _update(
+                store,
+                caller.project.id,
+                binding_id,
+                {
+                    "service_token": None,
+                    "service_token_expires_at": None,
+                    "token_state": None,
+                },
+            )
+            record(
+                store,
+                caller.project.id,
+                "service_account_removed",
+                actor=caller.user_id,
+                binding_id=binding_id,
+            )
+            return _link_json(binding_id, payload, owner=True)
+
+        return await asyncio.to_thread(change)
+
+    @router.post(base + "/links/{binding_id}/webhook")
+    async def create_gitlab_webhook(
+        request: Request, binding_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Create the project webhook in GitLab using the service token."""
+        store = beta(request)
+        binding = _binding(store, caller.project.id, binding_id)
+        if not binding.get("service_token"):
+            raise _invalid("Configure a service account token first")
+        url = (
+            str(request.base_url).rstrip("/")
+            + f"/v1/projects/{caller.project.id}/gitlab/webhooks/{binding_id}"
+        )
+        existing = await asyncio.to_thread(gitlab_api.list_webhooks, binding)
+        if existing.token_rejected:
+            _update(
+                store,
+                caller.project.id,
+                binding_id,
+                {"state": "needs_repair", "token_state": "needs_repair"},
+            )
+            raise _invalid("GitLab refused the service token; rotate it and retry")
+        if existing.ok and isinstance(existing.data, list):
+            if any(isinstance(hook, dict) and hook.get("url") == url for hook in existing.data):
+                return {"object": "project.gitlab_webhook", "url": url, "created": False}
+        result = await asyncio.to_thread(
+            gitlab_api.create_webhook, binding, url, binding.get("secret") or ""
+        )
+        if result.token_rejected:
+            _update(
+                store,
+                caller.project.id,
+                binding_id,
+                {"state": "needs_repair", "token_state": "needs_repair"},
+            )
+            raise _invalid("GitLab refused the service token; rotate it and retry")
+        if not result.ok:
+            raise OmnigentError(
+                "GitLab could not create the webhook; retry", code=ErrorCode.CONFLICT
+            )
+        record(
+            store,
+            caller.project.id,
+            "webhook_created",
+            actor=caller.user_id,
+            binding_id=binding_id,
+        )
+        return {"object": "project.gitlab_webhook", "url": url, "created": True}
+
     @router.get(base + "/audit")
     async def get_gitlab_link_audit(
         request: Request,
@@ -517,11 +669,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 or f"{binding_id}:{hash(body)}"
             )
             result = handle_delivery(factory, project, binding_id, binding, payload, delivery_id)
+            current = _binding(store, project.id, binding_id)
             _update(
                 store,
                 project.id,
                 binding_id,
-                {"state": "active", "last_delivery_at": int(time.time())},
+                {
+                    # A token rejected during this delivery stays needs-repair.
+                    "state": (
+                        "needs_repair"
+                        if current.get("token_state") == "needs_repair"
+                        else "active"
+                    ),
+                    "last_delivery_at": int(time.time()),
+                },
             )
             return result
 
