@@ -59,7 +59,11 @@ def _client() -> httpx.Client:
     return httpx.Client(timeout=TIMEOUT, follow_redirects=False, verify=client_ssl_context())
 
 
-def _headers(token: str) -> dict[str, str]:
+def _headers(token: str, *, bearer: bool = False) -> dict[str, str]:
+    # OAuth user tokens authenticate as Bearer; personal/project tokens use
+    # PRIVATE-TOKEN. GitLab refuses each in the other's header.
+    if bearer:
+        return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     return {"PRIVATE-TOKEN": token, "Accept": "application/json"}
 
 
@@ -129,7 +133,13 @@ def assert_safe_instance_url(instance_url: str, *, allow_private: bool = False) 
 
 
 def _call(
-    method: str, url: str, token: str, *, allow_private: bool = False, **kwargs: Any
+    method: str,
+    url: str,
+    token: str,
+    *,
+    allow_private: bool = False,
+    bearer: bool = False,
+    **kwargs: Any,
 ) -> ApiResult:
     try:
         assert_safe_instance_url(url, allow_private=allow_private)
@@ -138,7 +148,9 @@ def _call(
         return ApiResult(0)
     try:
         with _client() as client:
-            response = client.request(method, url, headers=_headers(token), **kwargs)
+            response = client.request(
+                method, url, headers=_headers(token, bearer=bearer), **kwargs
+            )
     except httpx.HTTPError:
         _logger.warning("GitLab API call did not answer (%s)", method)
         return ApiResult(0)
@@ -358,7 +370,12 @@ def set_labels(
 
 
 def create_webhook(
-    binding: dict[str, Any], url: str, secret: str, *, signing: bool = True
+    binding: dict[str, Any],
+    url: str,
+    secret: str,
+    *,
+    signing: bool = True,
+    bearer: bool = False,
 ) -> ApiResult:
     """Create the project webhook in GitLab with the service account token.
 
@@ -374,6 +391,7 @@ def create_webhook(
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
         binding["service_token"],
         allow_private=bool(binding.get("allow_private_instance")),
+        bearer=bearer,
         json={
             "url": url,
             **auth,
@@ -387,18 +405,24 @@ def create_webhook(
 
 
 def create_project_access_token(
-    binding: dict[str, Any], maintainer_token: str, expires_at: str
+    binding: dict[str, Any],
+    maintainer_token: str,
+    expires_at: str,
+    *,
+    bearer: bool = False,
 ) -> ApiResult:
     """Create a project bot user + token with a maintainer's one-time token.
 
-    The maintainer token is used for this call (and possibly webhook
-    creation) and never stored by the caller.
+    The maintainer token (pasted, or a short-lived OAuth user token with
+    ``bearer=True``) is used for this call (and possibly webhook creation)
+    and never stored by the caller.
     """
     return _call(
         "POST",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/access_tokens",
         maintainer_token,
         allow_private=bool(binding.get("allow_private_instance")),
+        bearer=bearer,
         json={
             "name": "factory-bot",
             "scopes": ["api"],
@@ -408,13 +432,57 @@ def create_project_access_token(
     )
 
 
-def list_webhooks(binding: dict[str, Any]) -> ApiResult:
+def list_webhooks(binding: dict[str, Any], *, bearer: bool = False) -> ApiResult:
     return _call(
         "GET",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
         binding["service_token"],
         allow_private=bool(binding.get("allow_private_instance")),
+        bearer=bearer,
     )
+
+
+def exchange_oauth_code(
+    instance_url: str,
+    *,
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> ApiResult:
+    """Trade an OAuth authorization code for a short-lived user token.
+
+    The caller uses the token once, to mint the bot token and webhook,
+    then discards it; nothing here stores or logs it.
+    """
+    try:
+        assert_safe_instance_url(instance_url)
+    except ValueError:
+        _logger.warning("GitLab OAuth token exchange refused an unsafe instance URL")
+        return ApiResult(0)
+    try:
+        with _client() as client:
+            response = client.post(
+                f"{instance_url}/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": code_verifier,
+                },
+                headers={"Accept": "application/json"},
+            )
+    except httpx.HTTPError:
+        _logger.warning("GitLab OAuth token exchange did not answer")
+        return ApiResult(0)
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    return ApiResult(response.status_code, data)
 
 
 def token_expired(binding: dict[str, Any], *, now: float | None = None) -> bool:

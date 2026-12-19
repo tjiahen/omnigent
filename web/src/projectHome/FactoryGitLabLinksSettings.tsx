@@ -16,6 +16,10 @@ import {
   getFactoryOptInSettings,
   linkGitLabProject,
   listGitLabLinks,
+  listGitLabOAuthApps,
+  removeGitLabOAuthApp,
+  setGitLabOAuthApp,
+  startGitLabOAuth,
   removeGitLabServiceAccount,
   repairGitLabLink,
   setGitLabPolicy,
@@ -197,6 +201,8 @@ function EnabledGitLabLinksSettings({
         </p>
       </div>
 
+      {canManage && <GitLabOAuthNotice />}
+      {canManage && <GitLabOAuthAppPanel projectId={projectId} />}
       {issued?.webhook_secret && (
         <WebhookSetupNotice projectId={projectId} link={issued} onDismiss={() => setIssued(null)} />
       )}
@@ -407,6 +413,13 @@ function GitLabLinkRow({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline">{STATE_LABELS[link.state]}</Badge>
+          <a
+            className="text-sm underline"
+            href={`?tab=channels&channel=${encodeURIComponent(link.id)}`}
+            aria-label={`Open channel for ${name}`}
+          >
+            Open channel
+          </a>
           {canManage && (
             <Button
               type="button"
@@ -571,6 +584,10 @@ function GitLabServiceAccountEditor({
     mutationFn: () => createGitLabWebhook(projectId, link.id),
     onSuccess: refresh,
   });
+  const connectOAuth = useMutation({
+    mutationFn: () => startGitLabOAuth(projectId, link.id),
+    onSuccess: (result) => window.location.assign(result.authorize_url),
+  });
   return (
     <div className="flex flex-col gap-2 border-t pt-2 text-sm">
       <p className="font-medium">Service account</p>
@@ -608,9 +625,15 @@ function GitLabServiceAccountEditor({
           />
         </label>
       </div>
-      {(save.isError || remove.isError || webhook.isError || createBot.isError) && (
+      {(save.isError ||
+        remove.isError ||
+        webhook.isError ||
+        createBot.isError ||
+        connectOAuth.isError) && (
         <p role="alert" className="text-destructive">
-          {writeErrorMessage(save.error ?? remove.error ?? webhook.error ?? createBot.error)}
+          {writeErrorMessage(
+            save.error ?? remove.error ?? webhook.error ?? createBot.error ?? connectOAuth.error,
+          )}
         </p>
       )}
       {botNotice && (
@@ -619,12 +642,31 @@ function GitLabServiceAccountEditor({
         </p>
       )}
       <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+        <p className="font-medium">Connect with GitLab OAuth</p>
+        <p className="text-muted-foreground text-xs">
+          Authorize in GitLab (api scope, Maintainer on the project). We create the factory-bot
+          token and signing webhook, then discard your user token — it is never stored. Needs an
+          OAuth app configured above for this instance; otherwise paste a token below.
+        </p>
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            loading={connectOAuth.isPending}
+            onClick={() => connectOAuth.mutate()}
+            aria-label={`Connect ${name} with GitLab OAuth`}
+          >
+            Connect with GitLab
+          </Button>
+        </div>
+      </div>
+      <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
         <p className="font-medium">Create bot token for me</p>
         <p className="text-muted-foreground text-xs">
-          Paste a one-time personal token (api scope, Maintainer on the GitLab project). We create
-          a Developer bot token (expiry above, default one year) and the signing webhook, then
-          discard your token — it is never stored. If your instance disables project access
-          tokens, paste a token above instead.
+          Paste a one-time personal token (api scope, Maintainer on the GitLab project). We create a
+          Developer bot token (expiry above, default one year) and the signing webhook, then discard
+          your token — it is never stored. If your instance disables project access tokens, paste a
+          token above instead.
         </p>
         <label className="flex flex-col gap-1">
           <span>Maintainer token (one-time)</span>
@@ -694,6 +736,134 @@ function GitLabServiceAccountEditor({
             Remove token
           </Button>
         )}
+      </div>
+    </div>
+  );
+}
+
+/** Result of returning from the GitLab OAuth callback redirect. */
+function GitLabOAuthNotice() {
+  const params = new URLSearchParams(window.location.search);
+  const result = params.get("gitlab_oauth");
+  const message = params.get("gitlab_oauth_message");
+  if (!result || !message) return null;
+  return (
+    <p role={result === "ok" ? "status" : "alert"} className="text-sm">
+      {message}
+    </p>
+  );
+}
+
+/** OAuth application credentials per GitLab instance; secret never shown back. */
+function GitLabOAuthAppPanel({ projectId }: { projectId: string }) {
+  const queryClient = useQueryClient();
+  const [instanceUrl, setInstanceUrl] = useState("");
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const apps = useQuery({
+    queryKey: factoryKeys.gitlabOAuthApps(projectId),
+    queryFn: () => listGitLabOAuthApps(projectId),
+    retry: false,
+  });
+  const refresh = () =>
+    queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabOAuthApps(projectId) });
+  const save = useMutation({
+    mutationFn: () =>
+      setGitLabOAuthApp(projectId, {
+        instance_url: instanceUrl.trim(),
+        client_id: clientId.trim(),
+        client_secret: clientSecret,
+      }),
+    onSuccess: async () => {
+      setClientSecret("");
+      await refresh();
+    },
+  });
+  const remove = useMutation({
+    mutationFn: (instance: string) => removeGitLabOAuthApp(projectId, instance),
+    onSuccess: refresh,
+  });
+  const redirectUri =
+    apps.data?.redirect_uri ??
+    `${window.location.origin}${getApiBasePath()}/v1/projects/${encodeURIComponent(projectId)}/gitlab/oauth/callback`;
+  return (
+    <div className="flex flex-col gap-2 rounded-md border px-3 py-2 text-sm">
+      <p className="font-medium">GitLab OAuth application</p>
+      <p className="text-muted-foreground text-xs">
+        Register an application in GitLab (Admin or group Settings → Applications, scope api) with
+        this redirect URI, then save its credentials here. Maintainers can then Connect with GitLab
+        instead of pasting a token. The secret is stored sealed and never shown back.
+      </p>
+      <label className="flex flex-col gap-1">
+        <span>Redirect URI</span>
+        <Input readOnly value={redirectUri} onFocus={(event) => event.target.select()} />
+      </label>
+      {(apps.data?.data ?? []).map((app) => (
+        <div key={app.instance_url} className="flex items-center justify-between gap-2">
+          <span className="truncate text-xs">
+            {app.instance_url} · client {app.client_id} · configured
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            loading={remove.isPending}
+            onClick={() => remove.mutate(app.instance_url)}
+            aria-label={`Remove OAuth app for ${app.instance_url}`}
+          >
+            Remove
+          </Button>
+        </div>
+      ))}
+      <div className="grid gap-2 sm:grid-cols-3">
+        <label className="flex flex-col gap-1">
+          <span>OAuth instance URL</span>
+          <Input
+            value={instanceUrl}
+            onChange={(event) => setInstanceUrl(event.target.value)}
+            placeholder="https://gitlab.example.com"
+            maxLength={300}
+            aria-label="OAuth app instance URL"
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span>Client ID</span>
+          <Input
+            value={clientId}
+            onChange={(event) => setClientId(event.target.value)}
+            maxLength={300}
+            autoComplete="off"
+            aria-label="OAuth app client ID"
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span>Client secret</span>
+          <Input
+            type="password"
+            value={clientSecret}
+            onChange={(event) => setClientSecret(event.target.value)}
+            maxLength={512}
+            autoComplete="off"
+            aria-label="OAuth app client secret"
+          />
+        </label>
+      </div>
+      {(save.isError || remove.isError) && (
+        <p role="alert" className="text-destructive">
+          {writeErrorMessage(save.error ?? remove.error)}
+        </p>
+      )}
+      <div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={!instanceUrl.trim() || !clientId.trim() || !clientSecret}
+          loading={save.isPending}
+          onClick={() => save.mutate()}
+        >
+          Save OAuth application
+        </Button>
       </div>
     </div>
   );

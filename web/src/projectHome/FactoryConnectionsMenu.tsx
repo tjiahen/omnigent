@@ -1,4 +1,4 @@
-import { lazy, Suspense, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PlugIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -53,7 +53,18 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [slackOpen, setSlackOpen] = useState(false);
-  const [gitlabOpen, setGitlabOpen] = useState(false);
+  const [gitlabOpen, setGitlabOpen] = useState(
+    () => new URLSearchParams(window.location.search).get("connections") === "gitlab",
+  );
+  useEffect(() => {
+    const onPop = () => {
+      if (new URLSearchParams(window.location.search).get("connections") === "gitlab") {
+        setGitlabOpen(true);
+      }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
   const [source, setSource] = useState<Source | null>(null);
   const preset =
     source &&

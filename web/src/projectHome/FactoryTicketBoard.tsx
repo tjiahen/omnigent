@@ -945,6 +945,7 @@ function FactoryProjectHome({
                   <FactoryProjectChannels
                     projectId={projectId}
                     active={channelsOpen && mainAreaVisible}
+                    canManage={owner}
                   />
                 ) : null
               }

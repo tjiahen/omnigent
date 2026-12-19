@@ -394,6 +394,12 @@ DOC_KINDS: dict[str, DocKind] = {
         writes_per_second=20,
         burst=100,
     ),
+    # GitLab OAuth application credentials for one instance, keyed by a hash
+    # of the instance URL; client secret lives only in the sealed payload.
+    "gitlab_oauth_app": DocKind(code=131, cap=50, key=key_format(HASH)),
+    # One pending GitLab OAuth setup, keyed by a hash of its state nonce;
+    # single-use and short-lived, the payload carries the PKCE verifier.
+    "gitlab_oauth_state": DocKind(code=132, cap=1_000, key=key_format(HASH), ttl_days=1),
     "gitlab_msg": DocKind(
         code=125,
         cap=30_000,

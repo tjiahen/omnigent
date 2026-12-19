@@ -858,3 +858,166 @@ async def test_create_bot_token_flow_and_fallback(
     docs = store.list_docs(project, "gitlab_binding", limit=10).items
     assert docs and docs[0].payload["service_token"] == "glpat-bot-token"
     assert "glpat-maintainer-secret" not in str(docs[0].payload)
+
+
+@pytest.mark.asyncio
+async def test_gitlab_oauth_setup_flow_and_state_guards(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OAuth mints bot + webhook, discards user token; state is single-use."""
+    import hashlib as _hashlib
+    import json as _json
+    from urllib.parse import parse_qs
+    from urllib.parse import urlparse as _urlparse
+
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/gitlab"
+
+    # No app configured: clear paste fallback.
+    start = await client.post(f"{base}/links/{binding['id']}/oauth/start")
+    assert start.status_code == 400 and "paste" in start.text.lower()
+
+    saved = await client.put(
+        f"{base}/oauth-app",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "client_id": "app-client-id",
+            "client_secret": "app-client-secret",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert "app-client-secret" not in saved.text
+    redirect_uri = saved.json()["redirect_uri"]
+    assert redirect_uri.endswith(f"/v1/projects/{project}/gitlab/oauth/callback")
+    listed = (await client.get(f"{base}/oauth-app")).json()
+    assert listed["data"][0]["client_id"] == "app-client-id"
+    assert "app-client-secret" not in str(listed)
+
+    state_box: dict[str, str] = {}
+    access_status = {"status": 201}
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        auth = request.headers.get("authorization")
+        token = request.headers.get("private-token")
+        if path == "/oauth/token":
+            form = parse_qs(request.content.decode())
+            assert form["grant_type"] == ["authorization_code"]
+            assert form["client_id"] == ["app-client-id"]
+            assert form["client_secret"] == ["app-client-secret"]
+            assert form["redirect_uri"] == [redirect_uri]
+            verifier = form["code_verifier"][0]
+            import base64 as _b64
+
+            challenge = (
+                _b64.urlsafe_b64encode(_hashlib.sha256(verifier.encode()).digest())
+                .rstrip(b"=")
+                .decode()
+            )
+            assert challenge == state_box["challenge"]
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "oauth-user-secret",
+                    "refresh_token": "oauth-refresh-secret",
+                    "token_type": "Bearer",
+                },
+            )
+        if path.endswith("/access_tokens"):
+            assert auth == "Bearer oauth-user-secret" and token is None
+            if access_status["status"] != 201:
+                return httpx.Response(access_status["status"], json={"message": "403"})
+            payload = _json.loads(request.content)
+            assert payload["scopes"] == ["api"] and payload["access_level"] == 30
+            return httpx.Response(201, json={"id": 7, "token": "glpat-bot-token"})
+        if path == "/api/v4/user":
+            assert token == "glpat-bot-token"
+            return httpx.Response(200, json={"username": "factory-bot-99"})
+        if path.endswith("/hooks") and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path.endswith("/hooks") and request.method == "POST":
+            if token == "glpat-bot-token":
+                return httpx.Response(403, json={"message": "403"})
+            assert auth == "Bearer oauth-user-secret"
+            payload = _json.loads(request.content)
+            assert payload["signing_token"] == binding["webhook_secret"]
+            return httpx.Response(201, json={"id": 5})
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+
+    async def begin() -> dict[str, str]:
+        response = await client.post(f"{base}/links/{binding['id']}/oauth/start")
+        assert response.status_code == 200, response.text
+        query = parse_qs(_urlparse(response.json()["authorize_url"]).query)
+        assert query["scope"] == ["api"]
+        assert query["code_challenge_method"] == ["S256"]
+        assert query["redirect_uri"] == [redirect_uri]
+        state_box["challenge"] = query["code_challenge"][0]
+        return {"state": query["state"][0]}
+
+    # Denied: state consumed, clear message, nothing configured.
+    denied_state = (await begin())["state"]
+    denied = await client.get(
+        f"{base}/oauth/callback",
+        params={"error": "access_denied", "state": denied_state},
+        follow_redirects=False,
+    )
+    assert denied.status_code == 302
+    assert "gitlab_oauth=error" in denied.headers["location"]
+    assert "denied" in denied.headers["location"]
+    replay = await client.get(
+        f"{base}/oauth/callback",
+        params={"code": "code-1", "state": denied_state},
+        follow_redirects=False,
+    )
+    assert "already+used" in replay.headers["location"]
+    forged = await client.get(
+        f"{base}/oauth/callback",
+        params={"code": "code-1", "state": "forged-state"},
+        follow_redirects=False,
+    )
+    assert "invalid" in forged.headers["location"]
+
+    # 403 minting the bot: paste fallback in the redirect message.
+    access_status["status"] = 403
+    refused_state = (await begin())["state"]
+    refused = await client.get(
+        f"{base}/oauth/callback",
+        params={"code": "code-2", "state": refused_state},
+        follow_redirects=False,
+    )
+    assert "gitlab_oauth=error" in refused.headers["location"]
+    assert "paste" in refused.headers["location"]
+
+    # Happy path.
+    access_status["status"] = 201
+    ok_state = (await begin())["state"]
+    done = await client.get(
+        f"{base}/oauth/callback",
+        params={"code": "code-3", "state": ok_state},
+        follow_redirects=False,
+    )
+    assert done.status_code == 302, done.text
+    assert "gitlab_oauth=ok" in done.headers["location"]
+    assert "oauth-user-secret" not in done.headers["location"]
+    listed_link = (await client.get(_links(project))).json()["data"][0]
+    assert listed_link["service_account"]["bot_username"] == "factory-bot-99"
+
+    # Stored docs: bot token sealed; user/refresh tokens and state nowhere.
+    store = app.state.factory.beta
+    for kind in ("gitlab_binding", "gitlab_oauth_app", "gitlab_oauth_state"):
+        docs = store.list_docs(project, kind, limit=50).items
+        assert "oauth-user-secret" not in str([doc.payload for doc in docs])
+        assert "oauth-refresh-secret" not in str([doc.payload for doc in docs])
+    assert store.list_docs(project, "gitlab_oauth_state", limit=50).items == []
+
+    removed = await client.request(
+        "DELETE",
+        f"{base}/oauth-app",
+        params={"instance_url": "https://gitlab.example.com"},
+    )
+    assert removed.status_code == 200 and removed.json()["deleted"] is True

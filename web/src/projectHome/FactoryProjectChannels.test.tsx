@@ -67,6 +67,37 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     last_error: null,
   })),
   rejectChannelOutbox: vi.fn(async () => ({ id: "row-1", state: "rejected" })),
+  listGitLabLinks: vi.fn(async () => ({
+    data: [
+      {
+        id: "binding-1",
+        instance_url: "https://gitlab.example.com",
+        gitlab_project_id: 42,
+        project_path: "group/project",
+        state: "active",
+        linked_at: 1797000000,
+        last_delivery_at: 1797000100,
+        service_account: {
+          configured: true,
+          bot_username: "factory-bot",
+          expires_at: null,
+          token_state: "ok",
+        },
+      },
+    ],
+    next_cursor: null,
+  })),
+  listGitLabOAuthApps: vi.fn(async () => ({ data: [], redirect_uri: "https://x/callback" })),
+  linkGitLabProject: vi.fn(async () => ({
+    id: "binding-2",
+    instance_url: "https://gitlab.example.com",
+    gitlab_project_id: 43,
+    project_path: "group/other",
+    state: "starting",
+    linked_at: null,
+    last_delivery_at: null,
+    webhook_secret: "whsec_dGVzdA==",
+  })),
   testChannelIntake: vi.fn(async () => ({
     tested: 1,
     would_route: 1,
@@ -86,7 +117,7 @@ describe("FactoryProjectChannels", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
-        <FactoryProjectChannels projectId="project-1" active />
+        <FactoryProjectChannels projectId="project-1" active canManage />
       </QueryClientProvider>,
     );
     expect(await screen.findByText("factory-ci")).toBeTruthy();
@@ -96,6 +127,31 @@ describe("FactoryProjectChannels", () => {
     expect(screen.getByLabelText("Reply draft for issue 7")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
     await waitFor(() => expect(screen.getByText(/Reply sent to issue 7/)).toBeTruthy());
+    expect(await screen.findByText(/bot configured \(factory-bot\)/)).toBeTruthy();
+    expect(screen.getByText("Manage in Connections")).toBeTruthy();
+    // Wizard: source (later sources disabled) -> repo -> connect.
+    fireEvent.click(screen.getByRole("button", { name: "+ New channel" }));
+    expect(await screen.findByText("New channel")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Slack — later/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Custom webhook mapper — later/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: /GitLab — merge requests/ }));
+    fireEvent.change(screen.getByLabelText("Wizard GitLab project ID"), {
+      target: { value: "43" },
+    });
+    fireEvent.change(screen.getByLabelText("Wizard repo path"), {
+      target: { value: "group/other" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Link repo" }));
+    expect(await screen.findByText(/Connect the bot/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connect with GitLab" })).toBeDisabled();
+    expect(screen.getByLabelText("Wizard maintainer token")).toBeTruthy();
+    expect(screen.getByLabelText("Wizard bot token")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText(/Observe-first defaults/)).toBeTruthy();
+    expect(screen.getAllByText(/factory-ci/).length).toBeGreaterThan(1);
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByRole("button", { name: "Send signed test delivery" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));
     expect(await screen.findByLabelText("Intake YAML")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Test vs last 100" }));
