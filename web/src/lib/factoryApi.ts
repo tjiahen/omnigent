@@ -686,6 +686,7 @@ export const factoryKeys = {
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   gitlabLinks: (projectId: string) => ["factory", projectId, "gitlab-links"] as const,
+  gitlabOAuthApps: (projectId: string) => ["factory", projectId, "gitlab-oauth-apps"] as const,
   connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -776,6 +777,13 @@ export interface GitLabLink {
   triggers?: string[];
   /** Present once, on link and repair responses only. */
   webhook_secret?: string;
+}
+
+/** One configured GitLab OAuth application; the secret is never returned. */
+export interface GitLabOAuthApp {
+  instance_url: string;
+  client_id: string;
+  configured: boolean;
 }
 
 export interface GitLabLinkInput {
@@ -1211,6 +1219,45 @@ export function createGitLabBotToken(
   );
 }
 
+/** OAuth apps configured for the project, plus the redirect URI to register. */
+export function listGitLabOAuthApps(
+  projectId: string,
+): Promise<{ data: GitLabOAuthApp[]; redirect_uri: string }> {
+  return request(projectPath(projectId, "/gitlab/oauth-app"));
+}
+
+/** Save GitLab OAuth app credentials for one instance (owner only). */
+export function setGitLabOAuthApp(
+  projectId: string,
+  change: { instance_url: string; client_id: string; client_secret: string },
+): Promise<GitLabOAuthApp & { redirect_uri: string }> {
+  return send(projectPath(projectId, "/gitlab/oauth-app"), "PUT", change, true);
+}
+
+/** Remove GitLab OAuth app credentials for one instance (owner only). */
+export function removeGitLabOAuthApp(
+  projectId: string,
+  instanceUrl: string,
+): Promise<{ deleted: boolean }> {
+  return request(
+    projectPath(projectId, `/gitlab/oauth-app?instance_url=${encodeURIComponent(instanceUrl)}`),
+    { method: "DELETE" },
+  );
+}
+
+/** Begin OAuth setup for one link; returns the GitLab authorize URL. */
+export function startGitLabOAuth(
+  projectId: string,
+  linkId: string,
+): Promise<{ authorize_url: string; redirect_uri: string }> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/oauth/start`),
+    "POST",
+    {},
+    true,
+  );
+}
+
 export function createGitLabWebhook(
   projectId: string,
   linkId: string,
@@ -1236,6 +1283,7 @@ export function unlinkGitLabProject(
 /** One channel event decision; live rules act, observe rules only record. */
 export interface ChannelEvent {
   source: string;
+  binding_id?: string | null;
   external_id: string;
   entity_key: string;
   type: string;
@@ -1318,10 +1366,7 @@ export function approveChannelOutbox(
   );
 }
 
-export function rejectChannelOutbox(
-  projectId: string,
-  rowId: string,
-): Promise<ChannelOutboxRow> {
+export function rejectChannelOutbox(projectId: string, rowId: string): Promise<ChannelOutboxRow> {
   return send(projectPath(projectId, `/factory/channels/outbox/${rowId}/reject`), "POST", {}, true);
 }
 

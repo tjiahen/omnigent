@@ -20,6 +20,7 @@ import {
   factoryKeys,
   getChannelIntake,
   listChannelEvents,
+  listGitLabLinks,
   listChannelOutbox,
   rejectChannelOutbox,
   putChannelIntake,
@@ -28,6 +29,7 @@ import {
   writeErrorMessage,
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
+import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
 
 const DECISIONS = [
   "all",
@@ -46,9 +48,11 @@ const DECISIONS = [
 export function FactoryProjectChannels({
   projectId,
   active,
+  canManage = false,
 }: {
   projectId: string;
   active: boolean;
+  canManage?: boolean;
 }) {
   const queryClient = useQueryClient();
   const [decision, setDecision] = useState<(typeof DECISIONS)[number]>("all");
@@ -57,6 +61,10 @@ export function FactoryProjectChannels({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmSave, setConfirmSave] = useState(false);
   const [draftBodies, setDraftBodies] = useState<Record<string, string>>({});
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [selectedChannel, setSelectedChannel] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("channel"),
+  );
 
   const events = useQuery({
     queryKey: [...factoryKeys.channels(projectId), decision],
@@ -66,6 +74,12 @@ export function FactoryProjectChannels({
   const outbox = useQuery({
     queryKey: [...factoryKeys.channels(projectId), "outbox"],
     queryFn: () => listChannelOutbox(projectId),
+    enabled: active,
+    retry: false,
+  });
+  const links = useQuery({
+    queryKey: factoryKeys.gitlabLinks(projectId),
+    queryFn: () => listGitLabLinks(projectId),
     enabled: active,
     retry: false,
   });
@@ -139,12 +153,23 @@ export function FactoryProjectChannels({
     },
   });
 
+  const channels = links.data?.data ?? [];
+  const selected = channels.find((link) => link.id === selectedChannel) ?? null;
+  const visibleEvents = (events.data?.items ?? []).filter(
+    (item) => !selected || !item.binding_id || item.binding_id === selected.id,
+  );
+  const visibleDrafts = (outbox.data?.items ?? []).filter(
+    (row) => row.state === "pending_draft" && (!selected || row.binding_id === selected.id),
+  );
+  const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-base font-semibold">Channels</h2>
         <span className="text-muted-foreground text-sm">
-          Saved intake is authoritative: observe is a true shadow (no legacy tickets), live rules act once. Unsaved projects keep legacy forwarding.
+          Saved intake is authoritative: observe is a true shadow (no legacy tickets), live rules
+          act once. Unsaved projects keep legacy forwarding.
         </span>
         <span className="flex-1" />
         {DECISIONS.map((value) => (
@@ -157,58 +182,101 @@ export function FactoryProjectChannels({
             {value === "all" ? "All" : value.replace("_", " ")}
           </Button>
         ))}
-        <Button size="sm" onClick={() => setEditorOpen(true)}>
+        {canManage && (
+          <Button size="sm" onClick={() => setWizardOpen(true)}>
+            + New channel
+          </Button>
+        )}
+        <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
           Edit intake
         </Button>
       </div>
+      {oauthMessage && <p className="text-sm">{oauthMessage}</p>}
+      {channels.length > 0 && (
+        <section aria-label="Channels" className="flex flex-col gap-2">
+          {channels.length > 1 && (
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant={selected ? "outline" : "default"}
+                onClick={() => setSelectedChannel(null)}
+              >
+                All channels
+              </Button>
+              {channels.map((link) => (
+                <Button
+                  key={link.id}
+                  size="sm"
+                  variant={selected?.id === link.id ? "default" : "outline"}
+                  onClick={() => setSelectedChannel(link.id)}
+                >
+                  {link.project_path ?? `Project ${link.gitlab_project_id}`}
+                </Button>
+              ))}
+            </div>
+          )}
+          {(selected ? [selected] : channels).map((link) => (
+            <p key={link.id} className="text-muted-foreground text-sm">
+              {link.project_path ?? `Project ${link.gitlab_project_id}`} · {link.state} · bot{" "}
+              {link.service_account?.configured
+                ? link.service_account.token_state === "needs_repair"
+                  ? "needs repair"
+                  : `configured (${link.service_account.bot_username ?? "bot"})`
+                : "not configured"}{" "}
+              · webhook signed · last delivery{" "}
+              {link.last_delivery_at ? relativeTime(link.last_delivery_at * 1000) : "never"} ·
+              intake v{intake.data?.version ?? 0} · outbound {outbox.data?.mode ?? "draft"} ·{" "}
+              <a className="underline" href="?connections=gitlab">
+                Manage in Connections
+              </a>
+            </p>
+          ))}
+        </section>
+      )}
       {notice && !editorOpen && <p className="text-sm">{notice}</p>}
       {outbox.data && (
         <section aria-label="Outbound replies" className="flex flex-col gap-2">
-          <h3 className="text-sm font-semibold">
-            Outbound replies · mode {outbox.data.mode}
-          </h3>
-          {outbox.data.items
-            .filter((row) => row.state === "pending_draft")
-            .map((row) => (
-              <div key={row.id} className="flex flex-col gap-2 rounded-md border px-3 py-2">
-                <p className="text-muted-foreground text-xs">
-                  Draft by {row.actor_role} → {row.kind} {row.entity_number}
-                  {row.url ? (
-                    <>
-                      {" · "}
-                      <a className="underline" href={row.url} target="_blank" rel="noreferrer">
-                        open in GitLab
-                      </a>
-                    </>
-                  ) : null}
-                </p>
-                <Textarea
-                  aria-label={`Reply draft for ${row.kind} ${row.entity_number}`}
-                  value={draftBodies[row.id] ?? row.body}
-                  onChange={(event) =>
-                    setDraftBodies((current) => ({ ...current, [row.id]: event.target.value }))
-                  }
-                />
-                <div className="flex gap-2">
-                  <Button
-                    size="sm"
-                    onClick={() => approveDraft.mutate(row)}
-                    disabled={approveDraft.isPending}
-                  >
-                    Approve and send
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => rejectDraft.mutate(row.id)}
-                    disabled={rejectDraft.isPending}
-                  >
-                    Reject
-                  </Button>
-                </div>
+          <h3 className="text-sm font-semibold">Outbound replies · mode {outbox.data.mode}</h3>
+          {visibleDrafts.map((row) => (
+            <div key={row.id} className="flex flex-col gap-2 rounded-md border px-3 py-2">
+              <p className="text-muted-foreground text-xs">
+                Draft by {row.actor_role} → {row.kind} {row.entity_number}
+                {row.url ? (
+                  <>
+                    {" · "}
+                    <a className="underline" href={row.url} target="_blank" rel="noreferrer">
+                      open in GitLab
+                    </a>
+                  </>
+                ) : null}
+              </p>
+              <Textarea
+                aria-label={`Reply draft for ${row.kind} ${row.entity_number}`}
+                value={draftBodies[row.id] ?? row.body}
+                onChange={(event) =>
+                  setDraftBodies((current) => ({ ...current, [row.id]: event.target.value }))
+                }
+              />
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => approveDraft.mutate(row)}
+                  disabled={approveDraft.isPending}
+                >
+                  Approve and send
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => rejectDraft.mutate(row.id)}
+                  disabled={rejectDraft.isPending}
+                >
+                  Reject
+                </Button>
               </div>
-            ))}
-          {outbox.data.items.every((row) => row.state !== "pending_draft") && (
+            </div>
+          ))}
+          {visibleDrafts.length === 0 && (
             <p className="text-muted-foreground text-sm">No reply drafts waiting.</p>
           )}
         </section>
@@ -235,7 +303,7 @@ export function FactoryProjectChannels({
               </tr>
             </thead>
             <tbody>
-              {events.data.items.map((item) => (
+              {visibleEvents.map((item) => (
                 <tr key={item.external_id} className="border-t">
                   <td className="py-1.5 pr-2 whitespace-nowrap">
                     {relativeTime(item.created_at * 1000)}
@@ -279,7 +347,7 @@ export function FactoryProjectChannels({
                   <td className="py-1.5">v{item.config_version}</td>
                 </tr>
               ))}
-              {events.data.items.length === 0 && (
+              {visibleEvents.length === 0 && (
                 <tr>
                   <td colSpan={7} className="text-muted-foreground py-4">
                     No channel events yet. GitLab deliveries will appear here with the decision the
@@ -292,6 +360,11 @@ export function FactoryProjectChannels({
         </>
       )}
 
+      <FactoryNewChannelWizard
+        projectId={projectId}
+        open={wizardOpen}
+        onOpenChange={setWizardOpen}
+      />
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>

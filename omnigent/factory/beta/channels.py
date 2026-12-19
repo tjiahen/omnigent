@@ -1380,6 +1380,7 @@ def _event_view(payload: dict[str, Any]) -> dict[str, Any]:
         key: payload.get(key)
         for key in (
             "source",
+            "binding_id",
             "external_id",
             "entity_key",
             "type",
@@ -1449,6 +1450,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 events.append(
                     {
                         "source": "gitlab",
+                        "binding_id": row.get("binding_id"),
                         "external_id": f"outbox:{row['id']}",
                         "entity_key": f"outbound:{row['kind']}:{row['entity_number']}",
                         "type": "outbound_reply",

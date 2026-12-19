@@ -46,6 +46,27 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   linkGitLabProject: vi.fn(async () => ({ ...LINK, state: "starting", webhook_secret: "s3cret" })),
   setGitLabPolicy: vi.fn(async () => LINK),
   setGitLabServiceAccount: vi.fn(async () => LINK),
+  listGitLabOAuthApps: vi.fn(async () => ({
+    data: [
+      {
+        instance_url: "https://gitlab.example.com",
+        client_id: "app-client-id",
+        configured: true,
+      },
+    ],
+    redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
+  })),
+  setGitLabOAuthApp: vi.fn(async () => ({
+    instance_url: "https://gitlab.example.com",
+    client_id: "app-client-id",
+    configured: true,
+    redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
+  })),
+  removeGitLabOAuthApp: vi.fn(async () => ({ deleted: true })),
+  startGitLabOAuth: vi.fn(async () => ({
+    authorize_url: "https://gitlab.example.com/oauth/authorize?state=x",
+    redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
+  })),
 }));
 
 afterEach(() => {
@@ -87,7 +108,7 @@ describe("FactoryGitLabLinksSettings", () => {
     fireEvent.change(screen.getByLabelText("GitLab project ID"), { target: { value: "42" } });
     fireEvent.click(screen.getByRole("button", { name: "Connect GitLab project" }));
     expect(await screen.findByText("Finish setup in GitLab")).toBeInTheDocument();
-    expect(screen.getByLabelText("Webhook secret")).toHaveValue("s3cret");
+    expect(screen.getByLabelText("Signing token (whsec_…)")).toHaveValue("s3cret");
     expect((screen.getByLabelText("Webhook URL") as HTMLInputElement).value).toContain(
       "/v1/projects/project-1/gitlab/webhooks/link-1",
     );
@@ -103,6 +124,21 @@ describe("FactoryGitLabLinksSettings", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Save events for group/project" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("CEL filter is not valid");
+  });
+
+  it("shows the OAuth app panel, redirect URI and Connect button", async () => {
+    renderSettings();
+    expect(await screen.findByText("GitLab OAuth application")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByLabelText("Redirect URI")).toHaveValue(
+        "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
+      ),
+    );
+    expect(await screen.findByText(/client app-client-id · configured/)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Connect group/project with GitLab OAuth" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Connect with GitLab OAuth")).toBeInTheDocument();
   });
 
   it("shows readers sanitized status without controls", async () => {
