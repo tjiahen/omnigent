@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from omnigent.factory.beta import channels, gitlab_forwarding, kinds
+from omnigent.factory.beta import channels, gitlab_api, gitlab_forwarding, kinds
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -19,7 +19,14 @@ from tests.server.test_factory_beta_gitlab_link import (
     _issue,
     _link,
     _pipeline,
+    _resolve_test_host,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
+
 
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
 

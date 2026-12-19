@@ -74,6 +74,12 @@ def new_signing_secret() -> str:
     return "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
 
 
+def _signatures_match(expected: str, candidate: str) -> bool:
+    if len(expected) != len(candidate):
+        return False
+    return hmac.compare_digest(expected, candidate)
+
+
 def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
     """Whether a delivery proves it came from GitLab with the link's secret.
 
@@ -107,9 +113,11 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
         expected = (
             "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
         )
-        return any(hmac.compare_digest(expected, candidate) for candidate in signature.split())
-    token = headers.get("x-gitlab-token") or headers.get("X-Gitlab-Token")
-    return bool(token) and hmac.compare_digest(secret, token)
+        return any(_signatures_match(expected, candidate) for candidate in signature.split())
+    token = headers.get("x-gitlab-token") or ""
+    if not token or len(token) != len(secret):
+        return False
+    return hmac.compare_digest(secret, token)
 
 
 def validate_cel_filter(expression: str) -> str | None:
@@ -198,7 +206,11 @@ def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
         "draft": bool(attrs.get("draft") or attrs.get("work_in_progress")),
         "actor": user.get("username") or "",
         "tracked": False,
-        "confidential": bool(attrs.get("confidential")),
+        "confidential": bool(
+            attrs.get("confidential")
+            or (payload.get("merge_request") or {}).get("confidential")
+            or (payload.get("issue") or {}).get("confidential")
+        ),
         "entity_number": attrs.get("iid"),
         "title": attrs.get("title") or "",
         "body": attrs.get("description") or attrs.get("note") or "",
@@ -804,6 +816,11 @@ def _channels_stage(
         channels.finish_event(
             store, project.id, claim["key"], channels_done=True, legacy_done=True
         )
+        return True
+    # Observe records the gate decision and must not fall through to legacy
+    # ticket creation, MR comments, labels, or latest_update mutations.
+    if payload.get("mode") == "observe" or payload.get("reason") == "invalid_config":
+        channels.update_event(store, project.id, claim["key"], channels_done=True)
         return True
     if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
         # True shadow: configured intake is authoritative, so observe /

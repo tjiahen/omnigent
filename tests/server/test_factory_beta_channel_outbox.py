@@ -12,7 +12,18 @@ from omnigent.factory.beta import channel_outbox, gitlab_api, gitlab_forwarding
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.tools import BetaToolCall
 from tests.server.test_factory_beta import make as make
-from tests.server.test_factory_beta_gitlab_link import _deliver, _drain, _issue, _link
+from tests.server.test_factory_beta_gitlab_link import (
+    _deliver,
+    _drain,
+    _issue,
+    _link,
+    _resolve_test_host,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
 
 
 def _mock(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
@@ -41,6 +52,14 @@ async def _setup(make: Any, monkeypatch: pytest.MonkeyPatch, *, token: bool = Tr
     requests = _mock(monkeypatch)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
+    live_ticket = (
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
+    )
+    saved_intake = await client.put(
+        f"/v1/projects/{project}/factory/channels/intake",
+        json={"yaml": live_ticket, "confirm_multi_live": True},
+    )
+    assert saved_intake.status_code == 200, saved_intake.text
     if token:
         saved = await client.patch(
             f"/v1/projects/{project}/gitlab/links/{binding['id']}/service-account",

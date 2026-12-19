@@ -87,7 +87,7 @@ describe("FactoryGitLabLinksSettings", () => {
     fireEvent.change(screen.getByLabelText("GitLab project ID"), { target: { value: "42" } });
     fireEvent.click(screen.getByRole("button", { name: "Connect GitLab project" }));
     expect(await screen.findByText("Finish setup in GitLab")).toBeInTheDocument();
-    expect(screen.getByLabelText("Webhook secret")).toHaveValue("s3cret");
+    expect(screen.getByLabelText("Signing token (whsec_…)")).toHaveValue("s3cret");
     expect((screen.getByLabelText("Webhook URL") as HTMLInputElement).value).toContain(
       "/v1/projects/project-1/gitlab/webhooks/link-1",
     );

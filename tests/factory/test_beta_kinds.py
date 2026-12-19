@@ -59,3 +59,17 @@ def test_a_claim_is_workspace_wide_and_held_by_a_project_kind() -> None:
     with pytest.raises(ValueError, match="'holder' isn't a kind under a project"):
         kinds.check_doc_kinds({"claim": claim, "holder": claim})
     kinds.check_doc_kinds({"claim": claim, "holder": DocKind(code=951, cap=1, key=key)})
+
+
+def test_every_doc_kind_has_a_unique_code() -> None:
+    """Stored kind codes are the document identity and must never collide."""
+    codes = [kind.code for kind in kinds.DOC_KINDS.values()]
+    assert len(codes) == len(set(codes))
+    assert kinds.DOC_KINDS["gitlab_binding"].code != kinds.DOC_KINDS["mandate_outcome"].code
+    with pytest.raises(ValueError, match="shared"):
+        kinds.check_doc_kinds(
+            {
+                "one": DocKind(code=960, cap=1, key=kinds.key_format(kinds.ID)),
+                "two": DocKind(code=960, cap=1, key=kinds.key_format(kinds.ID)),
+            }
+        )

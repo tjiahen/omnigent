@@ -86,7 +86,7 @@ def _seed(base_url: str) -> tuple[str, str]:
         base_url,
         f"/v1/projects/{project_id}/gitlab/links",
         {
-            "instance_url": "https://gitlab.example.com",
+            "instance_url": "https://example.com",
             "gitlab_project_id": 42,
             "project_path": "group/project",
             "bot_username": "factory-bot",

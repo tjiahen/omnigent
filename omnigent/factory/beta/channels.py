@@ -321,17 +321,18 @@ def validate_setting(value: object) -> dict[str, Any]:
 
 
 def current_config(project: Any) -> tuple[str, int, dict[str, Rule]]:
-    """Intake YAML, its version (0 = built-in default) and parsed rules."""
+    """Intake YAML, its version (0 = built-in default) and parsed rules.
+
+    :raises ValueError: When stored YAML is present but invalid. Callers fail
+        closed instead of silently substituting the built-in default.
+    """
     setting = factory_settings(project.config).get(SETTING_KEY)
     if isinstance(setting, dict) and isinstance(setting.get("yaml"), str):
-        try:
-            return (
-                setting["yaml"],
-                int(setting.get("version") or 0),
-                parse_intake_yaml(setting["yaml"]),
-            )
-        except ValueError:
-            _logger.warning("Stored channel intake YAML is invalid; using default")
+        return (
+            setting["yaml"],
+            int(setting.get("version") or 0),
+            parse_intake_yaml(setting["yaml"]),
+        )
     return DEFAULT_YAML, 0, parse_intake_yaml(DEFAULT_YAML)
 
 
@@ -349,7 +350,10 @@ def current_rule(project: Any, event_type: str) -> Rule | None:
     """The rule as configured now, for kill-switch rechecks at act time."""
     if not intake_configured(project):
         return None
-    return current_config(project)[2].get(event_type)
+    try:
+        return current_config(project)[2].get(event_type)
+    except ValueError:
+        return None
 
 
 def outbound_mode(project: Any) -> str:
@@ -770,7 +774,21 @@ def decide_and_record(
     claim: dict[str, Any],
 ) -> dict[str, Any]:
     """Gate one pending event in the worker and stamp the decision."""
-    _, version, rules = current_config(project)
+    try:
+        _, version, rules = current_config(project)
+    except ValueError:
+        _logger.warning("Stored channel intake YAML is invalid; dropping the event")
+        fields = {
+            "decision": "dropped",
+            "gate_decision": "dropped",
+            "reason": "invalid_config",
+            "rule": None,
+            "mode": None,
+            "action": None,
+            "config_version": None,
+        }
+        update_event(store, project.id, claim["key"], **fields)
+        return {**claim, "payload": {**claim["payload"], **fields}, "rule": None, "version": 0}
     bot = binding.get("bot_username")
     context = cel_context(event, is_bot=bool(bot and event.get("actor") == bot))
     hard = hard_rule_reason(event, bot)
@@ -1498,8 +1516,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.get(base + "/intake")
     async def get_intake(caller: reader) -> dict[str, Any]:
-        text, version, _ = current_config(caller.project)
         setting = factory_settings(caller.project.config).get(SETTING_KEY) or {}
+        try:
+            text, version, _ = current_config(caller.project)
+        except ValueError as error:
+            raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
         return {
             "yaml": text,
             "version": version,
@@ -1516,7 +1537,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 new_rules = parse_intake_yaml(body.yaml)
             except ValueError as error:
                 raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
-            current_text, version, old_rules = current_config(caller.project)
+            try:
+                current_text, version, old_rules = current_config(caller.project)
+            except ValueError:
+                setting = factory_settings(caller.project.config).get(SETTING_KEY) or {}
+                current_text = str(setting.get("yaml") or "")
+                version = int(setting.get("version") or 0)
+                old_rules = {}
             # Small batches: one rule live at a time, with observe evidence.
             newly_live = [
                 rule
