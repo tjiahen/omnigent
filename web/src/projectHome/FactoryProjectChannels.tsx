@@ -1,0 +1,244 @@
+// Channels: the intake event stream and YAML editor. Observe rules only
+// record decisions; live rules act once (Lead forward, ticket, ignore),
+// optionally batched per rule + entity, and suppress legacy forwarding.
+
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  factoryKeys,
+  getChannelIntake,
+  listChannelEvents,
+  putChannelIntake,
+  rollbackChannelIntake,
+  testChannelIntake,
+  writeErrorMessage,
+} from "@/lib/factoryApi";
+import { relativeTime } from "@/lib/relativeTime";
+
+const DECISIONS = [
+  "all",
+  "pending",
+  "retrying",
+  "routed",
+  "batched",
+  "would_route",
+  "would_batch",
+  "action_failed",
+  "escalated",
+  "dropped",
+  "coalesced",
+] as const;
+
+export function FactoryProjectChannels({
+  projectId,
+  active,
+}: {
+  projectId: string;
+  active: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const [decision, setDecision] = useState<(typeof DECISIONS)[number]>("all");
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [yaml, setYaml] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [confirmSave, setConfirmSave] = useState(false);
+
+  const events = useQuery({
+    queryKey: [...factoryKeys.channels(projectId), decision],
+    queryFn: () => listChannelEvents(projectId, decision === "all" ? null : decision),
+    enabled: active,
+  });
+  const intake = useQuery({
+    queryKey: [...factoryKeys.channels(projectId), "intake"],
+    queryFn: () => getChannelIntake(projectId),
+    enabled: active,
+  });
+
+  useEffect(() => {
+    if (editorOpen && intake.data) setYaml(intake.data.yaml);
+  }, [editorOpen, intake.data]);
+
+  const invalidate = () =>
+    void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
+  const save = useMutation({
+    mutationFn: (confirm: boolean) => putChannelIntake(projectId, yaml, confirm),
+    onSuccess: (saved) => {
+      setNotice(`Saved intake v${saved.version}. Live rules act on the next delivery.`);
+      setConfirmSave(false);
+      setEditorOpen(false);
+      invalidate();
+    },
+    onError: (error) => {
+      const message = writeErrorMessage(error);
+      setNotice(message);
+      setConfirmSave(message.includes("Small batches"));
+    },
+  });
+  const test = useMutation({
+    mutationFn: () => testChannelIntake(projectId, yaml),
+    onSuccess: (result) =>
+      setNotice(
+        `Test vs last ${result.tested}: would route ${result.would_route}, ` +
+          `dropped ${result.dropped}, coalesced ${result.coalesced}, changed ${result.changed}.`,
+      ),
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+  const rollback = useMutation({
+    mutationFn: () => rollbackChannelIntake(projectId),
+    onSuccess: (saved) => {
+      setYaml(saved.yaml);
+      setNotice(`Rolled back; now intake v${saved.version}.`);
+      invalidate();
+    },
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-base font-semibold">Channels</h2>
+        <span className="text-muted-foreground text-sm">
+          Observe rules record decisions; live rules act once and suppress legacy forwarding.
+        </span>
+        <span className="flex-1" />
+        {DECISIONS.map((value) => (
+          <Button
+            key={value}
+            size="sm"
+            variant={decision === value ? "default" : "outline"}
+            onClick={() => setDecision(value)}
+          >
+            {value === "all" ? "All" : value.replace("_", " ")}
+          </Button>
+        ))}
+        <Button size="sm" onClick={() => setEditorOpen(true)}>
+          Edit intake
+        </Button>
+      </div>
+      {notice && !editorOpen && <p className="text-sm">{notice}</p>}
+      {events.isPending ? (
+        <Spinner />
+      ) : events.isError ? (
+        <p className="text-sm">{writeErrorMessage(events.error)}</p>
+      ) : (
+        <>
+          <p className="text-muted-foreground text-sm">
+            Dropped noise: {events.data.dropped_count}
+          </p>
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="text-muted-foreground">
+                <th className="py-1 pr-2 font-medium">Time</th>
+                <th className="py-1 pr-2 font-medium">Event</th>
+                <th className="py-1 pr-2 font-medium">Entity</th>
+                <th className="py-1 pr-2 font-medium">Decision</th>
+                <th className="py-1 pr-2 font-medium">Reason</th>
+                <th className="py-1 pr-2 font-medium">Rule</th>
+                <th className="py-1 font-medium">Config</th>
+              </tr>
+            </thead>
+            <tbody>
+              {events.data.items.map((item) => (
+                <tr key={item.external_id} className="border-t">
+                  <td className="py-1.5 pr-2 whitespace-nowrap">
+                    {relativeTime(item.created_at * 1000)}
+                  </td>
+                  <td className="py-1.5 pr-2">
+                    {item.source} · {item.type}
+                  </td>
+                  <td className="py-1.5 pr-2">{item.entity_key}</td>
+                  <td className="py-1.5 pr-2">
+                    {item.decision.replaceAll("_", " ")}
+                    {item.action ? ` · ${item.action.replaceAll("_", " ")}` : ""}
+                    {item.batch_id ? ` · batch ${item.batch_id.slice(0, 8)}` : ""}
+                  </td>
+                  <td className="py-1.5 pr-2">
+                    {item.reason}
+                    {item.attempts ? ` · attempt ${item.attempts}` : ""}
+                    {item.escalation
+                      ? ` · needs you · cap ${item.escalation.cap}, ${item.escalation.attempts.length} attempts`
+                      : ""}
+                    {item.next_retry_at
+                      ? ` · next retry ${relativeTime(item.next_retry_at * 1000)}`
+                      : ""}
+                    {item.duplicate_count ? ` · dup ×${item.duplicate_count}` : ""}
+                  </td>
+                  <td className="py-1.5 pr-2">{item.rule ?? "—"}</td>
+                  <td className="py-1.5">v{item.config_version}</td>
+                </tr>
+              ))}
+              {events.data.items.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="text-muted-foreground py-4">
+                    No channel events yet. GitLab deliveries will appear here with the decision the
+                    intake rules made.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </>
+      )}
+
+      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Edit intake</DialogTitle>
+            <DialogDescription>
+              Common case is two lines (pipeline_failed: do: …); name, mode, when and batch are
+              optional knobs. Event context is attached automatically, no templating in do:. Saved
+              in project settings
+              {intake.data ? ` · v${intake.data.version}` : ""}. mode: live acts on the next
+              delivery; add batch: 5m or batch: {"{ window: 5m, max: 20 }"} to digest events per
+              rule and entity.
+            </DialogDescription>
+          </DialogHeader>
+          <Textarea
+            aria-label="Intake YAML"
+            className="min-h-72 font-mono text-xs"
+            value={yaml}
+            onChange={(event) => setYaml(event.target.value)}
+          />
+          <p className="text-muted-foreground text-xs">
+            GitLab webhook: derived from rules (merge request, issue, note, pipeline) · secret in
+            Connections.
+          </p>
+          {notice && <p className="text-sm">{notice}</p>}
+          <DialogFooter>
+            {intake.data?.has_previous && (
+              <Button variant="outline" onClick={() => rollback.mutate()}>
+                Rollback
+              </Button>
+            )}
+            <Button variant="outline" onClick={() => test.mutate()} disabled={test.isPending}>
+              Test vs last 100
+            </Button>
+            <Button variant="outline" onClick={() => setEditorOpen(false)}>
+              Cancel
+            </Button>
+            {confirmSave ? (
+              <Button onClick={() => save.mutate(true)} disabled={save.isPending}>
+                Confirm: flip live anyway
+              </Button>
+            ) : (
+              <Button onClick={() => save.mutate(false)} disabled={save.isPending}>
+                Save
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

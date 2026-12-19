@@ -318,6 +318,58 @@ DOC_KINDS: dict[str, DocKind] = {
         burst=200,
         project_total_cap=40_000,
     ),
+    # A project's link to one GitLab project; its payload names the claim key.
+    "gitlab_binding": DocKind(code=121, cap=50, key=key_format(ID)),
+    # Hash of instance URL + GitLab project id, so each GitLab project is linked
+    # to one Factory project in the workspace. The URL itself is in the payload.
+    "gitlab_project": DocKind(
+        code=122,
+        cap=10_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=30,
+        held_by=HeldBy("gitlab_binding", "claim_key"),
+    ),
+    # One processed webhook delivery, keyed by a hash of its delivery id.
+    "gitlab_delivery": DocKind(
+        code=123,
+        cap=20_000,
+        key=key_format(HASH),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+    ),
+    # GitLab work item to Factory ticket, keyed by a hash of instance, project,
+    # kind and iid; the mapping itself is in the payload.
+    "gitlab_ticket": DocKind(code=124, cap=20_000, key=key_format(HASH)),
+    # Two documents per outbound action, enough for 20 an hour over 30 days.
+    # One observed channel event decision, keyed by a hash of source + external id.
+    "channel_event": DocKind(
+        code=126,
+        cap=20_000,
+        key=key_format(HASH),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+    ),
+    # One pending Channels batch per rule + entity, keyed by their hash.
+    "channel_batch": DocKind(
+        code=127,
+        cap=20_000,
+        key=key_format(HASH),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+    ),
+    "gitlab_msg": DocKind(
+        code=125,
+        cap=30_000,
+        key=one_of(
+            key_format(literal("r"), REPLY_ID),
+            key_format(HOUR, HASH, REPLY_ID),
+        ),
+        ttl_days=30,
+    ),
 }
 
 
@@ -342,4 +394,6 @@ EVENT_STREAMS: dict[str, EventStream] = {
     "slack_audit": EventStream(code=102, ttl_days=90),
     "board_reads": EventStream(code=103, ttl_days=30),
     "ticket_intakes": EventStream(code=104, ttl_days=30),
+    "gitlab_audit": EventStream(code=105, ttl_days=90),
+    "channel_audit": EventStream(code=106, ttl_days=90),
 }

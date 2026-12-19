@@ -1,0 +1,1171 @@
+"""GitLab preset + deterministic forwarding into Factory tickets.
+
+Anti-corruption layer: ``normalize_gitlab_event`` is the only place GitLab
+payload field names exist; everything downstream consumes Factory events.
+The receiver verifies, durably enqueues and acks fast; a worker drains the
+queue (Channels gate/act, then legacy forwarding), retrying known-not-acted
+failures (Lead down/busy) with backoff instead of holding the webhook.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import time
+from typing import TYPE_CHECKING, Any
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import channels, gitlab_api
+from omnigent.factory.beta.slack_forwarding import project_router
+from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
+from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.stages import project_stages
+from omnigent.factory.ticket_store import EventActor
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
+    from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+    from omnigent.factory.runtime import FactoryRuntime
+
+_logger = logging.getLogger(__name__)
+
+AUDIT_STREAM = "gitlab_audit"
+DELIVERY_KIND = "gitlab_delivery"
+TICKET_KIND = "gitlab_ticket"
+
+#: Per-link event toggles and their defaults. Notes wait for the bot identity.
+DEFAULT_POLICY: dict[str, bool] = {
+    "issue_opened": True,
+    "mr_lifecycle": True,
+    "mr_updates": False,
+    "pipeline_failed": True,
+    "notes": False,
+}
+
+
+def claim_key(instance_url: str, gitlab_project_id: int) -> str:
+    """The workspace claim key for one GitLab project on one instance."""
+    return hashlib.sha256(f"{instance_url}|{gitlab_project_id}".encode()).hexdigest()[:32]
+
+
+def _hash_key(*parts: object) -> str:
+    return hashlib.sha256("|".join(str(part) for part in parts).encode()).hexdigest()[:32]
+
+
+def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **detail: Any) -> None:
+    """Add a GitLab link event to the project's audit stream; it can be lost."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from omnigent.db.envelope import EnvelopeCipherUnavailableError
+    from omnigent.factory.beta.store import BetaStoreError
+
+    try:
+        store.append_events(project_id, AUDIT_STREAM, [{"v": 1, "action": action, **detail}])
+    except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
+        _logger.warning("Couldn't record a GitLab event (%s)", type(error).__name__)
+
+
+def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
+    """Whether a delivery proves it came from GitLab with the link's secret.
+
+    Prefers the Standard Webhooks signing headers GitLab's signing token
+    sends; falls back to the plain secret-token header.
+    """
+    signature = headers.get("webhook-signature")
+    if signature:
+        message_id = headers.get("webhook-id") or ""
+        timestamp = headers.get("webhook-timestamp") or ""
+        try:
+            age = abs(time.time() - int(timestamp))
+        except ValueError:
+            return False
+        if age > 300:
+            return False
+        signed = f"{message_id}.{timestamp}.".encode() + body
+        expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+        candidates = [part.split(",", 1)[-1] for part in signature.split()]
+        return any(hmac.compare_digest(expected, candidate) for candidate in candidates)
+    token = headers.get("x-gitlab-token") or ""
+    return bool(token) and hmac.compare_digest(secret, token)
+
+
+def validate_cel_filter(expression: str) -> str | None:
+    """An error message when *expression* is not a usable CEL filter, else None."""
+    if len(expression) > 4096:
+        return "The CEL filter is too long"
+    try:
+        import celpy
+        from celpy import Environment
+        from celpy.celtypes import BoolType
+
+        environment = Environment()
+        runner = environment.program(environment.compile(expression))
+        result = runner.evaluate({"event": celpy.json_to_cel(_sample_event())})
+    except Exception as error:  # noqa: BLE001 - any compile/eval failure refuses the filter.
+        return f"The CEL filter is not valid: {type(error).__name__}"
+    if not isinstance(result, BoolType):
+        return "The CEL filter must return true or false"
+    return None
+
+
+def _sample_event() -> dict[str, Any]:
+    return {
+        "entity_kind": "issue",
+        "action": "opened",
+        "labels": [],
+        "branch": "",
+        "draft": False,
+        "actor": "",
+        "tracked": False,
+        "confidential": False,
+    }
+
+
+def _cel_allows(expression: str, event: dict[str, Any]) -> bool:
+    """Evaluate the owner's CEL filter; any failure fails closed."""
+    try:
+        import celpy
+        from celpy import Environment
+
+        environment = Environment()
+        runner = environment.program(environment.compile(expression))
+        return bool(runner.evaluate({"event": celpy.json_to_cel(event)}))
+    except Exception:  # noqa: BLE001 - a broken filter forwards nothing.
+        _logger.warning("GitLab CEL filter failed to evaluate; event dropped")
+        return False
+
+
+_ACTION_MAP = {
+    "open": "opened",
+    "reopen": "reopened",
+    "close": "closed",
+    "merge": "merged",
+    "update": "updated",
+}
+_KIND_MAP = {"issue": "issue", "merge_request": "mr", "pipeline": "pipeline", "note": "note"}
+
+
+def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
+    """GitLab preset: one webhook payload -> one Factory event.
+
+    The only function that knows GitLab field names. An event with no
+    Factory meaning becomes ``unmapped_event`` (stream-only, dropped),
+    never force-fit into a rule.
+    """
+    raw_kind = payload.get("object_kind")
+    attrs = payload.get("object_attributes") or {}
+    user = payload.get("user") or {}
+    labels = [
+        label.get("title")
+        for label in payload.get("labels") or []
+        if isinstance(label, dict) and isinstance(label.get("title"), str)
+    ]
+    entity_kind = _KIND_MAP.get(raw_kind, "unmapped")
+    action = _ACTION_MAP.get(attrs.get("action") or "", attrs.get("action") or "")
+    event: dict[str, Any] = {
+        "source": "gitlab",
+        "entity_kind": entity_kind,
+        "action": action,
+        "labels": labels,
+        "branch": attrs.get("target_branch") or attrs.get("ref") or "",
+        "draft": bool(attrs.get("draft") or attrs.get("work_in_progress")),
+        "actor": user.get("username") or "",
+        "tracked": False,
+        "confidential": bool(attrs.get("confidential")),
+        "entity_number": attrs.get("iid"),
+        "title": attrs.get("title") or "",
+        "body": attrs.get("description") or attrs.get("note") or "",
+        "url": attrs.get("url") or "",
+        "status": attrs.get("status") or "",
+        "commit": attrs.get("sha") or (payload.get("commit") or {}).get("id") or "",
+        "project_ref": (payload.get("project") or {}).get("path_with_namespace") or "",
+        "run_id": attrs.get("id") if raw_kind == "pipeline" else None,
+        "failed_jobs": [],
+    }
+    if raw_kind == "pipeline":
+        merge_request = payload.get("merge_request") or {}
+        event["entity_number"] = merge_request.get("iid")
+        event["title"] = merge_request.get("title") or event["title"]
+        event["url"] = merge_request.get("url") or event["url"]
+        event["failed_jobs"] = [
+            build.get("name")
+            for build in payload.get("builds") or []
+            if isinstance(build, dict) and build.get("status") == "failed"
+        ]
+    if entity_kind == "unmapped":
+        event["type"] = "unmapped_event"
+    elif entity_kind == "pipeline":
+        event["type"] = "pipeline_failed" if event["status"] == "failed" else "pipeline_succeeded"
+    elif entity_kind == "issue":
+        event["type"] = {
+            "opened": "issue_opened",
+            "reopened": "issue_opened",
+            "closed": "issue_closed",
+        }.get(action, f"issue_{action or 'updated'}")
+    elif entity_kind == "mr":
+        event["type"] = {
+            "opened": "mr_opened",
+            "reopened": "mr_opened",
+            "merged": "mr_merged",
+            "closed": "mr_closed",
+        }.get(action, f"mr_{action or 'updated'}")
+    else:
+        event["type"] = "note_created"
+    return event
+
+
+def _toggle_allows(policy: dict[str, Any], event: dict[str, Any]) -> bool:
+    kind, action = event["entity_kind"], event["action"]
+    if kind == "issue":
+        return bool(policy.get("issue_opened", True)) and action in (
+            "opened",
+            "reopened",
+            "closed",
+        )
+    if kind == "mr":
+        if action in ("opened", "reopened", "merged", "closed"):
+            return bool(policy.get("mr_lifecycle", True))
+        return bool(policy.get("mr_updates", False))
+    if kind == "pipeline":
+        return bool(policy.get("pipeline_failed", True)) and event.get("status") in (
+            "failed",
+            "success",
+        )
+    if kind == "note":
+        return bool(policy.get("notes", False))
+    return False
+
+
+def lead_available(factory: FactoryRuntime, project: Project) -> bool:
+    """Whether the project's Lead/router has a live session to take input."""
+    identity = project_router(factory, project)
+    return identity is not None and factory.live_identity_session(project, identity) is not None
+
+
+def _ticket_key(binding: dict[str, Any], kind: str, iid: Any) -> str:
+    return _hash_key(binding["instance_url"], binding["gitlab_project_id"], kind, iid)
+
+
+def _mapped_ticket(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+) -> dict[str, Any] | None:
+    kinds = (
+        ("merge_request", "issue")
+        if event["entity_kind"] == "pipeline"
+        else ("merge_request" if event["entity_kind"] == "mr" else event["entity_kind"],)
+    )
+    for kind in kinds:
+        if event.get("entity_number") is None:
+            continue
+        doc = store.get_doc(
+            project_id, TICKET_KIND, _ticket_key(binding, kind, event["entity_number"])
+        )
+        if doc is not None and doc.payload.get("v") == 1:
+            return doc.payload
+    if event["entity_kind"] == "pipeline" and event.get("commit"):
+        doc = store.get_doc(
+            project_id,
+            TICKET_KIND,
+            _hash_key(
+                binding["instance_url"], binding["gitlab_project_id"], "sha", event["commit"]
+            ),
+        )
+        if doc is not None and doc.payload.get("v") == 1:
+            return doc.payload
+    return None
+
+
+def _create_ticket(
+    factory: FactoryRuntime,
+    project: Project,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    enrichment: dict[str, Any] | None = None,
+) -> str:
+    label = "merge request" if event["entity_kind"] in ("mr", "pipeline") else "issue"
+    title = defuse_tags(
+        f"GitLab {label} !{event['entity_number']}: {event['title']}"[:200], WRAPPER_TAGS
+    )
+    description = fenced_data(
+        "GITLAB_EVENT",
+        f"From GitLab {label} {event['url']} by {event['actor']}",
+        event["body"][:8000]
+        + (
+            f"\n\nGitLab enrichment: {gitlab_api.enrichment_text(enrichment)}"
+            if enrichment and gitlab_api.enrichment_text(enrichment)
+            else ""
+        ),
+    )
+
+    def choose(current: Project | None) -> tuple[str, dict[str, Any]]:
+        if current is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        stage = project_stages(factory_settings(current.config)).initial
+        return stage.id, {"stage": stage.snapshot()}
+
+    ticket = factory.tickets.create_ticket(
+        project.id,
+        title=title,
+        description=description,
+        choose_stage=choose,
+        actor=EventActor(user_id=project.user_id),
+        # requested_by names the project owner's account (the relay/service
+        # identity); the GitLab author is provenance, kept as a label.
+        requested_by=project.user_id,
+        labels=[
+            *[{"key": "gitlab", "value": name} for name in event["labels"][:20]],
+            *([{"key": "gitlab-author", "value": event["actor"]}] if event.get("actor") else []),
+        ],
+        payload={
+            "source": {
+                "gitlab": {
+                    "instance_url": binding["instance_url"],
+                    "project_id": binding["gitlab_project_id"],
+                    "kind": event["entity_kind"],
+                    "entity_number": event["entity_number"],
+                    "url": event["url"],
+                    "external_ref": event["url"],
+                    "actor": event["actor"],
+                }
+            }
+        },
+    )
+    factory.ticket_events_written(ticket)
+    return ticket.id
+
+
+def deliver_to_lead(
+    factory: FactoryRuntime,
+    project: Project,
+    text: str,
+    stable_id: str,
+    lead_deliver: Any,
+) -> tuple[str | None, str | None]:
+    """Forward one message to the live Lead/router session.
+
+    Returns ``(session_id, None)`` or ``(None, failure_reason)``. Audited
+    refusal, Slack-watcher style: no live Lead or an offline runner records
+    ``action_failed`` instead of silently dropping the event. A busy Lead is
+    not a failure: turn delivery saves the message as a pending input and
+    the session drain delivers it in order, so busy returns accepted.
+    """
+    identity = project_router(factory, project)
+    session = factory.live_identity_session(project, identity) if identity is not None else None
+    if session is None:
+        return None, "lead_not_started"
+    if lead_deliver is None:
+        return None, "delivery_unavailable"
+    try:
+        accepted = lead_deliver(session.id, text, stable_id)
+    except Exception:
+        _logger.warning("Channels Lead delivery failed", exc_info=True)
+        return None, "delivery_error"
+    if accepted is True:
+        return session.id, None
+    return None, "runner_offline" if accepted is None else "delivery_refused"
+
+
+def _channels_ticket(
+    factory: FactoryRuntime,
+    project: Project,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    summaries: list[dict[str, Any]],
+) -> str:
+    """Deterministic ticket create-or-comment for a live ``do: ticket`` rule."""
+    store = factory.beta
+    mapped = _mapped_ticket(store, project.id, binding, event)
+    if mapped is not None:
+        ticket_id = mapped["ticket_id"]
+        digest = "; ".join(
+            f"{item['type']} !{item['entity_number']}"
+            + (f" ({item['url']})" if item.get("url") else "")
+            for item in summaries
+        )
+        appended = factory.tickets.append_event(
+            project.id,
+            ticket_id,
+            kind="comment",
+            payload={
+                "text": defuse_tags(f"GitLab channel event: {digest}", WRAPPER_TAGS),
+                "source": {"gitlab": True, "channels": True},
+            },
+            actor=EventActor(user_id=project.user_id),
+        )
+        if appended is not None:
+            factory.ticket_events_written(appended)
+            return ticket_id
+        # Mapped ticket is gone: recreate and remap instead of failing.
+    ticket_id = _create_ticket(factory, project, binding, event)
+    kind = "merge_request" if event["entity_kind"] in ("pipeline", "mr") else event["entity_kind"]
+    store.put_doc(
+        project.id,
+        TICKET_KIND,
+        _ticket_key(binding, kind, event["entity_number"]),
+        {
+            "v": 1,
+            "ticket_id": ticket_id,
+            "kind": kind,
+            "entity_number": event["entity_number"],
+            "url": event["url"],
+        },
+    )
+    return ticket_id
+
+
+RETRYABLE_REASONS = frozenset(
+    {"lead_not_started", "runner_offline", "delivery_unavailable", "delivery_refused"}
+)
+
+
+def _act(
+    factory: FactoryRuntime,
+    project: Project,
+    binding: dict[str, Any],
+    *,
+    rule_name: str,
+    action: str,
+    instruction: str,
+    version: int,
+    event: dict[str, Any],
+    summaries: list[dict[str, Any]],
+    stable_id: str,
+    lead_deliver: Any,
+) -> dict[str, Any]:
+    """Run one live action; outcome carries ``retryable`` when known not acted.
+
+    ``delivery_error`` may have landed (response lost): outcome unknown,
+    never retried, so the Lead is not woken twice.
+    """
+    try:
+        if action == "ignore":
+            return {"decision": "routed", "reason": "rule_ignore", "action": action}
+        if action == "ticket":
+            ticket_id = _channels_ticket(factory, project, binding, event, summaries)
+            return {
+                "decision": "routed",
+                "reason": "mode_live",
+                "action": action,
+                "ticket_id": ticket_id,
+            }
+        enrichment_note = None
+        if event.get("entity_kind") in ("pipeline", "mr"):
+            enrichment, token_rejected = gitlab_api.enrich(binding, event)
+            if token_rejected:
+                _mark_token_needs_repair(factory.beta, project.id, str(binding.get("_id") or ""))
+            jobs = (enrichment or {}).get("failed_jobs") or []
+            if jobs:
+                summaries = [{**item, "failed_jobs": jobs} for item in summaries]
+            elif enrichment is None:
+                enrichment_note = "unavailable"
+        text = channels.lead_message(rule_name, version, summaries, instruction)
+        session_id, failure = deliver_to_lead(factory, project, text, stable_id, lead_deliver)
+        if failure is not None:
+            return {
+                "decision": "action_failed",
+                "reason": failure,
+                "action": action,
+                "retryable": failure in RETRYABLE_REASONS,
+                "enrichment": enrichment_note,
+            }
+        return {
+            "decision": "routed",
+            "reason": "mode_live",
+            "action": action,
+            "lead_session_id": session_id,
+            "enrichment": enrichment_note,
+        }
+    except Exception:
+        _logger.warning("Channels live action failed", exc_info=True)
+        return {"decision": "action_failed", "reason": "action_error", "action": action}
+
+
+def _escalate(
+    factory: FactoryRuntime,
+    project: Project,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    *,
+    rule_name: str,
+    entity_key: str,
+    cap: int,
+    attempts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Attempt cap reached: human-visible escalation, no further Lead wake.
+
+    Stream row carries the evidence; a mapped ticket gets one deterministic
+    comment per cap episode (reset by pipeline success).
+    """
+    evidence = {"cap": cap, "attempts": attempts, "needs_you": True}
+    store = factory.beta
+    if not channels.escalated_since_success(store, project.id, rule_name, entity_key):
+        mapped = _mapped_ticket(store, project.id, binding, event)
+        if mapped is not None:
+            lines = [
+                f"Channels rule {rule_name} hit its attempt cap ({cap}) for "
+                f"{entity_key}; no further Lead wakes until pipeline success.",
+                "Attempts:",
+            ]
+            for attempt in attempts:
+                lines.append(
+                    f"- run {attempt.get('run_id')} at {attempt.get('commit')}: "
+                    f"failed jobs {', '.join(attempt.get('failed_jobs') or []) or 'unknown'}"
+                )
+            appended = factory.tickets.append_event(
+                project.id,
+                mapped["ticket_id"],
+                kind="comment",
+                payload={
+                    "text": defuse_tags("\n".join(lines), WRAPPER_TAGS),
+                    "source": {"gitlab": True, "channels": "escalation"},
+                },
+                actor=EventActor(user_id=project.user_id),
+                latest_update="Needs you: attempt cap",
+            )
+            if appended is not None:
+                factory.ticket_events_written(appended)
+                evidence["ticket_id"] = mapped["ticket_id"]
+    return {"decision": "escalated", "reason": "attempt_cap", "escalation": evidence}
+
+
+def _flush_batch(
+    factory: FactoryRuntime,
+    project: Project,
+    binding: dict[str, Any],
+    batch: dict[str, Any],
+    lead_deliver: Any,
+) -> None:
+    if batch.get("action") == "lead_forward":
+        attempts = channels.attempt_history(
+            factory.beta, project.id, batch["rule"], batch["entity_key"]
+        )
+        cap = int(batch.get("max_attempts") or 3)
+        if len(attempts) >= cap:
+            outcome = _escalate(
+                factory,
+                project,
+                binding,
+                batch.get("latest_event") or {},
+                rule_name=batch["rule"],
+                entity_key=batch["entity_key"],
+                cap=cap,
+                attempts=attempts,
+            )
+            channels.finish_batch(factory.beta, project.id, batch, **outcome)
+            return
+    outcome = _act(
+        factory,
+        project,
+        binding,
+        rule_name=batch["rule"],
+        action=batch["action"],
+        instruction=batch["do"],
+        version=int(batch.get("config_version") or 0),
+        event=batch.get("latest_event") or {},
+        summaries=batch.get("events") or [],
+        stable_id=batch["batch_id"],
+        lead_deliver=lead_deliver,
+    )
+    if outcome.pop("retryable", False):
+        channels.retry_batch(factory.beta, project.id, batch, outcome["reason"])
+        return
+    channels.finish_batch(factory.beta, project.id, batch, **outcome)
+
+
+def _channels_stage(
+    factory: FactoryRuntime,
+    project: Project,
+    binding_id: str,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    claim: dict[str, Any],
+    lead_deliver: Any,
+) -> bool:
+    """Gate and act in the worker. True suppresses legacy forwarding.
+
+    Retryable Lead failures reschedule the event; the recorded rule snapshot
+    is reused so a config edit mid-retry does not change the action.
+    """
+    store = factory.beta
+    payload = claim["payload"]
+    if payload.get("channels_done"):
+        return bool(payload.get("suppress_legacy"))
+    if payload.get("gate_decision") is None:
+        claim = channels.decide_and_record(store, project, binding, event, claim)
+        payload = claim["payload"]
+    if payload.get("reason") == "duplicate_business_key":
+        channels.finish_event(
+            store, project.id, claim["key"], channels_done=True, legacy_done=True
+        )
+        return True
+    if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
+        channels.update_event(store, project.id, claim["key"], channels_done=True)
+        return False
+    rule = channels.Rule(
+        event_type=payload["type"],
+        name=payload.get("rule") or payload["type"],
+        mode="live",
+        when=None,
+        do=payload.get("rule_do") or "lead",
+        batch_window=payload.get("rule_batch_window"),
+        batch_max=payload.get("rule_batch_max") or channels.BATCH_MAX_DEFAULT,
+        max_attempts=payload.get("rule_max_attempts") or 3,
+    )
+    if rule.batch_window is not None and not payload.get("batch_id"):
+        batch = channels.join_batch(store, project, binding_id, rule, event, claim)
+        if batch is None:
+            channels.finish_event(
+                store,
+                project.id,
+                claim["key"],
+                decision="action_failed",
+                reason="batch_join_failed",
+                channels_done=True,
+                legacy_done=True,
+            )
+            return True
+        channels.update_event(
+            store,
+            project.id,
+            claim["key"],
+            channels_done=True,
+            suppress_legacy=True,
+            state="batched",
+            decision="batched",
+        )
+        claimed = channels.claim_batch_flush(store, project.id, batch["key"])
+        if claimed is not None:
+            _flush_batch(factory, project, binding, claimed, lead_deliver)
+        return True
+    if rule.action == "lead_forward":
+        attempts = channels.attempt_history(
+            store,
+            project.id,
+            rule.name,
+            claim["entity_key"] or payload.get("entity_key") or "",
+            exclude_external_id=payload.get("external_id"),
+        )
+        if len(attempts) >= rule.max_attempts:
+            outcome = _escalate(
+                factory,
+                project,
+                binding,
+                event,
+                rule_name=rule.name,
+                entity_key=claim["entity_key"] or payload.get("entity_key") or "",
+                cap=rule.max_attempts,
+                attempts=attempts,
+            )
+            channels.finish_event(
+                store,
+                project.id,
+                claim["key"],
+                channels_done=True,
+                legacy_done=True,
+                suppress_legacy=True,
+                **outcome,
+            )
+            return True
+    outcome = _act(
+        factory,
+        project,
+        binding,
+        rule_name=rule.name,
+        action=rule.action,
+        instruction=rule.do,
+        version=int(payload.get("config_version") or 0),
+        event=event,
+        summaries=[channels.event_summary(event, payload["type"])],
+        stable_id=claim["key"],
+        lead_deliver=lead_deliver,
+    )
+    if outcome.pop("retryable", False):
+        channels.schedule_retry(store, project.id, claim["key"], payload, outcome["reason"])
+        return True
+    channels.finish_event(
+        store,
+        project.id,
+        claim["key"],
+        channels_done=True,
+        legacy_done=True,
+        suppress_legacy=True,
+        **outcome,
+    )
+    return True
+
+
+class _LeadUnavailable(Exception):
+    """Legacy forwarding cannot run yet; retry the whole event later."""
+
+
+def _legacy_stage(
+    factory: FactoryRuntime,
+    project: Project,
+    binding_id: str,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    delivery_id: str,
+) -> dict[str, Any]:
+    """Legacy GitLab forwarding, in the worker. Raises _LeadUnavailable."""
+    store = factory.beta
+    mapped = _mapped_ticket(store, project.id, binding, event)
+    if event["confidential"]:
+        record(store, project.id, "delivery_skipped", binding_id=binding_id, reason="confidential")
+        return {"status": "skipped", "reason": "confidential"}
+    bot = binding.get("bot_username")
+    tracking_only = bool(
+        bot
+        and event["actor"] == bot
+        and event["entity_kind"] == "mr"
+        and event["action"] in ("opened", "reopened")
+    )
+    if bot and event["actor"] == bot and event["entity_kind"] != "pipeline" and not tracking_only:
+        return {"status": "ignored", "reason": "bot event"}
+    if event["entity_kind"] == "pipeline" and not event["tracked"]:
+        return {"status": "ignored", "reason": "untracked MR"}
+    if tracking_only and event["tracked"]:
+        key = _ticket_key(binding, "merge_request", event["entity_number"])
+        updated = store.update_doc(
+            project.id,
+            TICKET_KIND,
+            key,
+            lambda current: {**current, "url": event["url"], "title": event["title"][:200]},
+        )
+        if not updated and mapped is not None:
+            store.put_doc(
+                project.id,
+                TICKET_KIND,
+                key,
+                {
+                    "v": 1,
+                    "ticket_id": mapped["ticket_id"],
+                    "kind": "merge_request",
+                    "entity_number": event["entity_number"],
+                    "url": event["url"],
+                    "title": event["title"][:200],
+                },
+            )
+        return {"status": "ignored", "reason": "already tracked"}
+    if not tracking_only:
+        policy = {**DEFAULT_POLICY, **(binding.get("policy") or {})}
+        if not _toggle_allows(policy, event):
+            return {"status": "ignored", "reason": "toggle off"}
+        expression = binding.get("cel_filter")
+        if expression and not _cel_allows(
+            expression, {key: event[key] for key in _sample_event()}
+        ):
+            return {"status": "ignored", "reason": "CEL filter"}
+    # Lead down never holds the webhook: the event is already acked and
+    # durable, so retry from the queue instead of refusing the delivery.
+    if not tracking_only and not lead_available(factory, project):
+        record(store, project.id, "forwarding_deferred", binding_id=binding_id)
+        raise _LeadUnavailable
+    dedup_key = _hash_key(binding_id, delivery_id)
+    if not store.put_doc(
+        project.id,
+        DELIVERY_KIND,
+        dedup_key,
+        {"v": 1, "binding_id": binding_id, "kind": event["entity_kind"], "at": int(time.time())},
+        insert_only=True,
+    ):
+        return {"status": "duplicate"}
+    enrichment, token_rejected = gitlab_api.enrich(binding, event)
+    if token_rejected:
+        _mark_token_needs_repair(store, project.id, binding_id)
+    ticket_id = mapped.get("ticket_id") if mapped else None
+    created = False
+    if (
+        ticket_id is None
+        and event["entity_kind"] in ("issue", "mr")
+        and event["action"] in ("opened", "reopened")
+    ):
+        ticket_id = _create_ticket(factory, project, binding, event, enrichment)
+        created = True
+        store.put_doc(
+            project.id,
+            TICKET_KIND,
+            _ticket_key(
+                binding,
+                "merge_request" if event["entity_kind"] == "mr" else "issue",
+                event["entity_number"],
+            ),
+            {
+                "v": 1,
+                "ticket_id": ticket_id,
+                "kind": event["entity_kind"],
+                "entity_number": event["entity_number"],
+                "url": event["url"],
+                "ci_state": None,
+            },
+        )
+    if ticket_id is not None and not created:
+        _append_update(factory, project, ticket_id, event)
+    if ticket_id is not None and event["entity_kind"] == "pipeline":
+        _record_ci_state(store, project.id, binding, event, ticket_id)
+        _outbound_ci(store, project, binding_id, binding, event, ticket_id, enrichment)
+    record(
+        store,
+        project.id,
+        "delivery_processed",
+        binding_id=binding_id,
+        kind=event["entity_kind"],
+        event_action=event["action"],
+        ticket_id=ticket_id,
+        created=created,
+        tracking_only=tracking_only,
+    )
+    return {
+        "status": "processed",
+        "ticket_id": ticket_id,
+        "created": created,
+        "tracking_only": tracking_only,
+    }
+
+
+def process_event(
+    factory: FactoryRuntime,
+    project: Project,
+    payload: dict[str, Any],
+    binding_for: Any,
+    lead_deliver: Any,
+) -> None:
+    """Process one claimed pending event: Channels stage, then legacy."""
+    store = factory.beta
+    key = channels._event_key(payload.get("source") or "gitlab", payload["external_id"])
+    event = dict(payload.get("pending_event") or {})
+    binding_id = payload.get("binding_id") or ""
+    try:
+        binding = {**binding_for(binding_id), "_id": binding_id}
+    except Exception:  # noqa: BLE001 - link gone; row must not retry forever.
+        channels.finish_event(
+            store,
+            project.id,
+            key,
+            decision="action_failed",
+            reason="binding_gone",
+            channels_done=True,
+            legacy_done=True,
+        )
+        return
+    mapped = _mapped_ticket(store, project.id, binding, event)
+    event["tracked"] = mapped is not None
+    claim = {"key": key, "payload": payload, "entity_key": payload.get("entity_key")}
+    # A stale processing claim whose live action may already have landed is
+    # never re-acted: outcome unknown beats a duplicate Lead wake.
+    if (
+        payload.get("stale_reclaim")
+        and not payload.get("channels_done")
+        and payload.get("gate_decision") in ("routed", "batched")
+        and not payload.get("batch_id")
+    ):
+        channels.finish_event(
+            store,
+            project.id,
+            key,
+            decision="action_failed",
+            reason="outcome_unknown",
+            channels_done=True,
+            legacy_done=True,
+        )
+        return
+    try:
+        suppress = _channels_stage(
+            factory, project, binding_id, binding, event, claim, lead_deliver
+        )
+    except Exception:
+        _logger.warning("Channels stage failed", exc_info=True)
+        channels.finish_event(
+            store,
+            project.id,
+            key,
+            decision="action_failed",
+            reason="action_error",
+            channels_done=True,
+            legacy_done=True,
+        )
+        return
+    # Re-read: the stage may have rescheduled (retrying) or finished the row.
+    current = store.get_doc(project.id, channels.EVENT_KIND, key)
+    current_payload = current.payload if current is not None else {}
+    if current_payload.get("state") in ("retrying", "failed", "done", "batched"):
+        return
+    if suppress:
+        channels.finish_event(store, project.id, key, channels_done=True, legacy_done=True)
+        return
+    try:
+        _legacy_stage(factory, project, binding_id, binding, event, payload["delivery_id"])
+    except _LeadUnavailable:
+        channels.schedule_retry(store, project.id, key, payload, "lead_not_started")
+        return
+    except Exception:
+        _logger.warning("Legacy GitLab forwarding failed", exc_info=True)
+        channels.finish_event(
+            store,
+            project.id,
+            key,
+            decision="action_failed",
+            reason="legacy_error",
+            channels_done=True,
+            legacy_done=True,
+        )
+        return
+    channels.finish_event(
+        store,
+        project.id,
+        key,
+        decision=current_payload.get("gate_decision") or current_payload.get("decision"),
+        channels_done=True,
+        legacy_done=True,
+    )
+
+
+def drain_project(
+    factory: FactoryRuntime,
+    project: Project,
+    binding_for: Any,
+    lead_deliver: Any = None,
+) -> int:
+    """Drain due pending events (oldest first) and due batches for a project.
+
+    Explicit and synchronous so tests drive it with an injected clock;
+    the background worker calls this on a tick. Returns events processed.
+    """
+    store = factory.beta
+    processed = 0
+    for item in channels.due_events(store, project.id):
+        claimed = channels.claim_processing(
+            store,
+            project.id,
+            channels._event_key(item.get("source") or "gitlab", item["external_id"]),
+        )
+        if claimed is None:
+            continue
+        process_event(factory, project, claimed, binding_for, lead_deliver)
+        processed += 1
+    for batch in channels.pending_batches(store, project.id):
+        claimed_batch = channels.claim_batch_flush(store, project.id, batch["key"])
+        if claimed_batch is None:
+            continue
+        try:
+            binding = {
+                **binding_for(claimed_batch.get("binding_id") or ""),
+                "_id": claimed_batch.get("binding_id"),
+            }
+        except Exception:  # noqa: BLE001 - link gone; batch must not retry forever.
+            channels.finish_batch(
+                store, project.id, claimed_batch, decision="action_failed", reason="binding_gone"
+            )
+            continue
+        _flush_batch(factory, project, binding, claimed_batch, lead_deliver)
+    return processed
+
+
+def handle_delivery(
+    factory: FactoryRuntime,
+    project: Project,
+    binding_id: str,
+    payload: dict[str, Any],
+    delivery_id: str,
+) -> dict[str, Any]:
+    """Verify-time entry: translate, durably enqueue, ack. Work is async."""
+    event = normalize_gitlab_event(payload)
+    claim = channels.enqueue_delivery(factory.beta, project, binding_id, event, delivery_id)
+    if claim is None:
+        raise OmnigentError(
+            "The delivery could not be recorded; retry", code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE
+        )
+    return {
+        "object": "gitlab_delivery",
+        "status": "accepted" if claim["inserted"] else "duplicate",
+        "queued": bool(claim["inserted"]),
+    }
+
+
+def _append_update(
+    factory: FactoryRuntime, project: Project, ticket_id: str, event: dict[str, Any]
+) -> None:
+    if event["entity_kind"] == "pipeline":
+        text = (
+            f"GitLab pipeline {event.get('status')} for MR !{event['entity_number']}"
+            + (
+                f"; failed jobs: {', '.join(event.get('failed_jobs') or [])}"
+                if event.get("failed_jobs")
+                else ""
+            )
+            + f" ({event['url']})"
+        )
+        latest = "CI red" if event.get("status") == "failed" else "CI green"
+    elif event["entity_kind"] == "note":
+        text = f"GitLab note by {event['actor']}: {event['body'][:2000]}"
+        latest = None
+    else:
+        text = (
+            f"GitLab {event['entity_kind']} !{event['entity_number']} {event['action']} "
+            f"by {event['actor']} ({event['url']})"
+        )
+        latest = None
+    appended = factory.tickets.append_event(
+        project.id,
+        ticket_id,
+        kind="comment",
+        payload={"text": defuse_tags(text, WRAPPER_TAGS), "source": {"gitlab": True}},
+        actor=EventActor(user_id=project.user_id),
+        latest_update=latest,
+    )
+    if appended is not None:
+        factory.ticket_events_written(appended)
+
+
+def _record_ci_state(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    ticket_id: str,
+) -> None:
+    """CI state as server state on the mapping, independent of the wake."""
+    state = "red" if event.get("status") == "failed" else "green"
+    key = _ticket_key(binding, "merge_request", event["entity_number"])
+
+    def change(payload: dict[str, Any]) -> dict[str, Any]:
+        return {**payload, "ci_state": state, "ci_sha": event.get("commit")}
+
+    if not store.update_doc(project_id, TICKET_KIND, key, change):
+        store.put_doc(
+            project_id,
+            TICKET_KIND,
+            key,
+            {
+                "v": 1,
+                "ticket_id": ticket_id,
+                "kind": "merge_request",
+                "entity_number": event["entity_number"],
+                "url": event["url"],
+                "ci_state": state,
+                "ci_sha": event.get("commit"),
+            },
+        )
+    if event.get("commit"):
+        store.put_doc(
+            project_id,
+            TICKET_KIND,
+            _hash_key(
+                binding["instance_url"], binding["gitlab_project_id"], "sha", event["commit"]
+            ),
+            {
+                "v": 1,
+                "ticket_id": ticket_id,
+                "kind": "merge_request",
+                "entity_number": event["entity_number"],
+                "url": event["url"],
+                "ci_state": state,
+            },
+        )
+
+
+def _mark_token_needs_repair(
+    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
+) -> None:
+    """Surface a rejected/expired service token as needs-repair on the link."""
+    store.update_claim_metadata(
+        project_id,
+        "gitlab_binding",
+        binding_id,
+        {"state": "needs_repair", "token_state": "needs_repair"},
+        claim_kind="gitlab_project",
+    )
+    record(store, project_id, "token_needs_repair", binding_id=binding_id)
+
+
+def _outbound_ci(
+    store: SqlAlchemyBetaFactoryStore,
+    project: Project,
+    binding_id: str,
+    binding: dict[str, Any],
+    event: dict[str, Any],
+    ticket_id: str,
+    enrichment: dict[str, Any] | None,
+) -> None:
+    """Comment and label the MR as the service account; never fail delivery.
+
+    Each action is reserved in the outbound ledger first, so a redelivered
+    webhook or a retry never double-posts, and an unknown outcome is
+    recorded unconfirmed rather than retried. The bot's own resulting
+    note/label events are ignored inbound by the bot hard rule.
+    """
+    if not binding.get("service_token") or gitlab_api.token_expired(binding):
+        if binding.get("service_token"):
+            _mark_token_needs_repair(store, project.id, binding_id)
+        return
+    failed = event.get("status") == "failed"
+    jobs = (enrichment or {}).get("failed_jobs") or event.get("failed_jobs") or []
+    body = (
+        "Factory: CI is red for this merge request"
+        + (f" (failed jobs: {', '.join(jobs)})" if jobs else "")
+        + f". Tracked on Factory ticket {ticket_id}; the assigned role has been woken."
+        if failed
+        else f"Factory: CI is green again. Tracked on Factory ticket {ticket_id}."
+    )
+    actions = [
+        (
+            "comment",
+            lambda: gitlab_api.post_comment(
+                binding, "merge_request", event["entity_number"], body
+            ),
+        ),
+        (
+            "label",
+            lambda: gitlab_api.set_labels(
+                binding,
+                "merge_request",
+                event["entity_number"],
+                add="factory::ci-red" if failed else None,
+                remove=None if failed else "factory::ci-red",
+            ),
+        ),
+    ]
+    for action, call in actions:
+        action_id = gitlab_api.outbound_id(
+            binding_id,
+            "merge_request",
+            event["entity_number"],
+            action,
+            event.get("status"),
+            event.get("commit"),
+        )
+        digest = gitlab_api.outbound_id(action, body if action == "comment" else "factory::ci-red")
+        reservation = gitlab_api.reserve_outbound(
+            store,
+            project.id,
+            action_id,
+            digest,
+            f"{binding_id}:merge_request:{event['entity_number']}",
+        )
+        if reservation.status != "reserved":
+            record(
+                store,
+                project.id,
+                "outbound_skipped",
+                binding_id=binding_id,
+                reason=reservation.status,
+                ticket_id=ticket_id,
+            )
+            continue
+        result = call()
+        outcome = "posted" if result.ok else "unconfirmed" if result.unconfirmed else "failed"
+        gitlab_api.record_outbound_outcome(store, project.id, action_id, outcome)
+        record(
+            store,
+            project.id,
+            "outbound_" + outcome,
+            binding_id=binding_id,
+            reason=action,
+            ticket_id=ticket_id,
+        )
+        if result.token_rejected:
+            _mark_token_needs_repair(store, project.id, binding_id)
+            return
