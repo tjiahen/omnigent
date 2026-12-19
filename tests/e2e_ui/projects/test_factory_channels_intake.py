@@ -14,10 +14,19 @@ Film it (PR Demo evidence, mock GitLab):
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import threading
 import time
 import uuid
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -36,10 +45,13 @@ _BEAT_MS = 1200
 
 
 @pytest.fixture(scope="module")
-def channels_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """A dedicated server with Factory boards on; yields its URL."""
+def channels_server(
+    built_spa: None, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[str, Path]]:
+    """A dedicated server with Factory boards on; yields (URL, server tmp dir)."""
+    server_tmp = tmp_path_factory.mktemp("channels_server")
     with isolated_local_server(
-        tmp_path_factory.mktemp("channels_server"),
+        server_tmp,
         env={
             "OMNIGENT_FEATURES": "factory,project_kanban",
             "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
@@ -49,7 +61,7 @@ def channels_server(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -
         cwd=compat_server_cwd(),
         health_timeout=180.0,
     ) as base_url:
-        yield base_url
+        yield base_url, server_tmp
 
 
 def _post(base_url: str, path: str, body: dict[str, Any], **kw: Any) -> dict[str, Any]:
@@ -175,10 +187,11 @@ def _seed(base_url: str) -> tuple[str, str]:
 
 @_DESKTOP
 @pytest.mark.timeout(600)
-def test_channels_stream_and_flip_rule_live(page: Page, channels_server: str) -> None:
-    project_id, name = _seed(channels_server)
+def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[str, Path]) -> None:
+    base_url, _server_tmp = channels_server
+    project_id, name = _seed(base_url)
 
-    page.goto(f"{channels_server}/projects/{name}?projectId={project_id}")
+    page.goto(f"{base_url}/projects/{name}?projectId={project_id}")
     channels_tab = page.get_by_role("link", name="Channels", exact=True)
     expect(channels_tab).to_be_visible(timeout=60_000)
     page.wait_for_timeout(_BEAT_MS)
@@ -214,6 +227,382 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: str) ->
     page.wait_for_timeout(_BEAT_MS)
 
     # API cross-check: saved YAML is live, version bumped once.
-    intake = _get(channels_server, f"/v1/projects/{project_id}/factory/channels/intake")
+    intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
     assert intake["version"] == 1
     assert "mode: live" in intake["yaml"]
+
+
+# --- Full process: create bot token, signed intake, outbox draft approve. ---
+
+_MAINTAINER_TOKEN = "glpat-maintainer-one-time"
+_BOT_TOKEN = "glpat-factory-bot-created"
+
+
+class _MockGitLab:
+    """GitLab API border: access tokens, hooks, enrichment, notes.
+
+    Records every request (method, path, PRIVATE-TOKEN, JSON body) so the
+    journey can assert who acted and what was captured.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                pass
+
+            def _reply(self, status: int, payload: Any) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _handle(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    payload = json.loads(raw) if raw else {}
+                except ValueError:
+                    payload = {}
+                path = urlparse(self.path).path
+                token = self.headers.get("PRIVATE-TOKEN") or ""
+                with outer._lock:
+                    outer.requests.append(
+                        {"method": self.command, "path": path, "token": token, "body": payload}
+                    )
+                if path == "/api/v4/user":
+                    username = {
+                        _BOT_TOKEN: "factory-bot",
+                        _MAINTAINER_TOKEN: "maintainer",
+                    }.get(token)
+                    if username is None:
+                        return self._reply(401, {"message": "401 Unauthorized"})
+                    return self._reply(200, {"id": 7, "username": username})
+                if path == "/api/v4/projects/42/access_tokens" and self.command == "POST":
+                    return self._reply(
+                        201,
+                        {
+                            "id": 11,
+                            "name": "factory-bot",
+                            "token": _BOT_TOKEN,
+                            "user_id": 99,
+                            "scopes": ["api"],
+                            "access_level": 30,
+                        },
+                    )
+                if path == "/api/v4/projects/42/hooks" and self.command == "GET":
+                    return self._reply(200, [])
+                if path == "/api/v4/projects/42/hooks" and self.command == "POST":
+                    return self._reply(201, {"id": 5, "url": payload.get("url")})
+                if path == "/api/graphql":
+                    item = {
+                        "labels": {"nodes": [{"title": "factory"}]},
+                        "assignees": {"nodes": []},
+                        "approvedBy": {"nodes": []},
+                        "headPipeline": {
+                            "status": "FAILED",
+                            "jobs": {"nodes": [{"name": "test", "status": "FAILED"}]},
+                        },
+                    }
+                    return self._reply(
+                        200, {"data": {"project": {"issue": item, "mergeRequest": item}}}
+                    )
+                if path.endswith("/notes") and self.command == "POST":
+                    return self._reply(201, {"id": 4242, "body": payload.get("body")})
+                return self._reply(200, {})
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _MockGitLab:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def captured(self, method: str, path_suffix: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                r
+                for r in self.requests
+                if r["method"] == method and r["path"].endswith(path_suffix)
+            ]
+
+
+def _signed_delivery(
+    base_url: str,
+    receiver_path: str,
+    signing_token: str,
+    payload: dict[str, Any],
+    *,
+    tamper: bool = False,
+) -> int:
+    """POST one Standard Webhooks delivery, as GitLab would sign it."""
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    message_id = f"msg_{uuid.uuid4().hex}"
+    timestamp = str(int(time.time()))
+    key = base64.b64decode(signing_token.removeprefix("whsec_"))
+    digest = hmac.new(key, f"{message_id}.{timestamp}.".encode() + raw, hashlib.sha256).digest()
+    signature = "v1," + base64.b64encode(digest).decode()
+    if tamper:
+        signature = "v1," + base64.b64encode(b"\x00" * 32).decode()
+    resp = httpx.post(
+        f"{base_url}{receiver_path}",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "webhook-id": message_id,
+            "webhook-timestamp": timestamp,
+            "webhook-signature": signature,
+            "X-Gitlab-Event-UUID": uuid.uuid4().hex,
+        },
+        timeout=30.0,
+        trust_env=False,
+    )
+    return resp.status_code
+
+
+@_DESKTOP
+@pytest.mark.timeout(600)
+def test_channels_full_process_create_bot_signed_intake_outbox(
+    page: Page, channels_server: tuple[str, Path]
+) -> None:
+    base_url, server_tmp = channels_server
+    with _MockGitLab() as gitlab:
+        name = f"factory-demo-{uuid.uuid4().hex[:6]}"
+        project_id = _post(
+            base_url, "/v1/projects", {"name": name, "config": {"host_type": "managed"}}
+        )["id"]
+        httpx.put(
+            f"{base_url}/v1/projects/{project_id}/factory",
+            json={"enabled": True},
+            timeout=30.0,
+            trust_env=False,
+        ).raise_for_status()
+        binding = _post(
+            base_url,
+            f"/v1/projects/{project_id}/gitlab/links",
+            {
+                "instance_url": gitlab.base_url,
+                "gitlab_project_id": 42,
+                "project_path": "group/project",
+                "allow_private_instance": True,
+            },
+        )
+        assert binding["webhook_secret"].startswith("whsec_")
+        # Intake: red CI observe, factory-labelled issues become tickets,
+        # outbound replies draft-first. Seeded via API; the filmed steps
+        # are bot creation, signed deliveries, stream, draft approve.
+        httpx.put(
+            f"{base_url}/v1/projects/{project_id}/factory/channels/intake",
+            json={
+                "yaml": (
+                    "version: 1\n"
+                    "outbound: draft\n"
+                    "intake:\n"
+                    "  gitlab:\n"
+                    "    pipeline_failed:\n"
+                    "      name: factory-ci\n"
+                    "      mode: observe\n"
+                    '      when: "mr.tracked && !mr.draft"\n'
+                    "      do: Keep factory MRs green. Human merges.\n"
+                    "    issue_opened:\n"
+                    "      mode: live\n"
+                    "      when: \"'factory' in issue.labels\"\n"
+                    "      do: ticket\n"
+                ),
+                "confirm_multi_live": True,
+            },
+            timeout=30.0,
+            trust_env=False,
+        ).raise_for_status()
+
+        # 1. Connections UI: create the bot token for me.
+        page.goto(f"{base_url}/projects/{name}?projectId={project_id}")
+        expect(page.get_by_role("link", name="Channels", exact=True)).to_be_visible(timeout=60_000)
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Connections", exact=True).click()
+        page.get_by_role("button", name="Manage project links").click()
+        expect(page.get_by_role("dialog", name="Connections · GitLab projects")).to_be_visible(
+            timeout=30_000
+        )
+        maintainer_input = page.get_by_label("Maintainer token for group/project")
+        maintainer_input.scroll_into_view_if_needed()
+        maintainer_input.fill(_MAINTAINER_TOKEN)
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Create bot token for group/project").click()
+        expect(page.get_by_text("Configured as factory-bot")).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("maintainer token was not stored")).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
+
+        created = gitlab.captured("POST", "/access_tokens")
+        assert len(created) == 1 and created[0]["token"] == _MAINTAINER_TOKEN
+        assert created[0]["body"]["access_level"] == 30
+        assert created[0]["body"]["scopes"] == ["api"]
+        hooks = gitlab.captured("POST", "/hooks")
+        assert len(hooks) == 1 and hooks[0]["token"] == _BOT_TOKEN
+        signing_token = hooks[0]["body"]["signing_token"]
+        assert signing_token == binding["webhook_secret"]
+        receiver_path = urlparse(hooks[0]["body"]["url"]).path
+        # The one-time maintainer token is nowhere in the UI or stored docs.
+        assert _MAINTAINER_TOKEN not in page.content()
+        for db_file in server_tmp.glob("chat.db*"):
+            assert _MAINTAINER_TOKEN.encode() not in db_file.read_bytes()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(_BEAT_MS)
+
+        # 2. Signed deliveries to the real receiver; one tampered.
+        mr_url = f"{gitlab.base_url}/group/project/-/merge_requests/9"
+        issue_url = f"{gitlab.base_url}/group/project/-/issues/7"
+        assert (
+            _signed_delivery(
+                base_url,
+                receiver_path,
+                signing_token,
+                {
+                    "object_kind": "merge_request",
+                    "user": {"username": "factory-bot"},
+                    "project": {"id": 42},
+                    "object_attributes": {
+                        "iid": 9,
+                        "action": "open",
+                        "title": "Fix the widget",
+                        "description": "",
+                        "url": mr_url,
+                        "target_branch": "main",
+                        "draft": False,
+                    },
+                },
+            )
+            == 200
+        )
+        pipeline = {
+            "object_kind": "pipeline",
+            "user": {"username": "factory-bot"},
+            "project": {"id": 42},
+            "object_attributes": {"status": "failed", "sha": "a" * 40, "ref": "feature"},
+            "merge_request": {"iid": 9, "title": "Fix the widget", "url": mr_url},
+            "builds": [{"name": "test", "status": "failed"}],
+        }
+        assert _signed_delivery(base_url, receiver_path, signing_token, pipeline) == 200
+        assert (
+            _signed_delivery(
+                base_url,
+                receiver_path,
+                signing_token,
+                {
+                    "object_kind": "issue",
+                    "user": {"username": "dev"},
+                    "project": {"id": 42},
+                    "labels": [{"title": "factory"}],
+                    "object_attributes": {
+                        "iid": 7,
+                        "action": "open",
+                        "title": "Widget is broken",
+                        "description": "Please fix",
+                        "url": issue_url,
+                        "confidential": False,
+                    },
+                },
+            )
+            == 200
+        )
+        tampered = dict(pipeline)
+        tampered["object_attributes"] = {
+            "status": "failed",
+            "sha": "c" * 40,
+            "ref": "feature",
+        }
+        assert (
+            _signed_delivery(base_url, receiver_path, signing_token, tampered, tamper=True) == 403
+        )
+
+        # Wait for the gate decisions + ticket mapping to settle.
+        deadline = time.monotonic() + 60
+        ticket_id = None
+        while time.monotonic() < deadline:
+            items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
+            pipeline_rows = [
+                i
+                for i in items
+                if i["type"] == "pipeline_failed" and i["decision"] == "would_route"
+            ]
+            issue_rows = [
+                i
+                for i in items
+                if i["type"] == "issue_opened" and i["decision"] == "routed" and i["ticket_id"]
+            ]
+            if pipeline_rows and issue_rows:
+                ticket_id = issue_rows[0]["ticket_id"]
+                break
+            time.sleep(0.5)
+        assert ticket_id, f"channel events never settled: {items}"
+        # Tampered delivery recorded nothing trusted.
+        assert not [i for i in items if "c" * 8 in json.dumps(i)]
+
+        # 3. Channels stream shows the matched rows.
+        page.get_by_role("link", name="Channels", exact=True).click()
+        expect(page.get_by_role("heading", name="Channels", exact=True)).to_be_visible(
+            timeout=30_000
+        )
+        expect(page.get_by_text("pipeline_failed").first).to_be_visible()
+        expect(page.get_by_text("factory-ci").first).to_be_visible()
+        expect(page.get_by_text("issue_opened").first).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
+
+        # 4. Outbox draft. No Lead session exists in this fixture, so seed
+        # via channel_outbox.enqueue() — the exact code channel_reply
+        # calls — against the server's database. Destination binding,
+        # draft state and approve/send are the real paths.
+        from omnigent.factory.beta import channel_outbox
+        from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+
+        store = SqlAlchemyBetaFactoryStore(
+            f"sqlite:///{server_tmp / 'chat.db'}", gate=lambda _project_id: True
+        )
+        row = channel_outbox.enqueue(
+            store,
+            SimpleNamespace(id=project_id, config={}),
+            ticket_id=ticket_id,
+            body="Thanks for reporting — the factory is looking into the widget.",
+            actor_role="lead",
+            session_id="e2e-seed",
+        )
+        assert row["state"] == "pending_draft"
+        assert row["kind"] == "issue" and row["entity_number"] == 7
+
+        page.reload()
+        page.get_by_role("link", name="Channels", exact=True).click()
+        draft = page.get_by_label("Reply draft for issue 7")
+        expect(draft).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("Draft by lead")).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
+        draft.fill(
+            "Thanks for reporting — the factory is looking into the widget. Edited before sending."
+        )
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Approve and send").click()
+        expect(page.get_by_text("Reply sent to issue 7")).to_be_visible(timeout=30_000)
+        page.wait_for_timeout(_BEAT_MS)
+
+        notes = gitlab.captured("POST", "/issues/7/notes")
+        assert len(notes) == 1 and notes[0]["token"] == _BOT_TOKEN
+        assert notes[0]["body"]["body"].endswith("Edited before sending.")
+        # Stream carries the outbound sent row with the GitLab note link.
+        expect(page.get_by_text("outbound_reply").first).to_be_visible()
+        note_link = page.get_by_role("link", name="GitLab note")
+        expect(note_link).to_be_visible()
+        assert (note_link.get_attribute("href") or "").endswith("#note_4242")
+        page.wait_for_timeout(_BEAT_MS)
