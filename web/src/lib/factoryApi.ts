@@ -1301,8 +1301,16 @@ export function putChannelIntake(
   );
 }
 
-export function rollbackChannelIntake(projectId: string): Promise<ChannelIntake> {
-  return send(projectPath(projectId, "/factory/channels/intake/rollback"), "POST", {}, true);
+export function rollbackChannelIntake(
+  projectId: string,
+  confirmMultiLive = false,
+): Promise<ChannelIntake> {
+  return send(
+    projectPath(projectId, "/factory/channels/intake/rollback"),
+    "POST",
+    { confirm_multi_live: confirmMultiLive },
+    true,
+  );
 }
 
 export function testChannelIntake(

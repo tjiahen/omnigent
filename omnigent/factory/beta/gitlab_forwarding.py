@@ -94,6 +94,8 @@ def validate_cel_filter(expression: str) -> str | None:
     """An error message when *expression* is not a usable CEL filter, else None."""
     if len(expression) > 4096:
         return "The CEL filter is too long"
+    if "matches(" in expression.replace(" ", ""):
+        return "The CEL filter may not use matches() (regex is unbounded)"
     try:
         import celpy
         from celpy import Environment
@@ -124,6 +126,8 @@ def _sample_event() -> dict[str, Any]:
 
 def _cel_allows(expression: str, event: dict[str, Any]) -> bool:
     """Evaluate the owner's CEL filter; any failure fails closed."""
+    if len(expression) > 4096 or "matches(" in expression.replace(" ", ""):
+        return False
     try:
         import celpy
         from celpy import Environment
@@ -183,6 +187,22 @@ def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
         "run_id": attrs.get("id") if raw_kind == "pipeline" else None,
         "failed_jobs": [],
     }
+    if raw_kind == "note":
+        # Note payloads carry the parent issue/MR as a sibling object; its
+        # confidential flag and identity are the note's, not object_attributes.
+        parent = payload.get("issue") or payload.get("merge_request") or {}
+        event["confidential"] = bool(attrs.get("confidential") or parent.get("confidential"))
+        event["entity_number"] = parent.get("iid") or attrs.get("noteable_iid")
+        event["title"] = parent.get("title") or ""
+        event["url"] = parent.get("url") or attrs.get("url") or ""
+        event["labels"] = [
+            label.get("title")
+            for label in parent.get("labels") or payload.get("labels") or []
+            if isinstance(label, dict) and isinstance(label.get("title"), str)
+        ] or event["labels"]
+    if event["confidential"]:
+        # Confidential content never enters Factory language at all.
+        event.update(title="", body="", url="", labels=[])
     if raw_kind == "pipeline":
         merge_request = payload.get("merge_request") or {}
         event["entity_number"] = merge_request.get("iid")
@@ -264,7 +284,7 @@ def _mapped_ticket(
         doc = store.get_doc(
             project_id, TICKET_KIND, _ticket_key(binding, kind, event["entity_number"])
         )
-        if doc is not None and doc.payload.get("v") == 1:
+        if doc is not None and doc.payload.get("v") == 1 and doc.payload.get("ticket_id"):
             return doc.payload
     if event["entity_kind"] == "pipeline" and event.get("commit"):
         doc = store.get_doc(
@@ -274,7 +294,7 @@ def _mapped_ticket(
                 binding["instance_url"], binding["gitlab_project_id"], "sha", event["commit"]
             ),
         )
-        if doc is not None and doc.payload.get("v") == 1:
+        if doc is not None and doc.payload.get("v") == 1 and doc.payload.get("ticket_id"):
             return doc.payload
     return None
 
@@ -292,7 +312,7 @@ def _create_ticket(
     )
     description = fenced_data(
         "GITLAB_EVENT",
-        f"From GitLab {label} {event['url']} by {event['actor']}",
+        defuse_tags(f"From GitLab {label} {event['url']} by {event['actor']}", WRAPPER_TAGS),
         event["body"][:8000]
         + (
             f"\n\nGitLab enrichment: {gitlab_api.enrichment_text(enrichment)}"
@@ -369,6 +389,96 @@ def deliver_to_lead(
     return None, "runner_offline" if accepted is None else "delivery_refused"
 
 
+def _claim_ticket_mapping(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    key: str,
+    *,
+    kind: str,
+    entity_number: Any,
+    url: str,
+    force: bool = False,
+) -> str | None:
+    """Claim a ticket mapping before creating; returns the claim token.
+
+    Insert-only placeholder wins. Losers wait briefly for the winner's
+    ticket_id, then return it via ``_mapped_ticket``; a stale placeholder
+    (creator died) is reclaimed with a fresh token. Returns None when
+    another creator owns the mapping (caller re-reads the mapping).
+    """
+    import uuid as _uuid
+
+    token = _uuid.uuid4().hex
+    placeholder = {
+        "v": 1,
+        "state": "claiming",
+        "claim_token": token,
+        "claimed_at": int(time.time()),
+        "kind": kind,
+        "entity_number": entity_number,
+        "url": url,
+    }
+    if force:
+        # Replacing a mapping whose ticket is gone; caller verified staleness.
+        store.put_doc(project_id, TICKET_KIND, key, placeholder)
+        return token
+    try:
+        claimed = store.put_doc(project_id, TICKET_KIND, key, placeholder, insert_only=True)
+    except TypeError:  # Minimal store doubles without insert-only support.
+        claimed = store.get_doc(project_id, TICKET_KIND, key) is None
+        if claimed:
+            store.put_doc(project_id, TICKET_KIND, key, placeholder)
+    if claimed:
+        return token
+    for _ in range(50):
+        doc = store.get_doc(project_id, TICKET_KIND, key)
+        if doc is None:
+            if store.put_doc(project_id, TICKET_KIND, key, placeholder, insert_only=True):
+                return token
+            continue
+        payload = doc.payload
+        if payload.get("ticket_id"):
+            return None
+        if payload.get("state") == "claiming" and int(payload.get("claimed_at") or 0) < (
+            int(time.time()) - 180
+        ):
+            captured: dict[str, Any] = {}
+
+            def reclaim(
+                current: dict[str, Any], captured: dict[str, Any] = captured
+            ) -> dict[str, Any] | None:
+                if current.get("ticket_id") or int(current.get("claimed_at") or 0) >= (
+                    int(time.time()) - 180
+                ):
+                    return None
+                captured.update(placeholder)
+                return placeholder
+
+            if store.update_doc(project_id, TICKET_KIND, key, reclaim) and captured:
+                return token
+            continue
+        time.sleep(0.02)
+    return None
+
+
+def _finish_ticket_mapping(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    key: str,
+    token: str,
+    mapping: dict[str, Any],
+) -> None:
+    def finish(current: dict[str, Any]) -> dict[str, Any] | None:
+        if current.get("claim_token") != token and current.get("ticket_id"):
+            return None
+        return {**mapping, "v": 1}
+
+    if not hasattr(store, "update_doc") or not store.update_doc(
+        project_id, TICKET_KIND, key, finish
+    ):
+        store.put_doc(project_id, TICKET_KIND, key, {**mapping, "v": 1})
+
+
 def _channels_ticket(
     factory: FactoryRuntime,
     project: Project,
@@ -400,14 +510,37 @@ def _channels_ticket(
             factory.ticket_events_written(appended)
             return ticket_id
         # Mapped ticket is gone: recreate and remap instead of failing.
-    ticket_id = _create_ticket(factory, project, binding, event)
     kind = "merge_request" if event["entity_kind"] in ("pipeline", "mr") else event["entity_kind"]
-    store.put_doc(
+    key = _ticket_key(binding, kind, event["entity_number"])
+    # A stale mapping (ticket deleted) is replaced, not claimed over.
+    if mapped is not None and hasattr(store, "delete_doc"):
+        store.delete_doc(project.id, TICKET_KIND, key)
+    token = _claim_ticket_mapping(
+        store,
         project.id,
-        TICKET_KIND,
-        _ticket_key(binding, kind, event["entity_number"]),
+        key,
+        kind=kind,
+        entity_number=event["entity_number"],
+        url=event["url"],
+        force=mapped is not None,
+    )
+    if token is None:
+        winner = _mapped_ticket(store, project.id, binding, event)
+        if winner is not None and winner.get("ticket_id"):
+            return str(winner["ticket_id"])
+        raise OmnigentError("Ticket creation in progress", code=ErrorCode.CONFLICT)
+    try:
+        ticket_id = _create_ticket(factory, project, binding, event)
+    except Exception:
+        if hasattr(store, "delete_doc"):
+            store.delete_doc(project.id, TICKET_KIND, key)
+        raise
+    _finish_ticket_mapping(
+        store,
+        project.id,
+        key,
+        token,
         {
-            "v": 1,
             "ticket_id": ticket_id,
             "kind": kind,
             "entity_number": event["entity_number"],
@@ -502,6 +635,7 @@ def _escalate(
     """
     evidence = {"cap": cap, "attempts": attempts, "needs_you": True}
     store = factory.beta
+    channels.mark_escalated(store, project.id, rule_name, entity_key)
     if not channels.escalated_since_success(store, project.id, rule_name, entity_key):
         mapped = _mapped_ticket(store, project.id, binding, event)
         if mapped is not None:
@@ -539,6 +673,25 @@ def _flush_batch(
     batch: dict[str, Any],
     lead_deliver: Any,
 ) -> None:
+    # Kill switch: queued work rechecks current config before acting.
+    current = channels.current_rule(project, batch.get("event_type") or "")
+    latest = batch.get("latest_event") or {}
+    if (
+        current is None
+        or current.mode != "live"
+        or channels.hard_rule_reason(latest, binding.get("bot_username"))
+    ):
+        channels.finish_batch(
+            factory.beta, project.id, batch, decision="dropped", reason="suppressed_by_mode"
+        )
+        return
+    batch = {
+        **batch,
+        "rule": current.name,
+        "do": current.do,
+        "action": current.action,
+        "max_attempts": current.max_attempts,
+    }
     if batch.get("action") == "lead_forward":
         attempts = channels.attempt_history(
             factory.beta, project.id, batch["rule"], batch["entity_key"]
@@ -573,6 +726,21 @@ def _flush_batch(
     if outcome.pop("retryable", False):
         channels.retry_batch(factory.beta, project.id, batch, outcome["reason"])
         return
+    if outcome.get("decision") == "routed" and batch.get("action") == "lead_forward":
+        latest = (batch.get("events") or [{}])[-1]
+        channels.record_attempt(
+            factory.beta,
+            project.id,
+            batch["rule"],
+            batch["entity_key"],
+            {
+                "at": channels.now_seconds(),
+                "run_id": latest.get("run_id"),
+                "commit": latest.get("commit"),
+                "failed_jobs": latest.get("failed_jobs") or [],
+            },
+            batch_id=batch.get("batch_id"),
+        )
     channels.finish_batch(factory.beta, project.id, batch, **outcome)
 
 
@@ -603,17 +771,50 @@ def _channels_stage(
         )
         return True
     if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
-        channels.update_event(store, project.id, claim["key"], channels_done=True)
-        return False
+        # True shadow: configured intake is authoritative, so observe /
+        # dropped / coalesced suppress legacy. Tracking-only bot MR opens
+        # still run legacy mapping maintenance (not admission), and
+        # unconfigured projects keep legacy forwarding entirely.
+        bot = binding.get("bot_username")
+        tracking_only = bool(
+            bot
+            and event.get("actor") == bot
+            and event.get("entity_kind") == "mr"
+            and event.get("action") in ("opened", "reopened")
+        )
+        suppress = channels.intake_configured(project) and not tracking_only
+        channels.update_event(
+            store, project.id, claim["key"], channels_done=True, suppress_legacy=suppress
+        )
+        return suppress
+    # Kill switch: retrying/queued live work rechecks current config.
+    current = channels.current_rule(project, payload["type"])
+    if (
+        current is None
+        or current.mode != "live"
+        or channels.hard_rule_reason(event, binding.get("bot_username"))
+    ):
+        channels.finish_event(
+            store,
+            project.id,
+            claim["key"],
+            decision="dropped",
+            reason="suppressed_by_mode",
+            channels_done=True,
+            legacy_done=True,
+            suppress_legacy=True,
+            expect_token=payload.get("claim_token"),
+        )
+        return True
     rule = channels.Rule(
         event_type=payload["type"],
-        name=payload.get("rule") or payload["type"],
+        name=current.name,
         mode="live",
         when=None,
-        do=payload.get("rule_do") or "lead",
+        do=current.do,
         batch_window=payload.get("rule_batch_window"),
         batch_max=payload.get("rule_batch_max") or channels.BATCH_MAX_DEFAULT,
-        max_attempts=payload.get("rule_max_attempts") or 3,
+        max_attempts=current.max_attempts,
     )
     if rule.batch_window is not None and not payload.get("batch_id"):
         batch = channels.join_batch(store, project, binding_id, rule, event, claim)
@@ -647,7 +848,6 @@ def _channels_stage(
             project.id,
             rule.name,
             claim["entity_key"] or payload.get("entity_key") or "",
-            exclude_external_id=payload.get("external_id"),
         )
         if len(attempts) >= rule.max_attempts:
             outcome = _escalate(
@@ -684,8 +884,29 @@ def _channels_stage(
         lead_deliver=lead_deliver,
     )
     if outcome.pop("retryable", False):
-        channels.schedule_retry(store, project.id, claim["key"], payload, outcome["reason"])
+        channels.schedule_retry(
+            store,
+            project.id,
+            claim["key"],
+            payload,
+            outcome["reason"],
+            expect_token=payload.get("claim_token"),
+        )
         return True
+    if outcome.get("decision") == "routed" and rule.action == "lead_forward":
+        summary = channels.event_summary(event, payload["type"])
+        channels.record_attempt(
+            store,
+            project.id,
+            rule.name,
+            claim["entity_key"] or payload.get("entity_key") or "",
+            {
+                "at": channels.now_seconds(),
+                "run_id": summary.get("run_id"),
+                "commit": summary.get("commit"),
+                "failed_jobs": summary.get("failed_jobs") or [],
+            },
+        )
     channels.finish_event(
         store,
         project.id,
@@ -783,25 +1004,39 @@ def _legacy_stage(
         and event["entity_kind"] in ("issue", "mr")
         and event["action"] in ("opened", "reopened")
     ):
-        ticket_id = _create_ticket(factory, project, binding, event, enrichment)
-        created = True
-        store.put_doc(
+        kind = "merge_request" if event["entity_kind"] == "mr" else "issue"
+        key = _ticket_key(binding, kind, event["entity_number"])
+        token = _claim_ticket_mapping(
+            store,
             project.id,
-            TICKET_KIND,
-            _ticket_key(
-                binding,
-                "merge_request" if event["entity_kind"] == "mr" else "issue",
-                event["entity_number"],
-            ),
-            {
-                "v": 1,
-                "ticket_id": ticket_id,
-                "kind": event["entity_kind"],
-                "entity_number": event["entity_number"],
-                "url": event["url"],
-                "ci_state": None,
-            },
+            key,
+            kind=event["entity_kind"],
+            entity_number=event["entity_number"],
+            url=event["url"],
         )
+        if token is None:
+            winner = _mapped_ticket(store, project.id, binding, event)
+            ticket_id = winner.get("ticket_id") if winner else None
+        else:
+            try:
+                ticket_id = _create_ticket(factory, project, binding, event, enrichment)
+            except Exception:
+                store.delete_doc(project.id, TICKET_KIND, key)
+                raise
+            created = True
+            _finish_ticket_mapping(
+                store,
+                project.id,
+                key,
+                token,
+                {
+                    "ticket_id": ticket_id,
+                    "kind": event["entity_kind"],
+                    "entity_number": event["entity_number"],
+                    "url": event["url"],
+                    "ci_state": None,
+                },
+            )
     if ticket_id is not None and not created:
         _append_update(factory, project, ticket_id, event)
     if ticket_id is not None and event["entity_kind"] == "pipeline":
@@ -835,9 +1070,11 @@ def process_event(
 ) -> None:
     """Process one claimed pending event: Channels stage, then legacy."""
     store = factory.beta
-    key = channels._event_key(payload.get("source") or "gitlab", payload["external_id"])
-    event = dict(payload.get("pending_event") or {})
     binding_id = payload.get("binding_id") or ""
+    key = payload.get("key") or channels._event_key(
+        binding_id, payload.get("source") or "gitlab", payload["external_id"]
+    )
+    event = dict(payload.get("pending_event") or {})
     try:
         binding = {**binding_for(binding_id), "_id": binding_id}
     except Exception:  # noqa: BLE001 - link gone; row must not retry forever.
@@ -935,12 +1172,13 @@ def drain_project(
     the background worker calls this on a tick. Returns events processed.
     """
     store = factory.beta
+    channels.ensure_index(store, project.id)
     processed = 0
     for item in channels.due_events(store, project.id):
         claimed = channels.claim_processing(
             store,
             project.id,
-            channels._event_key(item.get("source") or "gitlab", item["external_id"]),
+            item["key"],
         )
         if claimed is None:
             continue
@@ -949,6 +1187,9 @@ def drain_project(
     for batch in channels.pending_batches(store, project.id):
         claimed_batch = channels.claim_batch_flush(store, project.id, batch["key"])
         if claimed_batch is None:
+            continue
+        if claimed_batch.get("reclaimed"):
+            channels._settle_reclaimed_batch(store, project.id, claimed_batch)
             continue
         try:
             binding = {

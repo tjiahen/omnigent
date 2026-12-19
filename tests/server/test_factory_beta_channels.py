@@ -171,7 +171,10 @@ async def test_observe_stream_and_intake_api(make: Any, monkeypatch: pytest.Monk
     rolled = await client.post(base + "/intake/rollback")
     assert rolled.status_code == 409  # first save had no previous version
     await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
+    # Rollback to a live config goes through the small-batch guard.
     rolled = await client.post(base + "/intake/rollback")
+    assert rolled.status_code == 409, rolled.text
+    rolled = await client.post(base + "/intake/rollback", json={"confirm_multi_live": True})
     assert rolled.status_code == 200 and "mode: live" in rolled.json()["yaml"]
     assert app is not None
 
@@ -233,10 +236,11 @@ async def test_live_ticket_cel_false_and_lead_failure(
     assert all(item["decision"] == "routed" and item["action"] == "ticket" for item in rows)
     assert len({item["ticket_id"] for item in rows}) == 1
 
-    # CEL false on a live rule does not act; legacy forwarding still runs.
+    # CEL false on a live rule does not act; configured intake is
+    # authoritative, so legacy forwarding is suppressed too (true shadow).
     cel_false = _issue(8)  # labels: bug only
     await _deliver(client, project, binding, cel_false)
-    _drain(app, project)  # legacy forwarding still runs in the worker
+    _drain(app, project)
     stream = (await client.get(base + "/events")).json()
     dropped = [item for item in stream["items"] if item["entity_key"].endswith(":8")]
     assert dropped and dropped[0]["decision"] == "dropped"
