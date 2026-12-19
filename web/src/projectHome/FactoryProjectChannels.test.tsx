@@ -87,7 +87,42 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     ],
     next_cursor: null,
   })),
-  listGitLabOAuthApps: vi.fn(async () => ({ data: [], redirect_uri: "https://x/callback" })),
+  listGitLabOAuthApps: vi.fn(async () => ({
+    data: [],
+    redirect_uri: "https://x/v1/projects/project-1/gitlab/oauth/callback",
+    env: { configured: false, instance_url: null },
+    env_redirect_uri: "https://x/v1/gitlab/oauth/callback",
+  })),
+  checkGitLabChannelHealth: vi.fn(async () => ({
+    binding_id: "binding-1",
+    ok: false,
+    checked_at: 1797000200,
+    checks: [
+      { name: "bot_token", ok: true, detail: "Bot factory-bot valid." },
+      { name: "webhook", ok: false, detail: "No webhook points at this channel receiver." },
+    ],
+    bot_username: "factory-bot",
+    bot_expiry_days: null,
+    webhook_url: "https://x/hook",
+    last_delivery_at: 1797000100,
+    recent_failures: 0,
+    oauth_available: false,
+  })),
+  repairGitLabChannel: vi.fn(async () => ({
+    binding_id: "binding-1",
+    ok: true,
+    checked_at: 1797000200,
+    checks: [{ name: "webhook", ok: true, detail: "Webhook exists." }],
+    steps: [
+      { name: "webhook", ok: true, action: "webhook_created", detail: "Webhook created in GitLab with signing token." },
+    ],
+    bot_username: "factory-bot",
+    bot_expiry_days: null,
+    webhook_url: "https://x/hook",
+    last_delivery_at: 1797000100,
+    recent_failures: 0,
+    oauth_available: false,
+  })),
   linkGitLabProject: vi.fn(async () => ({
     id: "binding-2",
     instance_url: "https://gitlab.example.com",
@@ -128,6 +163,10 @@ describe("FactoryProjectChannels", () => {
     fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
     await waitFor(() => expect(screen.getByText(/Reply sent to issue 7/)).toBeTruthy());
     expect(await screen.findByText(/bot configured \(factory-bot\)/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Check channel health/ }));
+    expect(await screen.findByText(/✗ webhook: No webhook/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Repair channel/ }));
+    expect(await screen.findByText(/repair webhook: Webhook created/)).toBeTruthy();
     expect(screen.getByText("Manage in Connections")).toBeTruthy();
     // Wizard: source (later sources disabled) -> repo -> connect.
     fireEvent.click(screen.getByRole("button", { name: "+ New channel" }));
@@ -143,8 +182,18 @@ describe("FactoryProjectChannels", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Link repo" }));
     expect(await screen.findByText(/Connect the bot/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Connect with GitLab" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Connect with GitLab" })).not.toBeTruthy();
     expect(screen.getByLabelText("Wizard maintainer token")).toBeTruthy();
+    const breadcrumb = screen.getByRole("button", {
+      name: /For Omnigent service owner: enable one-click OAuth/,
+    });
+    expect(breadcrumb).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).not.toBeTruthy();
+    fireEvent.click(breadcrumb);
+    expect(breadcrumb).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).toBeTruthy();
+    expect(screen.getByText(/https:\/\/x\/v1\/gitlab\/oauth\/callback/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy instructions" })).toBeTruthy();
     expect(screen.getByLabelText("Wizard bot token")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByText(/Observe-first defaults/)).toBeTruthy();

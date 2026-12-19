@@ -17,16 +17,19 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
   approveChannelOutbox,
+  checkGitLabChannelHealth,
   factoryKeys,
   getChannelIntake,
   listChannelEvents,
   listGitLabLinks,
   listChannelOutbox,
   rejectChannelOutbox,
+  repairGitLabChannel,
   putChannelIntake,
   rollbackChannelIntake,
   testChannelIntake,
   writeErrorMessage,
+  type GitLabChannelHealth,
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
@@ -65,6 +68,7 @@ export function FactoryProjectChannels({
   const [selectedChannel, setSelectedChannel] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("channel"),
   );
+  const [health, setHealth] = useState<Record<string, GitLabChannelHealth>>({});
 
   const events = useQuery({
     queryKey: [...factoryKeys.channels(projectId), decision],
@@ -153,6 +157,25 @@ export function FactoryProjectChannels({
     },
   });
 
+  const checkHealth = useMutation({
+    mutationFn: (linkId: string) => checkGitLabChannelHealth(projectId, linkId),
+    onSuccess: (result) =>
+      setHealth((current) => ({ ...current, [result.binding_id]: result })),
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+  const repairChannel = useMutation({
+    mutationFn: (linkId: string) => repairGitLabChannel(projectId, linkId),
+    onSuccess: (result) => {
+      setHealth((current) => ({ ...current, [result.binding_id]: result }));
+      setNotice(
+        (result.steps ?? []).map((step) => `${step.name}: ${step.detail}`).join(" ") ||
+          "Channel repair checked.",
+      );
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+    },
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+
   const channels = links.data?.data ?? [];
   const selected = channels.find((link) => link.id === selectedChannel) ?? null;
   const visibleEvents = (events.data?.items ?? []).filter(
@@ -216,20 +239,61 @@ export function FactoryProjectChannels({
             </div>
           )}
           {(selected ? [selected] : channels).map((link) => (
-            <p key={link.id} className="text-muted-foreground text-sm">
-              {link.project_path ?? `Project ${link.gitlab_project_id}`} · {link.state} · bot{" "}
-              {link.service_account?.configured
-                ? link.service_account.token_state === "needs_repair"
-                  ? "needs repair"
-                  : `configured (${link.service_account.bot_username ?? "bot"})`
-                : "not configured"}{" "}
-              · webhook signed · last delivery{" "}
-              {link.last_delivery_at ? relativeTime(link.last_delivery_at * 1000) : "never"} ·
-              intake v{intake.data?.version ?? 0} · outbound {outbox.data?.mode ?? "draft"} ·{" "}
-              <a className="underline" href="?connections=gitlab">
-                Manage in Connections
-              </a>
-            </p>
+            <div key={link.id} className="flex flex-col gap-1">
+              <p className="text-muted-foreground text-sm">
+                {link.project_path ?? `Project ${link.gitlab_project_id}`} · {link.state} · bot{" "}
+                {link.service_account?.configured
+                  ? link.service_account.token_state === "needs_repair"
+                    ? "needs repair"
+                    : `configured (${link.service_account.bot_username ?? "bot"})`
+                  : "not configured"}{" "}
+                · webhook signed · last delivery{" "}
+                {link.last_delivery_at ? relativeTime(link.last_delivery_at * 1000) : "never"} ·
+                intake v{intake.data?.version ?? 0} · outbound {outbox.data?.mode ?? "draft"} ·{" "}
+                <a className="underline" href="?connections=gitlab">
+                  Manage in Connections
+                </a>
+                {canManage && (
+                  <>
+                    {" "}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={checkHealth.isPending}
+                      onClick={() => checkHealth.mutate(link.id)}
+                      aria-label={`Check channel health for ${link.project_path ?? link.gitlab_project_id}`}
+                    >
+                      Check
+                    </Button>{" "}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={repairChannel.isPending}
+                      onClick={() => repairChannel.mutate(link.id)}
+                      aria-label={`Repair channel for ${link.project_path ?? link.gitlab_project_id}`}
+                    >
+                      Repair
+                    </Button>
+                  </>
+                )}
+              </p>
+              {health[link.id] && (
+                <ul aria-label="Channel health" className="text-sm">
+                  {health[link.id].checks.map((item) => (
+                    <li key={item.name}>
+                      {item.ok === true ? "✓" : item.ok === false ? "✗" : "?"} {item.name}:{" "}
+                      {item.detail}
+                    </li>
+                  ))}
+                  {(health[link.id].steps ?? []).map((step) => (
+                    <li key={`step-${step.name}`}>
+                      {step.ok === true ? "✓" : step.ok === false ? "✗" : "?"} repair {step.name}:{" "}
+                      {step.detail}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           ))}
         </section>
       )}

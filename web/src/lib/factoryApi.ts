@@ -786,6 +786,44 @@ export interface GitLabOAuthApp {
   configured: boolean;
 }
 
+/** OAuth setup state: env app (service owner) beats per-project app. */
+export interface GitLabOAuthApps {
+  data: GitLabOAuthApp[];
+  redirect_uri: string;
+  env: { configured: boolean; instance_url: string | null };
+  env_redirect_uri: string;
+}
+
+export type GitLabOAuthSource = "env" | "project" | "none";
+
+/** Which Connect path applies for one GitLab instance. */
+export function gitlabOAuthSource(
+  apps: GitLabOAuthApps | undefined,
+  instanceUrl: string,
+): GitLabOAuthSource {
+  const instance = instanceUrl.trim().replace(/\/$/, "");
+  if (apps?.env?.configured && (!apps.env.instance_url || apps.env.instance_url === instance)) {
+    return "env";
+  }
+  if ((apps?.data ?? []).some((app) => app.instance_url === instance)) return "project";
+  return "none";
+}
+
+/** One deterministic channel health check; ok null means unknown/retry. */
+export interface GitLabChannelHealth {
+  binding_id: string;
+  ok: boolean;
+  checked_at: number;
+  checks: { name: string; ok: boolean | null; detail: string }[];
+  bot_username: string | null;
+  bot_expiry_days: number | null;
+  webhook_url: string;
+  last_delivery_at: number | null;
+  recent_failures: number;
+  oauth_available: boolean;
+  steps?: { name: string; ok: boolean | null; action: string; detail: string }[];
+}
+
 export interface GitLabLinkInput {
   instance_url: string;
   gitlab_project_id: number;
@@ -1220,9 +1258,7 @@ export function createGitLabBotToken(
 }
 
 /** OAuth apps configured for the project, plus the redirect URI to register. */
-export function listGitLabOAuthApps(
-  projectId: string,
-): Promise<{ data: GitLabOAuthApp[]; redirect_uri: string }> {
+export function listGitLabOAuthApps(projectId: string): Promise<GitLabOAuthApps> {
   return request(projectPath(projectId, "/gitlab/oauth-app"));
 }
 
@@ -1249,7 +1285,7 @@ export function removeGitLabOAuthApp(
 export function startGitLabOAuth(
   projectId: string,
   linkId: string,
-): Promise<{ authorize_url: string; redirect_uri: string }> {
+): Promise<{ authorize_url: string; redirect_uri: string; app_source?: string }> {
   return send(
     projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/oauth/start`),
     "POST",
@@ -1264,6 +1300,32 @@ export function createGitLabWebhook(
 ): Promise<{ url: string; created: boolean }> {
   return send(
     projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/webhook`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Check bot token, webhook and deliveries for one channel (owner only). */
+export function checkGitLabChannelHealth(
+  projectId: string,
+  linkId: string,
+): Promise<GitLabChannelHealth> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Idempotent channel repair; steps report what was fixed or needs consent. */
+export function repairGitLabChannel(
+  projectId: string,
+  linkId: string,
+): Promise<GitLabChannelHealth> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health/repair`),
     "POST",
     {},
     true,

@@ -55,6 +55,8 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
       },
     ],
     redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
+    env: { configured: false, instance_url: null },
+    env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
   })),
   setGitLabOAuthApp: vi.fn(async () => ({
     instance_url: "https://gitlab.example.com",
@@ -139,6 +141,36 @@ describe("FactoryGitLabLinksSettings", () => {
       screen.getByRole("button", { name: "Connect group/project with GitLab OAuth" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Connect with GitLab OAuth")).toBeInTheDocument();
+    expect(screen.getByText(/Using this project's OAuth application/)).toBeInTheDocument();
+    // Breadcrumb collapsed by default below the panel.
+    const breadcrumb = screen.getByRole("button", {
+      name: /For Omnigent service owner: enable one-click OAuth/,
+    });
+    expect(breadcrumb).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET/)).not.toBeInTheDocument();
+    // Paste fallback collapsed behind the toggle in project-app state.
+    expect(screen.queryByLabelText("Service account token for group/project")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use a token instead" }));
+    expect(screen.getByLabelText("Service account token for group/project")).toBeInTheDocument();
+  });
+
+  it("env app enables one-click Connect with no breadcrumb", async () => {
+    vi.mocked(factoryApi.listGitLabOAuthApps).mockResolvedValue({
+      data: [],
+      redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
+      env: { configured: true, instance_url: "https://gitlab.example.com" },
+      env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
+    });
+    renderSettings();
+    expect(
+      (await screen.findAllByText(/One-click Connect is enabled by your service owner/)).length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.queryByRole("button", { name: /For Omnigent service owner/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Connect group/project with GitLab OAuth" }),
+    ).toBeInTheDocument();
   });
 
   it("shows readers sanitized status without controls", async () => {
@@ -163,6 +195,7 @@ describe("FactoryGitLabLinksSettings", () => {
 
   it("saves a service account token without showing it back", async () => {
     renderSettings();
+    fireEvent.click(await screen.findByRole("button", { name: "Use a token instead" }));
     const input = await screen.findByLabelText("Service account token for group/project");
     fireEvent.change(input, { target: { value: "glpat-secret" } });
     fireEvent.click(

@@ -11,6 +11,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   createGitLabBotToken,
+  gitlabOAuthSource,
   createGitLabWebhook,
   factoryKeys,
   getFactoryOptInSettings,
@@ -32,6 +33,7 @@ import {
 } from "@/lib/factoryApi";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { ApiError } from "@/lib/sessionsApi";
+import { FactoryGitLabOwnerBreadcrumb } from "./FactoryGitLabOwnerBreadcrumb";
 import { useFactoryFeature } from "./useFactoryProject";
 
 const POLICY_TOGGLES: { key: keyof GitLabPolicy; label: string }[] = [
@@ -131,6 +133,12 @@ function EnabledGitLabLinksSettings({
       query.state.data?.data.some((link) => link.state === "starting") ? 15000 : false,
   });
   const refresh = () => queryClient.invalidateQueries({ queryKey: linksKey });
+  const oauthApps = useQuery({
+    queryKey: factoryKeys.gitlabOAuthApps(projectId),
+    queryFn: () => listGitLabOAuthApps(projectId),
+    enabled: canManage,
+    retry: false,
+  });
   const link = useMutation({
     mutationFn: (submitted: GitLabLinkInput) => linkGitLabProject(projectId, submitted),
     onSuccess: async (created) => {
@@ -230,6 +238,7 @@ function EnabledGitLabLinksSettings({
               projectId={projectId}
               link={current}
               canManage={canManage}
+              oauthSource={gitlabOAuthSource(oauthApps.data, current.instance_url)}
               busy={repair.isPending || unlink.isPending}
               onRepair={() => repair.mutate(current.id)}
               onUnlink={() => unlink.mutate(current.id)}
@@ -383,6 +392,7 @@ function GitLabLinkRow({
   projectId,
   link,
   canManage,
+  oauthSource,
   busy,
   onRepair,
   onUnlink,
@@ -390,6 +400,7 @@ function GitLabLinkRow({
   projectId: string;
   link: GitLabLink;
   canManage: boolean;
+  oauthSource: "env" | "project" | "none";
   busy: boolean;
   onRepair: () => void;
   onUnlink: () => void;
@@ -450,7 +461,12 @@ function GitLabLinkRow({
         <GitLabPolicyEditor projectId={projectId} link={link} name={name} />
       )}
       {canManage && link.service_account && (
-        <GitLabServiceAccountEditor projectId={projectId} link={link} name={name} />
+        <GitLabServiceAccountEditor
+          projectId={projectId}
+          link={link}
+          name={name}
+          oauthSource={oauthSource}
+        />
       )}
     </li>
   );
@@ -535,11 +551,15 @@ function GitLabServiceAccountEditor({
   projectId,
   link,
   name,
+  oauthSource,
 }: {
   projectId: string;
   link: GitLabLink;
   name: string;
+  oauthSource: "env" | "project" | "none";
 }) {
+  const [showPaste, setShowPaste] = useState(false);
+  const pasteVisible = oauthSource === "none" || showPaste;
   const queryClient = useQueryClient();
   const [token, setToken] = useState("");
   const [expiry, setExpiry] = useState("");
@@ -602,9 +622,10 @@ function GitLabServiceAccountEditor({
               }. Used for enrichment and outbound comments and labels.`
           : "Optional. A group access or service-user token (api scope) enables enrichment and outbound comments and labels as the bot."}
       </p>
-      <div className="grid gap-2 sm:grid-cols-2">
-        <label className="flex flex-col gap-1">
-          <span>{account.configured ? "Rotate token" : "Token"}</span>
+      {pasteVisible && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label className="flex flex-col gap-1">
+            <span>{account.configured ? "Rotate token" : "Token"}</span>
           <Input
             type="password"
             value={token}
@@ -621,10 +642,11 @@ function GitLabServiceAccountEditor({
             type="date"
             value={expiry}
             onChange={(event) => setExpiry(event.target.value)}
-            aria-label={`Token expiry for ${name}`}
-          />
-        </label>
-      </div>
+              aria-label={`Token expiry for ${name}`}
+            />
+          </label>
+        </div>
+      )}
       {(save.isError ||
         remove.isError ||
         webhook.isError ||
@@ -645,8 +667,12 @@ function GitLabServiceAccountEditor({
         <p className="font-medium">Connect with GitLab OAuth</p>
         <p className="text-muted-foreground text-xs">
           Authorize in GitLab (api scope, Maintainer on the project). We create the factory-bot
-          token and signing webhook, then discard your user token — it is never stored. Needs an
-          OAuth app configured above for this instance; otherwise paste a token below.
+          token and signing webhook, then discard your user token — it is never stored.
+          {oauthSource === "env"
+            ? " One-click Connect is enabled by your service owner."
+            : oauthSource === "project"
+              ? " Using this project's OAuth application (manage above)."
+              : " No OAuth application configured yet; paste a token below."}
         </p>
         <div>
           <Button
@@ -658,10 +684,20 @@ function GitLabServiceAccountEditor({
           >
             Connect with GitLab
           </Button>
+          {oauthSource !== "none" && !pasteVisible && (
+            <button
+              type="button"
+              className="ml-2 text-muted-foreground text-xs underline"
+              onClick={() => setShowPaste(true)}
+            >
+              Use a token instead
+            </button>
+          )}
         </div>
       </div>
-      <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
-        <p className="font-medium">Create bot token for me</p>
+      {pasteVisible && (
+        <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+          <p className="font-medium">Create bot token for me</p>
         <p className="text-muted-foreground text-xs">
           Paste a one-time personal token (api scope, Maintainer on the GitLab project). We create a
           Developer bot token (expiry above, default one year) and the signing webhook, then discard
@@ -689,10 +725,11 @@ function GitLabServiceAccountEditor({
             onClick={() => createBot.mutate()}
             aria-label={`Create bot token for ${name}`}
           >
-            Create bot token for me
-          </Button>
+              Create bot token for me
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
       {webhook.isSuccess && (
         <p role="status" className="text-muted-foreground text-xs">
           {webhook.data.created
@@ -786,14 +823,27 @@ function GitLabOAuthAppPanel({ projectId }: { projectId: string }) {
   const redirectUri =
     apps.data?.redirect_uri ??
     `${window.location.origin}${getApiBasePath()}/v1/projects/${encodeURIComponent(projectId)}/gitlab/oauth/callback`;
+  const envConfigured = apps.data?.env?.configured === true;
+  const envRedirectUri =
+    apps.data?.env_redirect_uri ??
+    `${window.location.origin}${getApiBasePath()}/v1/gitlab/oauth/callback`;
   return (
     <div className="flex flex-col gap-2 rounded-md border px-3 py-2 text-sm">
       <p className="font-medium">GitLab OAuth application</p>
-      <p className="text-muted-foreground text-xs">
-        Register an application in GitLab (Admin or group Settings → Applications, scope api) with
-        this redirect URI, then save its credentials here. Maintainers can then Connect with GitLab
-        instead of pasting a token. The secret is stored sealed and never shown back.
-      </p>
+      {envConfigured ? (
+        <p className="text-muted-foreground text-xs">
+          One-click Connect is enabled by your service owner
+          {apps.data?.env.instance_url ? ` for ${apps.data.env.instance_url}` : ""}. Factory users
+          just click Connect with GitLab; the project application below is only a fallback for
+          other instances.
+        </p>
+      ) : (
+        <p className="text-muted-foreground text-xs">
+          Register an application in GitLab (Admin or group Settings → Applications, scope api)
+          with this redirect URI, then save its credentials here. Maintainers can then Connect
+          with GitLab instead of pasting a token. The secret is stored sealed and never shown back.
+        </p>
+      )}
       <label className="flex flex-col gap-1">
         <span>Redirect URI</span>
         <Input readOnly value={redirectUri} onFocus={(event) => event.target.select()} />
@@ -865,6 +915,7 @@ function GitLabOAuthAppPanel({ projectId }: { projectId: string }) {
           Save OAuth application
         </Button>
       </div>
+      {!envConfigured && <FactoryGitLabOwnerBreadcrumb redirectUri={envRedirectUri} />}
     </div>
   );
 }

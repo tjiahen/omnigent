@@ -323,6 +323,37 @@ def create_webhook(
     )
 
 
+def update_webhook(
+    binding: dict[str, Any],
+    hook_id: int,
+    url: str,
+    secret: str,
+    *,
+    signing: bool = True,
+    bearer: bool = False,
+) -> ApiResult:
+    """Fix an existing webhook's URL, triggers and signing token in place."""
+    auth = (
+        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+    )
+    return _call(
+        "PUT",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
+        f"/hooks/{hook_id}",
+        binding["service_token"],
+        bearer=bearer,
+        json={
+            "url": url,
+            **auth,
+            "issues_events": True,
+            "merge_requests_events": True,
+            "pipeline_events": True,
+            "note_events": True,
+            "enable_ssl_verification": True,
+        },
+    )
+
+
 def create_project_access_token(
     binding: dict[str, Any],
     maintainer_token: str,

@@ -854,3 +854,185 @@ async def test_gitlab_oauth_setup_flow_and_state_guards(
         params={"instance_url": "https://gitlab.example.com"},
     )
     assert removed.status_code == 200 and removed.json()["deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_env_oauth_app_precedence_and_fixed_callback(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Env app wins over per-project, uses fixed redirect, secret stays hidden."""
+    import json as _json
+    from urllib.parse import parse_qs
+    from urllib.parse import urlparse as _urlparse
+
+    import httpx
+
+    monkeypatch.setenv("OMNIGENT_GITLAB_INSTANCE", "https://gitlab.example.com")
+    monkeypatch.setenv("OMNIGENT_GITLAB_OAUTH_CLIENT_ID", "env-client-id")
+    monkeypatch.setenv("OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET", "env-client-secret")
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/gitlab"
+
+    # A per-project app exists too; env must win.
+    saved = await client.put(
+        f"{base}/oauth-app",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "client_id": "project-client-id",
+            "client_secret": "project-client-secret",
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    listed = (await client.get(f"{base}/oauth-app")).json()
+    assert listed["env"] == {
+        "configured": True,
+        "instance_url": "https://gitlab.example.com",
+    }
+    assert listed["env_redirect_uri"].endswith("/v1/gitlab/oauth/callback")
+    assert "env-client-secret" not in str(listed)
+    assert "env-client-id" not in str(listed)
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        token = request.headers.get("private-token")
+        if path == "/oauth/token":
+            form = parse_qs(request.content.decode())
+            assert form["client_id"] == ["env-client-id"]
+            assert form["client_secret"] == ["env-client-secret"]
+            assert form["redirect_uri"][0].endswith("/v1/gitlab/oauth/callback")
+            assert "/projects/" not in form["redirect_uri"][0]
+            return httpx.Response(
+                200, json={"access_token": "env-user-secret", "refresh_token": "env-refresh"}
+            )
+        if path.endswith("/access_tokens"):
+            return httpx.Response(201, json={"id": 7, "token": "glpat-env-bot"})
+        if path == "/api/v4/user":
+            assert token == "glpat-env-bot"
+            return httpx.Response(200, json={"username": "factory-bot-env"})
+        if path.endswith("/hooks") and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path.endswith("/hooks") and request.method == "POST":
+            payload = _json.loads(request.content)
+            assert payload["signing_token"] == binding["webhook_secret"]
+            return httpx.Response(201, json={"id": 5})
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    start = await client.post(f"{base}/links/{binding['id']}/oauth/start")
+    assert start.status_code == 200, start.text
+    assert start.json()["app_source"] == "env"
+    assert start.json()["redirect_uri"].endswith("/v1/gitlab/oauth/callback")
+    assert "env-client-secret" not in start.text
+    query = parse_qs(_urlparse(start.json()["authorize_url"]).query)
+    assert query["client_id"] == ["env-client-id"]
+    state = query["state"][0]
+    assert state.startswith(f"{project}.")
+
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "code-env", "state": state},
+        follow_redirects=False,
+    )
+    assert done.status_code == 302, done.text
+    assert "gitlab_oauth=ok" in done.headers["location"]
+    assert "env-user-secret" not in done.headers["location"]
+    assert "env-client-secret" not in done.headers["location"]
+    listed_link = (await client.get(_links(project))).json()["data"][0]
+    assert listed_link["service_account"]["bot_username"] == "factory-bot-env"
+    store = app.state.factory.beta
+    for kind in ("gitlab_binding", "gitlab_oauth_app", "gitlab_oauth_state"):
+        docs = store.list_docs(project, kind, limit=50).items
+        assert "env-user-secret" not in str([doc.payload for doc in docs])
+        assert "env-client-secret" not in str([doc.payload for doc in docs])
+
+
+@pytest.mark.asyncio
+async def test_channel_health_and_repair_webhook(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Health names broken checks; repair fixes webhook once, then no-ops."""
+    import httpx
+
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    hooks: list[dict[str, Any]] = []
+    created: list[dict[str, Any]] = []
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path.endswith("/hooks") and request.method == "GET":
+            return httpx.Response(200, json=hooks)
+        if path.endswith("/hooks") and request.method == "POST":
+            import json as _json
+
+            payload = _json.loads(request.content)
+            created.append(payload)
+            hooks.append(
+                {
+                    "id": 9,
+                    "url": payload["url"],
+                    "issues_events": True,
+                    "merge_requests_events": True,
+                    "pipeline_events": True,
+                    "note_events": True,
+                }
+            )
+            return httpx.Response(201, json={"id": 9})
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    assert (await _set_token(client, project, binding)).status_code == 200
+    health_url = f"{_links(project)}/{binding['id']}/channel-health"
+
+    broken = (await client.post(health_url)).json()
+    checks = {item["name"]: item for item in broken["checks"]}
+    assert broken["ok"] is False
+    assert checks["bot_token"]["ok"] is True
+    assert checks["webhook"]["ok"] is False
+    assert "glpat-test-token" not in str(broken)
+
+    repaired = (await client.post(f"{health_url}/repair")).json()
+    assert repaired["steps"][0]["action"] == "webhook_created"
+    assert repaired["steps"][0]["ok"] is True
+    assert len(created) == 1
+    assert created[0]["signing_token"] == binding["webhook_secret"]
+    after = {item["name"]: item for item in repaired["checks"]}
+    assert after["webhook"]["ok"] is True
+    assert after["webhook_signing"]["ok"] is True
+
+    again = (await client.post(f"{health_url}/repair")).json()
+    assert again["steps"][0]["action"] == "none"
+    assert len(created) == 1
+
+    audit = (await client.get(f"/v1/projects/{project}/gitlab/audit")).json()["data"]
+    assert any(event["action"] == "channel_repair" for event in audit)
+
+
+@pytest.mark.asyncio
+async def test_channel_repair_dead_bot_needs_consent(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expired/missing bot: repair reports reconnect/paste, never fakes a fix."""
+    import httpx
+
+    monkeypatch.delenv("OMNIGENT_GITLAB_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET", raising=False)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    def handler(request: Any) -> Any:
+        return httpx.Response(401, json={"message": "401 Unauthorized"})
+
+    _mock_gitlab(monkeypatch, handler)
+    health_url = f"{_links(project)}/{binding['id']}/channel-health"
+    health = (await client.post(health_url)).json()
+    checks = {item["name"]: item for item in health["checks"]}
+    assert checks["bot_token"]["ok"] is False
+    assert health["oauth_available"] is False
+
+    repaired = (await client.post(f"{health_url}/repair")).json()
+    assert repaired["steps"][0]["ok"] is False
+    assert repaired["steps"][0]["action"] == "paste_token"

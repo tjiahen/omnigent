@@ -146,3 +146,33 @@ To verify manually:
    `glab mr create` and `git push -o merge_request.create`. Confirm they appear
    automatically as created associations, survive refresh, and stay removed
    after unlinking. A manual hook invocation does not cover native launch.
+
+## Factory channel OAuth (service owner setup)
+
+Factory GitLab channels connect best with one deployment-level OAuth
+application, so project users only click **Connect with GitLab**:
+
+1. In GitLab, register an application (Admin or group **Settings →
+   Applications**) with scope `api` and redirect URI
+   `https://<omnigent-host>/v1/gitlab/oauth/callback`.
+2. Set on the Omnigent server (secret store, never the UI):
+
+   ```sh
+   OMNIGENT_GITLAB_INSTANCE=https://gitlab.example.com
+   OMNIGENT_GITLAB_OAUTH_CLIENT_ID=...
+   OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET=...
+   ```
+
+3. Restart the server. Channel setup now offers one-click Connect: the
+   maintainer consents in GitLab, Omnigent mints the `factory-bot`
+   project token and the signed webhook, and the user's OAuth token is
+   discarded.
+
+Precedence is env app, then a per-project app saved in Connections,
+then token paste. Without the env app the server logs one startup
+warning and the wizard shows a collapsible note for the service owner;
+paste setup keeps working. Channel health and Repair in the Channels
+tab check the bot token, webhook triggers/signing and recent
+deliveries, and recreate or fix the webhook idempotently; a dead bot
+token needs a fresh Connect or paste, since minting one needs human
+consent.
