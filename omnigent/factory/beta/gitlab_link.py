@@ -461,6 +461,11 @@ def _env_oauth_status() -> dict[str, Any]:
     return {
         "configured": app is not None,
         "instance_url": app["instance_url"] if app else None,
+        # Non-secret form default, exposed even without an OAuth app so
+        # paste-fallback setup still prefills the owner's instance.
+        "default_instance_url": (
+            os.environ.get(ENV_GITLAB_INSTANCE, "").strip().rstrip("/") or None
+        ),
     }
 
 

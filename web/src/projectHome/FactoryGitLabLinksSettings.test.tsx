@@ -55,7 +55,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
       },
     ],
     redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
-    env: { configured: false, instance_url: null },
+    env: { configured: false, instance_url: null, default_instance_url: "https://gitlab.example.com" },
     env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
   })),
   setGitLabOAuthApp: vi.fn(async () => ({
@@ -116,6 +116,21 @@ describe("FactoryGitLabLinksSettings", () => {
     );
   });
 
+  it("prefills the env default instance and lets the user override it", async () => {
+    renderSettings();
+    const instance = await screen.findByLabelText("Instance URL");
+    await waitFor(() => expect(instance).toHaveValue("https://gitlab.example.com"));
+    fireEvent.change(instance, { target: { value: "https://gitlab.com" } });
+    fireEvent.change(screen.getByLabelText("GitLab project ID"), { target: { value: "42" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect GitLab project" }));
+    await waitFor(() =>
+      expect(factoryApi.linkGitLabProject).toHaveBeenCalledWith(
+        "project-1",
+        expect.objectContaining({ instance_url: "https://gitlab.com" }),
+      ),
+    );
+  });
+
   it("surfaces a CEL validation error from the server", async () => {
     vi.mocked(factoryApi.setGitLabPolicy).mockRejectedValueOnce(
       new Error("The CEL filter is not valid: CELParseError"),
@@ -158,7 +173,7 @@ describe("FactoryGitLabLinksSettings", () => {
     vi.mocked(factoryApi.listGitLabOAuthApps).mockResolvedValue({
       data: [],
       redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
-      env: { configured: true, instance_url: "https://gitlab.example.com" },
+      env: { configured: true, instance_url: "https://gitlab.example.com", default_instance_url: "https://gitlab.example.com" },
       env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
     });
     renderSettings();

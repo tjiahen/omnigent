@@ -90,7 +90,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   listGitLabOAuthApps: vi.fn(async () => ({
     data: [],
     redirect_uri: "https://x/v1/projects/project-1/gitlab/oauth/callback",
-    env: { configured: false, instance_url: null },
+    env: { configured: false, instance_url: null, default_instance_url: "https://gitlab.example.com" },
     env_redirect_uri: "https://x/v1/gitlab/oauth/callback",
   })),
   checkGitLabChannelHealth: vi.fn(async () => ({
@@ -174,6 +174,13 @@ describe("FactoryProjectChannels", () => {
     expect(screen.getByRole("button", { name: /Slack — later/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Custom webhook mapper — later/ })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: /GitLab — merge requests/ }));
+    // Env default instance prefills; user can override it.
+    expect(screen.getByLabelText("Wizard instance URL")).toHaveValue(
+      "https://gitlab.example.com",
+    );
+    fireEvent.change(screen.getByLabelText("Wizard instance URL"), {
+      target: { value: "https://gitlab.com" },
+    });
     fireEvent.change(screen.getByLabelText("Wizard GitLab project ID"), {
       target: { value: "43" },
     });
@@ -182,6 +189,10 @@ describe("FactoryProjectChannels", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Link repo" }));
     expect(await screen.findByText(/Connect the bot/)).toBeTruthy();
+    expect(factoryApi.linkGitLabProject).toHaveBeenCalledWith(
+      "project-1",
+      expect.objectContaining({ instance_url: "https://gitlab.com" }),
+    );
     expect(screen.queryByRole("button", { name: "Connect with GitLab" })).not.toBeTruthy();
     expect(screen.getByLabelText("Wizard maintainer token")).toBeTruthy();
     const breadcrumb = screen.getByRole("button", {

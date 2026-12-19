@@ -3,7 +3,7 @@
 // Sources are extensible: GitLab now; Slack and a custom webhook mapper
 // are labelled later, not faked.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -113,7 +113,8 @@ export function FactoryNewChannelWizard({
 }) {
   const queryClient = useQueryClient();
   const [step, setStep] = useState(0);
-  const [instanceUrl, setInstanceUrl] = useState("https://gitlab.com");
+  const [instanceUrl, setInstanceUrl] = useState("");
+  const instanceTouched = useRef(false);
   const [gitlabProjectId, setGitlabProjectId] = useState("");
   const [projectPath, setProjectPath] = useState("");
   const [link, setLink] = useState<GitLabLink | null>(null);
@@ -136,6 +137,11 @@ export function FactoryNewChannelWizard({
     enabled: open,
     retry: false,
   });
+  // Prefill the service owner's default instance; user override wins.
+  useEffect(() => {
+    const fallback = apps.data?.env.default_instance_url;
+    if (fallback && !instanceTouched.current) setInstanceUrl(fallback);
+  }, [apps.data?.env.default_instance_url]);
   const oauthSource = gitlabOAuthSource(apps.data, instanceUrl);
   const oauthReady = oauthSource !== "none";
   const pasteVisible = !oauthReady || showPaste || oauthFailed;
@@ -259,7 +265,11 @@ export function FactoryNewChannelWizard({
               <span>Instance URL</span>
               <Input
                 value={instanceUrl}
-                onChange={(event) => setInstanceUrl(event.target.value)}
+                onChange={(event) => {
+                  instanceTouched.current = true;
+                  setInstanceUrl(event.target.value);
+                }}
+                placeholder="https://gitlab.com"
                 aria-label="Wizard instance URL"
               />
             </label>

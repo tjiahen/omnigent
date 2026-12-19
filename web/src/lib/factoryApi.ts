@@ -790,7 +790,12 @@ export interface GitLabOAuthApp {
 export interface GitLabOAuthApps {
   data: GitLabOAuthApp[];
   redirect_uri: string;
-  env: { configured: boolean; instance_url: string | null };
+  env: {
+    configured: boolean;
+    instance_url: string | null;
+    /** Owner-set OMNIGENT_GITLAB_INSTANCE; form prefill only, overridable. */
+    default_instance_url: string | null;
+  };
   env_redirect_uri: string;
 }
 

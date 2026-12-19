@@ -1,4 +1,4 @@
-import { useId, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -139,13 +139,22 @@ function EnabledGitLabLinksSettings({
     enabled: canManage,
     retry: false,
   });
+  const instanceTouched = useRef(false);
+  const defaultInstanceUrl = oauthApps.data?.env.default_instance_url ?? null;
+  // Prefill the service owner's default instance; user override wins.
+  useEffect(() => {
+    if (defaultInstanceUrl && !instanceTouched.current) {
+      setDraft((current) => ({ ...current, instance_url: defaultInstanceUrl }));
+    }
+  }, [defaultInstanceUrl]);
   const link = useMutation({
     mutationFn: (submitted: GitLabLinkInput) => linkGitLabProject(projectId, submitted),
     onSuccess: async (created) => {
       setIssued(created.webhook_secret ? created : null);
       await refresh();
+      instanceTouched.current = false;
       setDraft({
-        instance_url: "",
+        instance_url: defaultInstanceUrl ?? "",
         gitlab_project_id: "",
         project_path: "",
         bot_username: "",
@@ -264,10 +273,11 @@ function EnabledGitLabLinksSettings({
               <span>Instance URL</span>
               <Input
                 value={draft.instance_url}
-                onChange={(event) =>
-                  setDraft((current) => ({ ...current, instance_url: event.target.value }))
-                }
-                placeholder="https://gitlab.example.com"
+                onChange={(event) => {
+                  instanceTouched.current = true;
+                  setDraft((current) => ({ ...current, instance_url: event.target.value }));
+                }}
+                placeholder="https://gitlab.com"
                 maxLength={300}
                 onKeyDown={submitOnEnter}
               />
