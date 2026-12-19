@@ -347,31 +347,24 @@ async def test_policy_toggles_and_cel_filter(make: Any, monkeypatch: pytest.Monk
     unknown = await client.patch(policy_url, json={"policy": {"everything": True}})
     assert unknown.status_code == 400
 
-    # No issue rule: Channels does not claim the event, so the link CEL filter
-    # and toggles still gate legacy ticket creation.
-    pipeline_only = (
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      mode: observe\n"
-        "      do: Keep factory MRs green.\n"
+    set_filter = await client.patch(policy_url, json={"cel_filter": '"bug" in event.labels'})
+    assert set_filter.status_code == 200, set_filter.text
+    # Default intake is observe, so even a CEL-matching issue creates no ticket.
+    assert (await _deliver(client, project, binding, _issue())).json()["status"] == "accepted"
+    _drain(app, project)
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
+
+    live_ticket = (
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
     )
     assert (
         await client.put(
             f"/v1/projects/{project}/factory/channels/intake",
-            json={"yaml": pipeline_only},
+            json={"yaml": live_ticket, "confirm_multi_live": True},
         )
     ).status_code == 200
-    set_filter = await client.patch(policy_url, json={"cel_filter": '"bug" in event.labels'})
-    assert set_filter.status_code == 200, set_filter.text
-    assert (await _deliver(client, project, binding, _issue())).json()["status"] == "accepted"
-    _drain(app, project)
-    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
-    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 1
-
-    no_label = _issue(11)
-    no_label["labels"] = [{"title": "docs"}]
-    await _deliver(client, project, binding, no_label)
-    _drain(app, project)
-    await client.patch(policy_url, json={"cel_filter": "", "policy": {"issue_opened": False}})
-    await _deliver(client, project, binding, _issue(12))
+    await _deliver(client, project, binding, _issue(13))
     _drain(app, project)
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
     assert len(tickets.items if hasattr(tickets, "items") else tickets) == 1

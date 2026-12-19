@@ -95,13 +95,17 @@ export function FactoryProjectChannels({
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
   const rollback = useMutation({
-    mutationFn: () => rollbackChannelIntake(projectId),
+    mutationFn: (confirm: boolean) => rollbackChannelIntake(projectId, confirm),
     onSuccess: (saved) => {
       setYaml(saved.yaml);
       setNotice(`Rolled back; now intake v${saved.version}.`);
       invalidate();
     },
-    onError: (error) => setNotice(writeErrorMessage(error)),
+    onError: (error) => {
+      const message = writeErrorMessage(error);
+      setNotice(message);
+      setConfirmSave(message.includes("Small batches"));
+    },
   });
 
   return (
@@ -109,7 +113,7 @@ export function FactoryProjectChannels({
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-base font-semibold">Channels</h2>
         <span className="text-muted-foreground text-sm">
-          Observe rules record decisions; live rules act once and suppress legacy forwarding.
+          Saved intake is authoritative: observe is a true shadow (no legacy tickets), live rules act once. Unsaved projects keep legacy forwarding.
         </span>
         <span className="flex-1" />
         {DECISIONS.map((value) => (
@@ -217,7 +221,7 @@ export function FactoryProjectChannels({
           {notice && <p className="text-sm">{notice}</p>}
           <DialogFooter>
             {intake.data?.has_previous && (
-              <Button variant="outline" onClick={() => rollback.mutate()}>
+              <Button variant="outline" onClick={() => rollback.mutate(confirmSave)}>
                 Rollback
               </Button>
             )}

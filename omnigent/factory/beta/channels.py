@@ -12,10 +12,12 @@ acting suppresses legacy forwarding for that event.
 
 # No future annotations: FastAPI reads the dependency annotations.
 import asyncio
+import functools
 import hashlib
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -35,6 +37,7 @@ _logger = logging.getLogger(__name__)
 SETTING_KEY = "channel_intake"
 EVENT_KIND = "channel_event"
 BATCH_KIND = "channel_batch"
+INDEX_KIND = "channel_index"
 BUILT_IN_ACTIONS = frozenset({"ticket", "lead", "ignore"})
 RULE_KEYS = frozenset({"name", "mode", "when", "do", "batch", "max_attempts"})
 MAX_YAML_BYTES = 16_000
@@ -44,6 +47,8 @@ BATCH_MAX_MIN, BATCH_MAX_MAX, BATCH_MAX_DEFAULT = 1, 100, 20
 RETRY_DELAYS = (30, 120, 600, 1800)
 MAX_ATTEMPTS = 5
 STALE_PROCESSING_SECONDS = 180
+BATCH_LEASE_SECONDS = 180
+DUE_PAGE = 200
 # Projects with pending work this process has seen; the worker drains these.
 # Pending rows are durable, so a restart re-registers on the next delivery
 # or stream read for that project.
@@ -133,6 +138,10 @@ def _sample_context() -> dict[str, Any]:
     }
 
 
+CEL_MAX_LENGTH = 1_000
+
+
+@functools.lru_cache(maxsize=256)
 def _cel_compile(expression: str) -> Any:
     from celpy import Environment
 
@@ -163,7 +172,15 @@ CEL_FIELDS = {
 
 
 def _validate_cel_names(expression: str) -> None:
-    """Reject raw external names in ``when:``; only Factory variables exist."""
+    """Reject raw external names in ``when:``; only Factory variables exist.
+
+    ``matches()`` is banned in v0: CEL regex is unbounded and a nested
+    quantifier hangs the worker (ReDoS). Use equality / ``in`` / contains.
+    """
+    if len(expression) > CEL_MAX_LENGTH:
+        raise ValueError(f"when is too long (max {CEL_MAX_LENGTH} characters)")
+    if "matches(" in expression.replace(" ", ""):
+        raise ValueError("when may not use matches(); regex is unbounded in v0")
     without_strings = re.sub(r"'[^']*'|\"[^\"]*\"", "''", expression)
     paths = re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", without_strings)
     for path in paths:
@@ -303,6 +320,26 @@ def current_config(project: Any) -> tuple[str, int, dict[str, Rule]]:
     return DEFAULT_YAML, 0, parse_intake_yaml(DEFAULT_YAML)
 
 
+def intake_configured(project: Any) -> bool:
+    """Whether intake YAML was saved for this project (not just the default).
+
+    Configured intake is authoritative: gate decisions suppress legacy
+    forwarding (true shadow in observe). Unconfigured projects keep legacy.
+    """
+    setting = factory_settings(project.config).get(SETTING_KEY)
+    return isinstance(setting, dict) and isinstance(setting.get("yaml"), str)
+
+
+def current_rule(project: Any, event_type: str) -> Rule | None:
+    """The rule as configured now, for kill-switch rechecks at act time."""
+    if not intake_configured(project):
+        return None
+    try:
+        return current_config(project)[2].get(event_type)
+    except ValueError:
+        return None
+
+
 def event_type(event: dict[str, Any]) -> str:
     """Factory event type of a normalised Factory event."""
     return str(event.get("type") or "unmapped_event")
@@ -321,7 +358,7 @@ def cel_context(event: dict[str, Any], *, is_bot: bool) -> dict[str, Any]:
             "labels": list(event.get("labels") or []),
         },
         "issue": {
-            "number": number if kind == "issue" else 0,
+            "number": number if kind in ("issue", "note") else 0,
             "labels": list(event.get("labels") or []),
             "confidential": bool(event.get("confidential")),
         },
@@ -350,6 +387,12 @@ def decide(
         required = "mr.number"
     elif type_name.startswith("issue_") and not context["issue"]["number"]:
         required = "issue.number"
+    elif (
+        type_name == "note_created"
+        and not context["issue"]["number"]
+        and not context["mr"]["number"]
+    ):
+        required = "entity.number"
     if required is not None:
         return {**dropped, **base, "reason": f"missing_field:{required}"}
     if rule.when:
@@ -400,8 +443,214 @@ def event_summary(event: dict[str, Any], type_name: str) -> dict[str, Any]:
     }
 
 
-def _event_key(source: str, external_id: str) -> str:
-    return hashlib.sha256(f"{source}|{external_id}".encode()).hexdigest()[:32]
+def _hash(*parts: object) -> str:
+    return hashlib.sha256("|".join(str(part) for part in parts).encode()).hexdigest()[:32]
+
+
+def _event_key(binding_id: str, source: str, external_id: str) -> str:
+    return _hash(binding_id, source, external_id)
+
+
+def _due_index_key(prefix: str, due: int, hashed: str) -> str:
+    return f"{prefix}:{max(0, int(due)):010d}:{hashed}"
+
+
+def _index_put(store: Any, project_id: str, key: str, payload: dict[str, Any]) -> None:
+    try:
+        store.put_doc(project_id, INDEX_KIND, key, {"v": 1, **payload}, insert_only=True)
+    except Exception:
+        _logger.warning("Couldn't write a channel index entry", exc_info=True)
+
+
+def _index_delete(store: Any, project_id: str, key: str) -> None:
+    try:
+        store.delete_doc(project_id, INDEX_KIND, key)
+    except Exception:
+        _logger.warning("Couldn't delete a channel index entry", exc_info=True)
+
+
+def _sync_event_index(store: Any, project_id: str, key: str, payload: dict[str, Any]) -> None:
+    """Queue index entry for a row's next due time; stale entries self-clean."""
+    state = payload.get("state")
+    if state in ("pending", "retrying"):
+        due = int(payload.get("next_retry_at") or 0)
+    elif state == "processing":
+        due = int(payload.get("processing_started_at") or 0) + STALE_PROCESSING_SECONDS + 1
+    else:
+        return
+    _index_put(store, project_id, _due_index_key("q", due, key), {"event_key": key, "due": due})
+
+
+def _scan_index_due(store: Any, project_id: str, prefix: str) -> list[dict[str, Any]]:
+    """All due index entries for *prefix*, oldest first, paged by key range."""
+    now = now_seconds()
+    entries: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        page = store.list_docs(
+            project_id,
+            INDEX_KIND,
+            first_prefix=f"{prefix}:0000000000",
+            last_prefix=f"{prefix}:{now:010d}",
+            after=after,
+            limit=100,
+        )
+        entries.extend({**doc.payload, "index_key": doc.key} for doc in page.items)
+        if page.next_cursor is None:
+            return entries
+        after = page.next_cursor
+
+
+def _scan_all_docs(store: Any, project_id: str, kind: str) -> list[dict[str, Any]]:
+    """Every document of a kind, paged. Backfill only; never the hot path."""
+    docs: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        page = store.list_docs(project_id, kind, after=after, limit=100)
+        docs.extend({**doc.payload, "key": doc.key} for doc in page.items)
+        if page.next_cursor is None:
+            return docs
+        after = page.next_cursor
+
+
+def ensure_index(store: Any, project_id: str) -> None:
+    """One-time backfill of index/claim/state docs from pre-index rows."""
+    marker = f"m:{_hash('backfill-v1')}"
+    try:
+        if store.get_doc(project_id, INDEX_KIND, marker) is not None:
+            return
+    except Exception:  # noqa: BLE001 - index unavailable; hot path stays safe.
+        return
+    events = [item for item in _scan_all_docs(store, project_id, EVENT_KIND) if item.get("v") == 1]
+    events.sort(key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0))
+    observe: dict[str, int] = {}
+    for item in events:
+        _sync_event_index(store, project_id, item["key"], item)
+        if item.get("business_key") and item.get("decision") in ("routed", "batched", "retrying"):
+            _index_put(
+                store,
+                project_id,
+                f"b:{item['business_key']}",
+                {"external_id": item.get("external_id"), "event_key": item["key"]},
+            )
+        if item.get("decision") in ("would_route", "would_batch") and item.get("rule"):
+            observe[item["rule"]] = observe.get(item["rule"], 0) + 1
+        entity = item.get("entity_key") or ""
+        if item.get("type") == "pipeline_succeeded":
+            _reset_attempts(store, project_id, entity)
+        elif (
+            item.get("mode") == "live"
+            and item.get("action") == "lead_forward"
+            and item.get("decision") == "routed"
+            and item.get("rule")
+        ):
+            summary = item.get("event") or {}
+            record_attempt(
+                store,
+                project_id,
+                item["rule"],
+                entity,
+                {
+                    "at": item.get("created_at"),
+                    "run_id": summary.get("run_id"),
+                    "commit": summary.get("commit"),
+                    "failed_jobs": summary.get("failed_jobs") or [],
+                },
+                batch_id=item.get("batch_id"),
+            )
+        elif item.get("decision") == "escalated" and item.get("rule"):
+            mark_escalated(store, project_id, item["rule"], entity)
+    for rule_name, count in observe.items():
+        _index_put(store, project_id, f"o:{_hash(rule_name)}", {"count": count})
+    for batch in _scan_all_docs(store, project_id, BATCH_KIND):
+        if batch.get("state") in ("pending", "flushing", "stamping"):
+            due = max(int(batch.get("flush_at") or 0), int(batch.get("next_retry_at") or 0))
+            _index_put(
+                store,
+                project_id,
+                _due_index_key("f", due, batch["key"]),
+                {"batch_key": batch["key"]},
+            )
+    _index_put(store, project_id, marker, {"at": now_seconds()})
+
+
+def _attempt_state_key(entity_key: str) -> str:
+    return f"a:{_hash(entity_key)}"
+
+
+def _attempt_state(store: Any, project_id: str, entity_key: str) -> dict[str, Any]:
+    doc = store.get_doc(project_id, INDEX_KIND, _attempt_state_key(entity_key))
+    return dict(doc.payload.get("by_rule") or {}) if doc is not None else {}
+
+
+def _update_attempt_state(store: Any, project_id: str, entity_key: str, change: Any) -> None:
+    key = _attempt_state_key(entity_key)
+    for _ in range(10):
+        if store.update_doc(
+            project_id,
+            INDEX_KIND,
+            key,
+            lambda payload: {"v": 1, "by_rule": change(dict(payload.get("by_rule") or {}))},
+        ):
+            return
+        if store.put_doc(
+            project_id, INDEX_KIND, key, {"v": 1, "by_rule": change({})}, insert_only=True
+        ):
+            return
+
+
+def record_attempt(
+    store: Any,
+    project_id: str,
+    rule_name: str,
+    entity_key: str,
+    attempt: dict[str, Any],
+    *,
+    batch_id: str | None = None,
+) -> None:
+    def change(by_rule: dict[str, Any]) -> dict[str, Any]:
+        entry = dict(by_rule.get(rule_name) or {"attempts": [], "escalated": False})
+        if batch_id and any(item.get("batch_id") == batch_id for item in entry["attempts"]):
+            return by_rule
+        entry["attempts"] = [*entry["attempts"], {**attempt, "batch_id": batch_id}]
+        by_rule[rule_name] = entry
+        return by_rule
+
+    _update_attempt_state(store, project_id, entity_key, change)
+
+
+def mark_escalated(store: Any, project_id: str, rule_name: str, entity_key: str) -> None:
+    def change(by_rule: dict[str, Any]) -> dict[str, Any]:
+        entry = dict(by_rule.get(rule_name) or {"attempts": [], "escalated": False})
+        entry["escalated"] = True
+        by_rule[rule_name] = entry
+        return by_rule
+
+    _update_attempt_state(store, project_id, entity_key, change)
+
+
+def _reset_attempts(store: Any, project_id: str, entity_key: str) -> None:
+    _update_attempt_state(store, project_id, entity_key, lambda _by_rule: {})
+
+
+def observe_count(store: Any, project_id: str, rule_name: str) -> int:
+    ensure_index(store, project_id)
+    doc = store.get_doc(project_id, INDEX_KIND, f"o:{_hash(rule_name)}")
+    return int(doc.payload.get("count") or 0) if doc is not None else 0
+
+
+def _bump_observe_count(store: Any, project_id: str, rule_name: str) -> None:
+    key = f"o:{_hash(rule_name)}"
+    for _ in range(10):
+        if store.update_doc(
+            project_id,
+            INDEX_KIND,
+            key,
+            lambda payload: {"v": 1, "count": int(payload.get("count") or 0) + 1},
+        ):
+            return
+        if store.put_doc(project_id, INDEX_KIND, key, {"v": 1, "count": 1}, insert_only=True):
+            return
 
 
 def enqueue_delivery(
@@ -426,8 +675,10 @@ def enqueue_delivery(
                 f"|{time.time()}".encode()
             ).hexdigest()
         )
-        key = _event_key(source, external_id)
-        entity_key = f"{source}:{event.get('entity_kind')}:{event.get('entity_number')}"
+        key = _event_key(binding_id, source, external_id)
+        entity_key = (
+            f"{binding_id}:{source}:{event.get('entity_kind')}:{event.get('entity_number')}"
+        )
         pending_event = dict(event)
         if pending_event.get("confidential"):
             pending_event.update(title="", body="", url="")
@@ -461,6 +712,8 @@ def enqueue_delivery(
             "event": event_summary(event, event_type(event)),
         }
         inserted = store.put_doc(project.id, EVENT_KIND, key, payload, insert_only=True)
+        if inserted:
+            _sync_event_index(store, project.id, key, payload)
         if not inserted:
             captured: dict[str, Any] = {}
 
@@ -534,14 +787,21 @@ def decide_and_record(
             ).encode()
         ).hexdigest()[:32]
     if business_key and outcome["decision"] in ("routed", "batched"):
-        prior = any(
-            item.get("business_key") == business_key
-            and item.get("decision") in ("routed", "batched", "retrying")
-            and item.get("external_id") != claim["payload"].get("external_id")
-            for item in _all_events(store, project.id)
+        # Atomic claim: insert-only wins; a fresh delivery of the same
+        # pipeline+commit coalesces instead of acting a second time.
+        external_id = claim["payload"].get("external_id")
+        won = store.put_doc(
+            project.id,
+            INDEX_KIND,
+            f"b:{business_key}",
+            {"v": 1, "external_id": external_id, "event_key": claim["key"]},
+            insert_only=True,
         )
-        if prior:
-            outcome = {**outcome, "decision": "coalesced", "reason": "duplicate_business_key"}
+        if not won:
+            existing = store.get_doc(project.id, INDEX_KIND, f"b:{business_key}")
+            owner = existing.payload.get("external_id") if existing is not None else None
+            if owner != external_id:
+                outcome = {**outcome, "decision": "coalesced", "reason": "duplicate_business_key"}
     fields = {
         "decision": outcome["decision"],
         "gate_decision": outcome["decision"],
@@ -560,6 +820,10 @@ def decide_and_record(
         "event": event_summary(event, context["event"]["type"]),
     }
     update_event(store, project.id, claim["key"], **fields)
+    if outcome["decision"] in ("would_route", "would_batch") and outcome["rule"]:
+        _bump_observe_count(store, project.id, outcome["rule"])
+    if context["event"]["type"] == "pipeline_succeeded":
+        _reset_attempts(store, project.id, claim["payload"].get("entity_key") or "")
     return {**claim, "payload": {**claim["payload"], **fields}, "rule": rule, "version": version}
 
 
@@ -568,82 +832,62 @@ def attempt_history(
     project_id: str,
     rule_name: str,
     entity_key: str,
-    *,
-    exclude_external_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Acted live wakes for rule+entity since the last pipeline success.
 
-    Consecutive-failure counting: a ``pipeline_succeeded`` for the entity
-    resets. Observe rows never count. One batch flush counts once.
+    Maintained in an index state doc at act time, so counting never scans
+    the stream. Observe rows never count. One batch flush counts once.
     """
-    events = sorted(
-        _all_events(store, project_id),
-        key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0),
-    )
-    attempts: list[dict[str, Any]] = []
-    seen_batches: set[str] = set()
-    for item in events:
-        if item.get("entity_key") != entity_key:
-            continue
-        if exclude_external_id and item.get("external_id") == exclude_external_id:
-            continue
-        if item.get("type") == "pipeline_succeeded":
-            attempts, seen_batches = [], set()
-            continue
-        if (
-            item.get("rule") == rule_name
-            and item.get("mode") == "live"
-            and item.get("action") == "lead_forward"
-            and item.get("decision") == "routed"
-        ):
-            batch_id = item.get("batch_id")
-            if batch_id:
-                if batch_id in seen_batches:
-                    continue
-                seen_batches.add(batch_id)
-            summary = item.get("event") or {}
-            attempts.append(
-                {
-                    "at": item.get("created_at"),
-                    "run_id": summary.get("run_id"),
-                    "commit": summary.get("commit"),
-                    "failed_jobs": summary.get("failed_jobs") or [],
-                }
-            )
-    return attempts
+    ensure_index(store, project_id)
+    entry = _attempt_state(store, project_id, entity_key).get(rule_name) or {}
+    return [
+        {key: item.get(key) for key in ("at", "run_id", "commit", "failed_jobs")}
+        for item in entry.get("attempts") or []
+    ]
 
 
 def escalated_since_success(store: Any, project_id: str, rule_name: str, entity_key: str) -> bool:
-    events = sorted(
-        _all_events(store, project_id),
-        key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0),
-    )
-    escalated = False
-    for item in events:
-        if item.get("entity_key") != entity_key:
-            continue
-        if item.get("type") == "pipeline_succeeded":
-            escalated = False
-        elif item.get("rule") == rule_name and item.get("decision") == "escalated":
-            escalated = True
-    return escalated
+    ensure_index(store, project_id)
+    entry = _attempt_state(store, project_id, entity_key).get(rule_name) or {}
+    return bool(entry.get("escalated"))
 
 
 def due_events(store: Any, project_id: str) -> list[dict[str, Any]]:
-    """Pending/retrying events due now, oldest first (per-project order)."""
+    """Due pending/retrying/stale events, oldest first, via the queue index.
+
+    Index entries are time-prefixed, so due work is a key-range read that
+    cannot starve behind newer rows however large the stream grows.
+    Stale entries (row done, rescheduled, gone) are deleted as met.
+    """
+    ensure_index(store, project_id)
     now = now_seconds()
-    due = []
-    for item in _all_events(store, project_id):
-        if item.get("batch_id") and item.get("channels_done"):
-            continue  # Batched rows are driven by their batch, not the queue.
-        state = item.get("state")
-        if (state in ("pending", "retrying") and int(item.get("next_retry_at") or 0) <= now) or (
+    entries = _scan_index_due(store, project_id, "q")
+    keys = [entry["event_key"] for entry in entries if entry.get("event_key")]
+    docs = store.get_docs(project_id, EVENT_KIND, keys) if keys else {}
+    due: list[dict[str, Any]] = []
+    for entry in entries:
+        key = entry.get("event_key")
+        doc = docs.get(key) if key else None
+        if doc is None:
+            _index_delete(store, project_id, entry["index_key"])
+            continue
+        payload = doc.payload
+        state = payload.get("state")
+        is_due = (
+            state in ("pending", "retrying") and int(payload.get("next_retry_at") or 0) <= now
+        ) or (
             state == "processing"
-            and int(item.get("processing_started_at") or 0) < (now - STALE_PROCESSING_SECONDS)
-        ):
-            due.append(item)
+            and int(payload.get("processing_started_at") or 0) < (now - STALE_PROCESSING_SECONDS)
+        )
+        if payload.get("batch_id") and payload.get("channels_done"):
+            is_due = False
+        if not is_due:
+            _index_delete(store, project_id, entry["index_key"])
+            _sync_event_index(store, project_id, key, payload)
+            continue
+        due.append({**payload, "key": key})
     due.sort(key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0))
-    return due
+    return due[:DUE_PAGE]
 
 
 def claim_processing(store: Any, project_id: str, key: str) -> dict[str, Any] | None:
@@ -665,25 +909,33 @@ def claim_processing(store: Any, project_id: str, key: str) -> dict[str, Any] | 
             "attempts": int(payload.get("attempts") or 0) + (0 if stale else 1),
             "processing_started_at": now,
             "stale_reclaim": bool(stale),
+            "claim_token": uuid.uuid4().hex,
         }
         captured.update(updated)
         return updated
 
     try:
         if store.update_doc(project_id, EVENT_KIND, key, claim) and captured:
-            return captured
+            _sync_event_index(store, project_id, key, captured)
+            return {**captured, "key": key}
     except Exception:
         _logger.warning("Couldn't claim a channel event", exc_info=True)
     return None
 
 
 def schedule_retry(
-    store: Any, project_id: str, key: str, payload: dict[str, Any], reason: str
+    store: Any,
+    project_id: str,
+    key: str,
+    payload: dict[str, Any],
+    reason: str,
+    *,
+    expect_token: str | None = None,
 ) -> bool:
     """Back off a known-not-acted failure; False when attempts are spent."""
     attempts = int(payload.get("attempts") or 0)
     if attempts >= MAX_ATTEMPTS:
-        update_event(
+        finish_event(
             store,
             project_id,
             key,
@@ -691,8 +943,7 @@ def schedule_retry(
             state="failed",
             reason=reason,
             last_error=reason,
-            next_retry_at=None,
-            pending_event=None,
+            expect_token=expect_token,
         )
         return False
     delay = RETRY_DELAYS[min(attempts - 1, len(RETRY_DELAYS) - 1)] if attempts else RETRY_DELAYS[0]
@@ -705,25 +956,93 @@ def schedule_retry(
         reason=reason,
         last_error=reason,
         next_retry_at=now_seconds() + delay,
+        expect_token=expect_token,
     )
     return True
 
 
-def finish_event(store: Any, project_id: str, key: str, **fields: Any) -> None:
-    update_event(
-        store, project_id, key, state="done", next_retry_at=None, pending_event=None, **fields
+def finish_event(
+    store: Any, project_id: str, key: str, *, expect_token: str | None = None, **fields: Any
+) -> bool:
+    state = fields.pop("state", "done")
+    done = update_event(
+        store,
+        project_id,
+        key,
+        state=state,
+        next_retry_at=None,
+        pending_event=None,
+        expect_token=expect_token,
+        **fields,
     )
+    if done and fields.get("decision") == "action_failed":
+        _release_business_claim(store, project_id, key)
+    return done
 
 
-def update_event(store: Any, project_id: str, key: str, **fields: Any) -> None:
+def _release_business_claim(store: Any, project_id: str, event_key: str) -> None:
+    """Final failure frees the business claim so a fresh delivery can retry."""
+    doc = store.get_doc(project_id, EVENT_KIND, event_key)
+    business_key = doc.payload.get("business_key") if doc is not None else None
+    if not business_key:
+        return
+    claim = store.get_doc(project_id, INDEX_KIND, f"b:{business_key}")
+    if claim is not None and claim.payload.get("event_key") == event_key:
+        _index_delete(store, project_id, f"b:{business_key}")
+
+
+def update_event(
+    store: Any, project_id: str, key: str, *, expect_token: str | None = None, **fields: Any
+) -> bool:
+    captured: dict[str, Any] = {}
+
+    def change(payload: dict[str, Any]) -> dict[str, Any] | None:
+        if expect_token is not None and payload.get("claim_token") != expect_token:
+            return None  # A newer claimer owns this row; stale stamps lose.
+        updated = {**payload, **fields}
+        captured.update(updated)
+        return updated
+
     try:
-        store.update_doc(project_id, EVENT_KIND, key, lambda payload: {**payload, **fields})
+        if store.update_doc(project_id, EVENT_KIND, key, change) and captured:
+            _sync_event_index(store, project_id, key, captured)
+            return True
     except Exception:
         _logger.warning("Couldn't update a channel event", exc_info=True)
+    return False
 
 
 def _batch_key(project_id: str, rule_name: str, entity_key: str) -> str:
     return hashlib.sha256(f"{project_id}|{rule_name}|{entity_key}".encode()).hexdigest()[:32]
+
+
+def _stamp_event(store: Any, project_id: str, key: str, **fields: Any) -> bool:
+    """Stamp a row, retrying transient store failures; never swallow silently."""
+    for attempt in range(5):
+        if update_event(store, project_id, key, **fields):
+            return True
+        time.sleep(0.02 * (attempt + 1))
+    _logger.warning("Couldn't stamp channel event %s after retries", key)
+    return False
+
+
+def _batch_stale(batch: dict[str, Any]) -> bool:
+    return batch.get("state") in ("flushing", "stamping") and int(batch.get("flushed_at") or 0) < (
+        now_seconds() - BATCH_LEASE_SECONDS
+    )
+
+
+def _settle_reclaimed_batch(store: Any, project_id: str, batch: dict[str, Any]) -> None:
+    """Settle a batch reclaimed after its flusher died.
+
+    A ``stamping`` batch already acted: re-stamp its stored outcome only.
+    A ``flushing`` batch may have acted: outcome unknown, never re-act.
+    """
+    if batch.get("state") == "stamping" or batch.get("stored_outcome"):
+        outcome = dict(batch.get("stored_outcome") or {})
+        finish_batch(store, project_id, batch, **outcome)
+    else:
+        finish_batch(store, project_id, batch, decision="action_failed", reason="outcome_unknown")
 
 
 def join_batch(
@@ -743,7 +1062,7 @@ def join_batch(
             opened = now_seconds()
             batch = {
                 "v": 1,
-                "batch_id": hashlib.sha256(f"{key}|{opened}".encode()).hexdigest()[:32],
+                "batch_id": _hash(key, opened, uuid.uuid4().hex),
                 "state": "pending",
                 "binding_id": binding_id,
                 "rule": rule.name,
@@ -762,7 +1081,13 @@ def join_batch(
                 "next_retry_at": opened,
             }
             if store.put_doc(project.id, BATCH_KIND, key, batch, insert_only=True):
-                update_event(
+                _index_put(
+                    store,
+                    project.id,
+                    _due_index_key("f", batch["flush_at"], key),
+                    {"batch_key": key},
+                )
+                _stamp_event(
                     store,
                     project.id,
                     claim["key"],
@@ -773,6 +1098,11 @@ def join_batch(
             continue
         batch = existing.payload
         if batch.get("state") != "pending":
+            if _batch_stale(batch):
+                reclaimed = claim_batch_flush(store, project.id, key)
+                if reclaimed is not None:
+                    _settle_reclaimed_batch(store, project.id, reclaimed)
+                continue
             time.sleep(0.02)  # A flush is finishing; then a fresh batch opens.
             continue
         if any(item.get("event_key") == claim["key"] for item in batch.get("events") or []):
@@ -797,7 +1127,7 @@ def join_batch(
 
         if store.update_doc(project.id, BATCH_KIND, key, append) or captured:
             batch = captured or batch
-            update_event(
+            _stamp_event(
                 store,
                 project.id,
                 claim["key"],
@@ -811,24 +1141,35 @@ def join_batch(
 def claim_batch_flush(
     store: Any, project_id: str, key: str, *, force: bool = False
 ) -> dict[str, Any] | None:
-    """Claim a pending batch for flushing; only one flusher wins."""
+    """Claim a batch for flushing; only one flusher wins, stale leases reclaim."""
     captured: dict[str, Any] = {}
 
     def claim(payload: dict[str, Any]) -> dict[str, Any] | None:
-        if payload.get("state") != "pending":
+        state = payload.get("state")
+        if state == "pending":
+            due = now_seconds() >= max(
+                int(payload.get("flush_at") or 0), int(payload.get("next_retry_at") or 0)
+            )
+            full = len(payload.get("events") or []) >= int(payload.get("max") or BATCH_MAX_DEFAULT)
+            if not (force or due or full):
+                return None
+            updated = {
+                **payload,
+                "state": "flushing",
+                "flushed_at": now_seconds(),
+                "attempts": int(payload.get("attempts") or 0) + 1,
+                "claim_token": uuid.uuid4().hex,
+                "reclaimed": False,
+            }
+        elif _batch_stale(payload):
+            updated = {
+                **payload,
+                "flushed_at": now_seconds(),
+                "claim_token": uuid.uuid4().hex,
+                "reclaimed": True,
+            }
+        else:
             return None
-        due = now_seconds() >= max(
-            int(payload.get("flush_at") or 0), int(payload.get("next_retry_at") or 0)
-        )
-        full = len(payload.get("events") or []) >= int(payload.get("max") or BATCH_MAX_DEFAULT)
-        if not (force or due or full):
-            return None
-        updated = {
-            **payload,
-            "state": "flushing",
-            "flushed_at": now_seconds(),
-            "attempts": int(payload.get("attempts") or 0) + 1,
-        }
         captured.update(updated)
         return updated
 
@@ -841,18 +1182,27 @@ def claim_batch_flush(
 
 
 def pending_batches(store: Any, project_id: str) -> list[dict[str, Any]]:
+    """Due batches via the flush index, including stale flushing/stamping."""
+    ensure_index(store, project_id)
+    entries = _scan_index_due(store, project_id, "f")
+    keys = [entry["batch_key"] for entry in entries if entry.get("batch_key")]
+    docs = store.get_docs(project_id, BATCH_KIND, keys) if keys else {}
     batches: list[dict[str, Any]] = []
-    after: str | None = None
-    while len(batches) < STREAM_SCAN_MAX:
-        page = store.list_docs(project_id, BATCH_KIND, after=after, limit=PAGE_MAX)
-        batches.extend(
-            {**doc.payload, "key": doc.key}
-            for doc in page.items
-            if doc.payload.get("v") == 1 and doc.payload.get("state") == "pending"
-        )
-        if page.next_cursor is None:
-            break
-        after = page.next_cursor
+    seen: set[str] = set()
+    for entry in entries:
+        key = entry.get("batch_key")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        doc = docs.get(key)
+        if doc is None:
+            _index_delete(store, project_id, entry["index_key"])
+            continue
+        batch = doc.payload
+        if batch.get("state") == "pending" or _batch_stale(batch):
+            batches.append({**batch, "key": key})
+        elif batch.get("state") not in ("flushing", "stamping"):
+            _index_delete(store, project_id, entry["index_key"])
     return batches
 
 
@@ -873,18 +1223,21 @@ def retry_batch(store: Any, project_id: str, batch: dict[str, Any], reason: str)
         return False
     delay = RETRY_DELAYS[min(attempts - 1, len(RETRY_DELAYS) - 1)] if attempts else RETRY_DELAYS[0]
     next_retry = now_seconds() + delay
+    token = batch.get("claim_token")
+
+    def reschedule(payload: dict[str, Any]) -> dict[str, Any] | None:
+        if token is not None and payload.get("claim_token") != token:
+            return None
+        return {**payload, "state": "pending", "next_retry_at": next_retry, "last_error": reason}
+
     try:
-        store.update_doc(
-            project_id,
-            BATCH_KIND,
-            batch["key"],
-            lambda payload: {
-                **payload,
-                "state": "pending",
-                "next_retry_at": next_retry,
-                "last_error": reason,
-            },
-        )
+        if store.update_doc(project_id, BATCH_KIND, batch["key"], reschedule):
+            _index_put(
+                store,
+                project_id,
+                _due_index_key("f", next_retry, batch["key"]),
+                {"batch_key": batch["key"]},
+            )
     except Exception:
         _logger.warning("Couldn't reschedule a channel batch", exc_info=True)
     for item in batch.get("events") or []:
@@ -903,26 +1256,63 @@ def retry_batch(store: Any, project_id: str, batch: dict[str, Any], reason: str)
     return True
 
 
-def finish_batch(store: Any, project_id: str, batch: dict[str, Any], **outcome: Any) -> None:
-    """Stamp every batched row with the flush outcome, then free the group."""
+def finish_batch(store: Any, project_id: str, batch: dict[str, Any], **outcome: Any) -> bool:
+    """Stamp every batched row with the flush outcome, then free the group.
+
+    The outcome is stored on the batch (``stamping``) before rows are
+    stamped, so a crash mid-stamp re-stamps only and never re-acts.
+    Stamp failures keep the batch for reclaim instead of being swallowed.
+    """
     state = outcome.pop("state", "done")
+    token = batch.get("claim_token")
+    stored = {**outcome, "state": state}
+    captured: dict[str, Any] = {}
+
+    def begin(payload: dict[str, Any]) -> dict[str, Any] | None:
+        if token is not None and payload.get("claim_token") != token:
+            return None
+        updated = {**payload, "state": "stamping", "stored_outcome": stored}
+        captured.update(updated)
+        return updated
+
+    try:
+        if not store.update_doc(project_id, BATCH_KIND, batch["key"], begin):
+            return False
+    except Exception:
+        _logger.warning("Couldn't store a channel batch outcome", exc_info=True)
+        return False
+    batch = {**captured, "key": batch["key"]}
+    stamped = True
     for item in batch.get("events") or []:
         if item.get("event_key"):
-            update_event(
-                store,
-                project_id,
-                item["event_key"],
-                state=state,
-                next_retry_at=None,
-                pending_event=None,
-                channels_done=True,
-                legacy_done=True,
-                **outcome,
+            stamped = (
+                _stamp_event(
+                    store,
+                    project_id,
+                    item["event_key"],
+                    state=state,
+                    next_retry_at=None,
+                    pending_event=None,
+                    channels_done=True,
+                    legacy_done=True,
+                    suppress_legacy=True,
+                    **outcome,
+                )
+                and stamped
             )
+    if not stamped:
+        return False
     try:
         store.delete_doc(project_id, BATCH_KIND, batch["key"])
     except Exception:
         _logger.warning("Couldn't clear a flushed channel batch", exc_info=True)
+        return False
+    if fields_decision := outcome.get("decision"):
+        if fields_decision == "action_failed":
+            for item in batch.get("events") or []:
+                if item.get("event_key"):
+                    _release_business_claim(store, project_id, item["event_key"])
+    return True
 
 
 def lead_message(
@@ -1015,6 +1405,11 @@ class IntakeInput(BaseModel):
     confirm_multi_live: bool = False
 
 
+class RollbackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm_multi_live: bool = False
+
+
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Channels stream and intake config routes."""
     base = "/v1/projects/{project_id}/factory/channels"
@@ -1089,12 +1484,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ]
             store = request.app.state.factory.beta
             observe_counts = {
-                rule.name: sum(
-                    1
-                    for item in _all_events(store, caller.project.id)
-                    if item.get("rule") == rule.name
-                    and item.get("decision") in ("would_route", "would_batch")
-                )
+                rule.name: observe_count(store, caller.project.id, rule.name)
                 for rule in newly_live
             }
             unproven = [rule.name for rule in newly_live if observe_counts[rule.name] == 0]
@@ -1146,13 +1536,44 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return await asyncio.to_thread(save)
 
     @router.post(base + "/intake/rollback")
-    async def rollback(request: Request, caller: manager) -> dict[str, Any]:
+    async def rollback(
+        request: Request, caller: manager, body: RollbackInput | None = None
+    ) -> dict[str, Any]:
+        confirm = bool(body and body.confirm_multi_live)
+
         def save() -> dict[str, Any]:
             setting = factory_settings(caller.project.config).get(SETTING_KEY) or {}
             previous = setting.get("previous_yaml")
             if not previous:
                 raise OmnigentError("No previous intake config", code=ErrorCode.CONFLICT)
-            version = int(setting.get("version") or 0)
+            # Rollback is a save: same small-batch guard and audit as PUT.
+            try:
+                new_rules = parse_intake_yaml(previous)
+            except ValueError as error:
+                raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
+            _, version, old_rules = current_config(caller.project)
+            newly_live = [
+                rule
+                for event_type, rule in new_rules.items()
+                if rule.mode == "live"
+                and (event_type not in old_rules or old_rules[event_type].mode != "live")
+            ]
+            store = request.app.state.factory.beta
+            observe_counts = {
+                rule.name: observe_count(store, caller.project.id, rule.name)
+                for rule in newly_live
+            }
+            unproven = [rule.name for rule in newly_live if observe_counts[rule.name] == 0]
+            if newly_live and (len(newly_live) > 1 or unproven) and not confirm:
+                names = ", ".join(
+                    f"{rule.name} (observe decisions: {observe_counts[rule.name]})"
+                    for rule in newly_live
+                )
+                raise OmnigentError(
+                    f"Small batches: this rollback flips {len(newly_live)} rule(s) live: {names}. "
+                    "Flip one proven rule at a time, or confirm to proceed.",
+                    code=ErrorCode.CONFLICT,
+                )
             restored = {
                 "yaml": previous,
                 "version": version + 1,
@@ -1166,12 +1587,30 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 actor_level=caller.level,
                 changes={SETTING_KEY: restored},
             )
+            try:
+                store.append_events(
+                    caller.project.id,
+                    "channel_audit",
+                    [
+                        {
+                            "v": 1,
+                            "action": "intake_rollback",
+                            "version": version + 1,
+                            "actor": caller.user_id,
+                            "rules_live": [rule.name for rule in newly_live],
+                            "observe_counts": observe_counts,
+                            "confirmed": confirm,
+                        }
+                    ],
+                )
+            except Exception:
+                _logger.warning("Couldn't audit an intake rollback", exc_info=True)
             return {"yaml": previous, "version": version + 1, "observe_only": False}
 
         return await asyncio.to_thread(save)
 
     @router.post(base + "/intake/test")
-    async def test_intake(request: Request, body: IntakeInput, caller: reader) -> dict[str, Any]:
+    async def test_intake(request: Request, body: IntakeInput, caller: manager) -> dict[str, Any]:
         def run() -> dict[str, Any]:
             try:
                 rules = parse_intake_yaml(body.yaml)
@@ -1180,6 +1619,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             events = _all_events(request.app.state.factory.beta, caller.project.id)[:100]
             results = []
             for item in events:
+                if not isinstance(item.get("context"), dict):
+                    continue  # Pending rows have no gate context yet.
                 outcome = decide(rules, item["context"], item.get("hard_reason"))
                 results.append(
                     {

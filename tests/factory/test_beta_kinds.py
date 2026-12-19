@@ -66,7 +66,7 @@ def test_every_doc_kind_has_a_unique_code() -> None:
     codes = [kind.code for kind in kinds.DOC_KINDS.values()]
     assert len(codes) == len(set(codes))
     assert kinds.DOC_KINDS["gitlab_binding"].code != kinds.DOC_KINDS["mandate_outcome"].code
-    with pytest.raises(ValueError, match="reuses code"):
+    with pytest.raises(ValueError, match="shared"):
         kinds.check_doc_kinds(
             {
                 "one": DocKind(code=960, cap=1, key=kinds.key_format(kinds.ID)),
