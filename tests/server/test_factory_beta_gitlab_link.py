@@ -1,0 +1,489 @@
+"""GitLab link and webhook journeys guard claims, secrets and event mapping."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+
+from omnigent.factory.beta import gitlab_forwarding
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.test_factory_beta import ALICE, BOB
+from tests.server.test_factory_beta import make as make
+
+BOB_HEADERS = {"X-Forwarded-Email": BOB}
+LINK_BODY = {
+    "instance_url": "https://gitlab.example.com",
+    "gitlab_project_id": 42,
+    "project_path": "group/project",
+    "bot_username": "factory-bot",
+}
+
+
+def _links(project: str) -> str:
+    return f"/v1/projects/{project}/gitlab/links"
+
+
+async def _link(client: Any, project: str, **overrides: Any) -> Any:
+    return await client.post(_links(project), json={**LINK_BODY, **overrides})
+
+
+def _issue(iid: int = 7, *, confidential: bool = False, author: str = "dev") -> dict[str, Any]:
+    return {
+        "object_kind": "issue",
+        "user": {"username": author},
+        "project": {"id": 42},
+        "labels": [{"title": "bug"}],
+        "object_attributes": {
+            "iid": iid,
+            "action": "open",
+            "title": "Broken thing",
+            "description": "It broke",
+            "url": f"https://gitlab.example.com/group/project/-/issues/{iid}",
+            "confidential": confidential,
+        },
+    }
+
+
+def _pipeline(iid: int = 9, *, status: str = "failed") -> dict[str, Any]:
+    return {
+        "object_kind": "pipeline",
+        "user": {"username": "factory-bot"},
+        "project": {"id": 42},
+        "object_attributes": {"status": status, "sha": "a" * 40, "ref": "feature"},
+        "merge_request": {
+            "iid": iid,
+            "title": "Fix",
+            "url": f"https://gitlab.example.com/group/project/-/merge_requests/{iid}",
+        },
+        "builds": [{"name": "test", "status": "failed"}],
+    }
+
+
+async def _deliver(
+    client: Any,
+    project: str,
+    binding: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    secret: str | None = None,
+    delivery: str | None = None,
+) -> Any:
+    return await client.post(
+        f"/v1/projects/{project}/gitlab/webhooks/{binding['id']}",
+        json=payload,
+        headers={
+            "X-Gitlab-Token": secret if secret is not None else binding["webhook_secret"],
+            "X-Gitlab-Event-UUID": delivery or uuid.uuid4().hex,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_changes_links_and_second_claim_conflicts(
+    make: Any, db_uri: str
+) -> None:
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_MANAGE, actor=ALICE)
+
+    refused = await client.post(_links(project), json=LINK_BODY, headers=BOB_HEADERS)
+    assert refused.status_code == 404
+
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    assert binding["state"] == "starting" and binding["webhook_secret"]
+    assert binding["policy"]["pipeline_failed"] is True
+    assert binding["policy"]["notes"] is False
+
+    # Readers see sanitized metadata, never the secret or policy.
+    listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()["data"]
+    assert listed[0]["state"] == "starting"
+    assert "webhook_secret" not in listed[0] and "policy" not in listed[0]
+
+    # Linking again returns the same link; another project claiming it is 409.
+    assert (await _link(client, project)).json()["id"] == binding["id"]
+    other = (await client.post("/v1/projects", json={"name": "Other"})).json()["id"]
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        other, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    conflict = await _link(client, other)
+    assert conflict.status_code == 409, conflict.text
+
+    # Repair rotates the secret and returns to starting; unlink frees the claim.
+    repaired = (await client.post(f"{_links(project)}/{binding['id']}/repair")).json()
+    assert repaired["webhook_secret"] != binding["webhook_secret"]
+    assert repaired["state"] == "starting"
+    assert (await client.delete(f"{_links(project)}/{binding['id']}")).json()["deleted"]
+    assert (await _link(client, other)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_webhook_creates_one_ticket_and_hard_rules_hold(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    bad = await _deliver(client, project, binding, _issue(), secret="wrong")
+    assert bad.status_code == 403
+
+    delivery = uuid.uuid4().hex
+    first = await _deliver(client, project, binding, _issue(), delivery=delivery)
+    assert first.status_code == 200, first.text
+    assert first.json()["created"] is True
+    ticket_id = first.json()["ticket_id"]
+
+    duplicate = await _deliver(client, project, binding, _issue(), delivery=delivery)
+    assert duplicate.json()["status"] == "duplicate"
+
+    confidential = await _deliver(client, project, binding, _issue(8, confidential=True))
+    assert confidential.json()["status"] == "skipped"
+
+    bot_note = await _deliver(
+        client,
+        project,
+        binding,
+        {
+            "object_kind": "note",
+            "user": {"username": "factory-bot"},
+            "project": {"id": 42},
+            "object_attributes": {"note": "hi", "noteable_type": "Issue"},
+        },
+    )
+    assert bot_note.json()["status"] == "ignored"
+
+    # The verified delivery activated the link.
+    listed = (await client.get(_links(project))).json()["data"]
+    assert listed[0]["state"] == "active" and listed[0]["last_delivery_at"]
+
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert [ticket.id for ticket in items] == [ticket_id]
+
+
+@pytest.mark.asyncio
+async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    untracked = await _deliver(client, project, binding, _pipeline(99))
+    assert untracked.json()["status"] == "ignored"
+
+    mr = {
+        "object_kind": "merge_request",
+        "user": {"username": "factory-bot"},
+        "project": {"id": 42},
+        "object_attributes": {
+            "iid": 9,
+            "action": "open",
+            "title": "Fix",
+            "description": "",
+            "url": "https://gitlab.example.com/group/project/-/merge_requests/9",
+            "target_branch": "main",
+            "draft": False,
+        },
+    }
+    # The bot opening its MR tracks it without forwarding, so the red
+    # pipeline below matches; a second bot-open delivery adds nothing.
+    created = await _deliver(client, project, binding, mr)
+    assert created.json()["created"] is True
+    assert created.json()["tracking_only"] is True
+    again = await _deliver(client, project, binding, mr)
+    assert again.json()["status"] == "ignored"
+
+    # Bot notes stay ignored even on the tracked MR.
+    bot_note = await _deliver(
+        client,
+        project,
+        binding,
+        {
+            "object_kind": "note",
+            "user": {"username": "factory-bot"},
+            "project": {"id": 42},
+            "object_attributes": {"note": "working on it", "noteable_type": "MergeRequest"},
+        },
+    )
+    assert bot_note.json()["status"] == "ignored"
+
+    red = await _deliver(client, project, binding, _pipeline(9))
+    assert red.json()["status"] == "processed"
+    assert red.json()["ticket_id"] == created.json()["ticket_id"]
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert [ticket.latest_update for ticket in items] == ["CI red"]
+
+
+@pytest.mark.asyncio
+async def test_lead_not_ready_refuses_before_saving_and_retry_delivers(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    available = {"lead": False}
+    monkeypatch.setattr(
+        gitlab_forwarding, "lead_available", lambda factory, project: available["lead"]
+    )
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    delivery = uuid.uuid4().hex
+    refused = await _deliver(client, project, binding, _issue(), delivery=delivery)
+    assert refused.status_code == 409, refused.text
+
+    available["lead"] = True
+    retried = await _deliver(client, project, binding, _issue(), delivery=delivery)
+    assert retried.json()["created"] is True
+
+
+@pytest.mark.asyncio
+async def test_policy_toggles_and_cel_filter(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    policy_url = f"{_links(project)}/{binding['id']}/policy"
+
+    invalid = await client.patch(policy_url, json={"cel_filter": "event.kind =="})
+    assert invalid.status_code == 400
+    unknown = await client.patch(policy_url, json={"policy": {"everything": True}})
+    assert unknown.status_code == 400
+
+    set_filter = await client.patch(policy_url, json={"cel_filter": '"bug" in event.labels'})
+    assert set_filter.status_code == 200, set_filter.text
+    assert (await _deliver(client, project, binding, _issue())).json()["created"] is True
+
+    no_label = _issue(11)
+    no_label["labels"] = [{"title": "docs"}]
+    assert (await _deliver(client, project, binding, no_label)).json()["status"] == "ignored"
+
+    await client.patch(policy_url, json={"cel_filter": "", "policy": {"issue_opened": False}})
+    assert (await _deliver(client, project, binding, _issue(12))).json()["status"] == "ignored"
+
+
+@pytest.mark.asyncio
+async def test_factory_off_routes_absent(make: Any) -> None:
+    _app, client, project, _ = await make("", opted_in=False, people=True)
+    assert (await client.get(_links(project))).status_code == 404
+    assert (await _link(client, project)).status_code == 404
+    webhook = await client.post(
+        f"/v1/projects/{project}/gitlab/webhooks/{uuid.uuid4().hex}", json=_issue()
+    )
+    assert webhook.status_code == 404
+
+
+def _mock_gitlab(monkeypatch: pytest.MonkeyPatch, handler: Any) -> list[Any]:
+    import httpx
+
+    from omnigent.factory.beta import gitlab_api
+
+    requests: list[Any] = []
+
+    def recording(request: Any) -> Any:
+        requests.append(request)
+        return handler(request)
+
+    monkeypatch.setattr(gitlab_api, "transport_factory", lambda: httpx.MockTransport(recording))
+    return requests
+
+
+async def _set_token(client: Any, project: str, binding: dict[str, Any]) -> Any:
+    return await client.patch(
+        f"{_links(project)}/{binding['id']}/service-account",
+        json={"token": "glpat-test-token"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_service_account_token_sealed_and_enrichment_and_outbound(
+    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_MANAGE, actor=ALICE)
+    binding = (await _link(client, project)).json()
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path == "/api/graphql":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "project": {
+                            "issue": None,
+                            "mergeRequest": {
+                                "labels": {"nodes": [{"title": "bug"}]},
+                                "assignees": {"nodes": [{"username": "dev"}]},
+                                "approvedBy": {"nodes": [{"username": "lead"}]},
+                                "headPipeline": {
+                                    "status": "failed",
+                                    "jobs": {"nodes": [{"name": "unit", "status": "failed"}]},
+                                },
+                            },
+                        }
+                    }
+                },
+            )
+        if path.endswith("/notes"):
+            return httpx.Response(201, json={"id": 1})
+        return httpx.Response(200, json={})
+
+    requests = _mock_gitlab(monkeypatch, handler)
+    set_token = await _set_token(client, project, binding)
+    assert set_token.status_code == 200, set_token.text
+    assert set_token.json()["service_account"]["configured"] is True
+    assert "glpat-test-token" not in set_token.text
+
+    # Readers never see the token or service account metadata.
+    listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()
+    assert "service_account" not in listed["data"][0]
+    assert "glpat-test-token" not in str(listed)
+
+    mr = {
+        "object_kind": "merge_request",
+        "user": {"username": "factory-bot"},
+        "project": {"id": 42},
+        "object_attributes": {
+            "iid": 9,
+            "action": "open",
+            "title": "Fix",
+            "description": "",
+            "url": "https://gitlab.example.com/group/project/-/merge_requests/9",
+            "target_branch": "main",
+            "draft": False,
+        },
+    }
+    created = await _deliver(client, project, binding, mr)
+    assert created.json()["created"] is True
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert "approved by: lead" in items[0].description
+    assert "failed jobs: unit" in items[0].description
+
+    red = await _deliver(client, project, binding, _pipeline(9), delivery="red-1")
+    assert red.json()["status"] == "processed"
+    notes = [r for r in requests if r.url.path.endswith("/notes")]
+    labels = [r for r in requests if r.method == "PUT"]
+    assert len(notes) == 1 and len(labels) == 1
+
+    # A redelivered pipeline (new delivery id, same sha) does not double-post.
+    again = await _deliver(client, project, binding, _pipeline(9), delivery="red-2")
+    assert again.json()["status"] == "processed"
+    assert len([r for r in requests if r.url.path.endswith("/notes")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_enrichment_failure_and_no_token_degrade(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    # No token: PR 1 behaviour, no API calls needed.
+    assert (await _deliver(client, project, binding, _issue())).json()["created"] is True
+
+    def handler(request: Any) -> Any:
+        if request.url.path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        return httpx.Response(500, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    assert (await _set_token(client, project, binding)).status_code == 200
+    # GraphQL 500: ticket still created from the webhook payload alone.
+    assert (await _deliver(client, project, binding, _issue(21))).json()["created"] is True
+
+
+@pytest.mark.asyncio
+async def test_rejected_token_surfaces_needs_repair(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    state = {"valid": True}
+
+    def handler(request: Any) -> Any:
+        if not state["valid"]:
+            return httpx.Response(401, json={"message": "401 Unauthorized"})
+        return httpx.Response(200, json={"username": "factory-bot"})
+
+    _mock_gitlab(monkeypatch, handler)
+    assert (await _set_token(client, project, binding)).status_code == 200
+    state["valid"] = False
+    # Enrichment 401 marks the link needs-repair; delivery still processed.
+    assert (await _deliver(client, project, binding, _issue())).json()["created"] is True
+    listed = (await client.get(_links(project))).json()["data"]
+    assert listed[0]["state"] == "needs_repair"
+    assert listed[0]["service_account"]["token_state"] == "needs_repair"
+
+    # Rotating to a valid token clears it; an invalid token is refused.
+    state["valid"] = True
+    rotated = await _set_token(client, project, binding)
+    assert rotated.json()["service_account"]["token_state"] == "ok"
+    state["valid"] = False
+    assert (await _set_token(client, project, binding)).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_outbound_rate_limit_and_webhook_creation(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from omnigent.factory.beta import gitlab_api
+
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    monkeypatch.setattr(gitlab_api, "PROJECT_HOURLY_LIMIT", 2)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    def handler(request: Any) -> Any:
+        if request.url.path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if request.url.path.endswith("/hooks") and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if request.url.path.endswith("/hooks"):
+            return httpx.Response(201, json={"id": 5})
+        return httpx.Response(201, json={"id": 1})
+
+    requests = _mock_gitlab(monkeypatch, handler)
+    assert (await _set_token(client, project, binding)).status_code == 200
+
+    created_hook = await client.post(f"{_links(project)}/{binding['id']}/webhook")
+    assert created_hook.status_code == 200, created_hook.text
+    assert created_hook.json()["created"] is True
+
+    # Ledger: two reservations pass, the third in the hour is rate limited,
+    # and a repeat of the first returns its stored outcome, not a new slot.
+    store = app.state.factory.beta
+    first = gitlab_api.reserve_outbound(store, project, "a" * 32, "d" * 32, "t1")
+    assert first.status == "reserved"
+    gitlab_api.record_outbound_outcome(store, project, "a" * 32, "posted")
+    assert gitlab_api.reserve_outbound(store, project, "a" * 32, "d" * 32, "t1").status == "posted"
+    assert (
+        gitlab_api.reserve_outbound(store, project, "b" * 32, "d" * 32, "t2").status == "reserved"
+    )
+    limited = gitlab_api.reserve_outbound(store, project, "c" * 32, "d" * 32, "t3")
+    assert limited.status == "rate_limited" and limited.retry_after
+    assert requests  # token validation and hook calls went through the mock
