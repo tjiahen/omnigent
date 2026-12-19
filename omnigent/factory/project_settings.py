@@ -123,6 +123,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
     {
         STAGES_SETTING: LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
+        "channel_intake": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
@@ -139,6 +140,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
     {
         "enabled",
         "mandate",
+        "channel_intake",
         "board_readers",
         "landing",
         HOME_SPACE_SETTING,
@@ -324,6 +326,10 @@ def _checked(key: str, value: object, project_id: str) -> object:
         raise _invalid("enabled must be true or false")
     if key == "mandate":
         return validate_mandate(value)
+    if key == "channel_intake":
+        from omnigent.factory.beta.channels import validate_setting
+
+        return validate_setting(value)
     if key == WORK_RULES_SETTING:
         return validate_work_rules(value).document()
     if key == REVIEWER_SETTING:
