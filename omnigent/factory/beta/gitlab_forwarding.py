@@ -10,14 +10,16 @@ failures (Lead down/busy) with backoff instead of holding the webhook.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import logging
+import secrets
 import time
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import channels, gitlab_api
+from omnigent.factory.beta import channel_outbox, channels, gitlab_api
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
@@ -67,15 +69,9 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
         _logger.warning("Couldn't record a GitLab event (%s)", type(error).__name__)
 
 
-def _signing_key(secret: str) -> bytes:
-    """Standard Webhooks key bytes from a ``whsec_`` token or raw secret."""
-    value = secret.strip()
-    encoded = value[6:] if value.startswith("whsec_") else value
-    try:
-        decoded = base64.b64decode(encoded, validate=True)
-    except (ValueError, TypeError):
-        decoded = b""
-    return decoded or value.encode()
+def new_signing_secret() -> str:
+    """A Standard Webhooks signing token: ``whsec_`` + base64(32 bytes)."""
+    return "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
 
 
 def _signatures_match(expected: str, candidate: str) -> bool:
@@ -87,23 +83,37 @@ def _signatures_match(expected: str, candidate: str) -> bool:
 def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
     """Whether a delivery proves it came from GitLab with the link's secret.
 
-    Prefers the Standard Webhooks signing headers GitLab's signing token
-    sends; falls back to the plain secret-token header.
+    A ``webhook-signature`` header is verified the Standard Webhooks way
+    and never falls back: strip ``whsec_``, base64-decode the key, HMAC
+    ``{webhook-id}.{webhook-timestamp}.{raw body}``, compare ``v1,base64``
+    against each space-separated candidate in constant time, and refuse
+    timestamps over five minutes out. Without a signature header, the
+    legacy plain secret token is compared (existing non-``whsec_`` links,
+    and GitLab instances without signing-token support). An empty secret
+    fails closed.
     """
+    if not secret:
+        return False
     signature = headers.get("webhook-signature")
     if signature:
+        if not secret.startswith("whsec_"):
+            return False
         message_id = headers.get("webhook-id") or ""
         timestamp = headers.get("webhook-timestamp") or ""
+        if not message_id or not timestamp:
+            return False
         try:
             age = abs(time.time() - int(timestamp))
-        except ValueError:
+            key = base64.b64decode(secret.removeprefix("whsec_"), validate=True)
+        except (ValueError, binascii.Error):
             return False
-        if age > 300:
+        if age > 300 or len(key) < 16:
             return False
         signed = f"{message_id}.{timestamp}.".encode() + body
-        digest = hmac.new(_signing_key(secret), signed, hashlib.sha256).digest()
-        expected = "v1," + base64.b64encode(digest).decode()
-        return any(_signatures_match(expected, part) for part in signature.split())
+        expected = (
+            "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+        )
+        return any(_signatures_match(expected, candidate) for candidate in signature.split())
     token = headers.get("x-gitlab-token") or ""
     if not token or len(token) != len(secret):
         return False
@@ -501,6 +511,15 @@ def _finish_ticket_mapping(
         project_id, TICKET_KIND, key, finish
     ):
         store.put_doc(project_id, TICKET_KIND, key, {**mapping, "v": 1})
+    if mapping.get("ticket_id"):
+        # Reverse index so channel_reply resolves ticket -> bound destination
+        # with one read instead of scanning mappings.
+        store.put_doc(
+            project_id,
+            channels.INDEX_KIND,
+            f"r:{channels._hash(mapping['ticket_id'])}",
+            {"v": 1, **mapping},
+        )
 
 
 def _channels_ticket(
@@ -569,6 +588,10 @@ def _channels_ticket(
             "kind": kind,
             "entity_number": event["entity_number"],
             "url": event["url"],
+            "binding_id": binding.get("_id"),
+            "instance_url": binding.get("instance_url"),
+            "gitlab_project_id": binding.get("gitlab_project_id"),
+            "confidential": bool(event.get("confidential")),
         },
     )
     return ticket_id
@@ -1064,6 +1087,10 @@ def _legacy_stage(
                     "entity_number": event["entity_number"],
                     "url": event["url"],
                     "ci_state": None,
+                    "binding_id": binding.get("_id") or binding_id,
+                    "instance_url": binding.get("instance_url"),
+                    "gitlab_project_id": binding.get("gitlab_project_id"),
+                    "confidential": bool(event.get("confidential")),
                 },
             )
     if ticket_id is not None and not created:
@@ -1231,6 +1258,13 @@ def drain_project(
             )
             continue
         _flush_batch(factory, project, binding, claimed_batch, lead_deliver)
+    channel_outbox.drain_due(
+        store,
+        project,
+        on_token_rejected=lambda binding_id: _mark_token_needs_repair(
+            store, project.id, binding_id
+        ),
+    )
     return processed
 
 

@@ -34,6 +34,39 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     observe_only: false,
   })),
   putChannelIntake: vi.fn(async () => ({ yaml: "", version: 1, observe_only: false })),
+  listChannelOutbox: vi.fn(async () => ({
+    mode: "draft",
+    items: [
+      {
+        id: "row-1",
+        ticket_id: "ticket-1",
+        binding_id: "binding-1",
+        kind: "issue",
+        entity_number: 7,
+        url: "https://gitlab.example.com/group/project/-/issues/7",
+        body: "Thanks, looking into it.",
+        original_body: "Thanks, looking into it.",
+        edited: false,
+        actor_role: "lead",
+        state: "pending_draft",
+        mode: "draft",
+        attempts: 0,
+        next_retry_at: null,
+        last_error: null,
+        approved_by: null,
+        note_url: null,
+        created_at: 1797000000,
+      },
+    ],
+  })),
+  approveChannelOutbox: vi.fn(async () => ({
+    id: "row-1",
+    kind: "issue",
+    entity_number: 7,
+    state: "sent",
+    last_error: null,
+  })),
+  rejectChannelOutbox: vi.fn(async () => ({ id: "row-1", state: "rejected" })),
   testChannelIntake: vi.fn(async () => ({
     tested: 1,
     would_route: 1,
@@ -59,6 +92,10 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByText("factory-ci")).toBeTruthy();
     expect(screen.getByText(/live rules act once/)).toBeTruthy();
     expect(screen.getByText(/Dropped noise: 3/)).toBeTruthy();
+    expect(await screen.findByText(/Outbound replies · mode draft/)).toBeTruthy();
+    expect(screen.getByLabelText("Reply draft for issue 7")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
+    await waitFor(() => expect(screen.getByText(/Reply sent to issue 7/)).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));
     expect(await screen.findByLabelText("Intake YAML")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Test vs last 100" }));

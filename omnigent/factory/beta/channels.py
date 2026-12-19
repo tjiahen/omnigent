@@ -208,8 +208,19 @@ def _unknown(text: str, where: str, keys: set[Any]) -> ValueError:
     return ValueError(f"{where}: unknown keys {named}")
 
 
+OUTBOUND_MODES = ("draft", "auto", "off")
+
+
 def parse_intake_yaml(text: object) -> dict[str, Rule]:
-    """Validated rules by event type from intake YAML text.
+    """Validated rules by event type from intake YAML text."""
+    return parse_intake_config(text)[0]
+
+
+def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
+    """Validated rules and outbound reply mode from intake YAML text.
+
+    ``outbound: draft|auto|off`` is top-level and defaults to ``draft``,
+    so the two-line common case is unchanged.
 
     :raises ValueError: With a message naming the first problem.
     """
@@ -223,9 +234,14 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
         raise ValueError(f"Intake YAML does not parse: {error}") from error
     if not isinstance(document, dict):
         raise ValueError("Intake YAML must be a mapping")
-    unknown = set(document) - {"version", "intake"}
+    unknown = set(document) - {"version", "intake", "outbound"}
     if unknown:
         raise _unknown(text, "Intake YAML", unknown)
+    outbound = document.get("outbound", "draft")
+    if outbound is False:  # YAML 1.1 reads unquoted ``off`` as boolean.
+        outbound = "off"
+    if outbound not in OUTBOUND_MODES:
+        raise ValueError("outbound must be draft, auto or off")
     if document.get("version") != 1:
         raise ValueError("Intake YAML version must be 1")
     intake = document.get("intake")
@@ -278,7 +294,7 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
         rules[event_type] = Rule(
             event_type, name.strip(), mode, when, do.strip(), batch_window, batch_max, max_attempts
         )
-    return rules
+    return rules, outbound
 
 
 def validate_setting(value: object) -> dict[str, Any]:
@@ -338,6 +354,15 @@ def current_rule(project: Any, event_type: str) -> Rule | None:
         return current_config(project)[2].get(event_type)
     except ValueError:
         return None
+
+
+def outbound_mode(project: Any) -> str:
+    """Current outbound reply mode; draft unless saved YAML says otherwise."""
+    text, _, _ = current_config(project)
+    try:
+        return parse_intake_config(text)[1]
+    except ValueError:
+        return "draft"
 
 
 def event_type(event: dict[str, Any]) -> str:
@@ -1392,6 +1417,7 @@ def _event_view(payload: dict[str, Any]) -> dict[str, Any]:
             "ticket_id",
             "lead_session_id",
             "duplicate_count",
+            "outbox",
             "config_version",
             "created_at",
             "event",
@@ -1403,6 +1429,11 @@ class IntakeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     yaml: str
     confirm_multi_live: bool = False
+
+
+class OutboxApproveInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    body: str | None = None
 
 
 class RollbackInput(BaseModel):
@@ -1427,7 +1458,45 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         def load() -> dict[str, Any]:
             register_project(caller.project.id)
+            from omnigent.factory.beta import channel_outbox
+
             events = _all_events(request.app.state.factory.beta, caller.project.id)
+            for row in channel_outbox.list_rows(
+                request.app.state.factory.beta, caller.project.id, limit=1000
+            ):
+                events.append(
+                    {
+                        "source": "gitlab",
+                        "external_id": f"outbox:{row['id']}",
+                        "entity_key": f"outbound:{row['kind']}:{row['entity_number']}",
+                        "type": "outbound_reply",
+                        "actor": row.get("actor_role") or "",
+                        "decision": row["state"],
+                        "reason": row.get("last_error") or row.get("mode") or "",
+                        "rule": "channel_reply",
+                        "mode": row.get("mode"),
+                        "action": "reply",
+                        "state": row["state"],
+                        "attempts": row.get("attempts"),
+                        "next_retry_at": row.get("next_retry_at"),
+                        "ticket_id": row.get("ticket_id"),
+                        "config_version": None,
+                        "created_at": row.get("created_at"),
+                        "outbox": row,
+                        "event": {
+                            "entity_kind": row["kind"],
+                            "entity_number": row["entity_number"],
+                            "url": row.get("note_url") or row.get("url") or "",
+                            "title": (row.get("body") or "")[:200],
+                            "status": row["state"],
+                            "failed_jobs": [],
+                        },
+                    }
+                )
+            events.sort(
+                key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0),
+                reverse=True,
+            )
             dropped = sum(1 for item in events if item.get("decision") == "dropped")
             filtered = [
                 item
@@ -1644,5 +1713,60 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "changed": sum(1 for r in results if r["before"] != r["after"]),
                 "results": results,
             }
+
+        return await asyncio.to_thread(run)
+
+    @router.get(base + "/outbox")
+    async def list_outbox(request: Request, caller: manager) -> dict[str, Any]:
+        from omnigent.factory.beta import channel_outbox
+
+        def load() -> dict[str, Any]:
+            register_project(caller.project.id)
+            return {
+                "items": channel_outbox.list_rows(
+                    request.app.state.factory.beta, caller.project.id
+                ),
+                "mode": outbound_mode(caller.project),
+            }
+
+        return await asyncio.to_thread(load)
+
+    @router.post(base + "/outbox/{row_id}/approve")
+    async def approve_outbox(
+        request: Request, row_id: str, caller: manager, body: OutboxApproveInput | None = None
+    ) -> dict[str, Any]:
+        from omnigent.factory.beta import channel_outbox, gitlab_link
+
+        def run() -> dict[str, Any]:
+            store = request.app.state.factory.beta
+            row = channel_outbox.approve(
+                store,
+                caller.project,
+                row_id,
+                actor=caller.user_id,
+                edited_body=body.body if body else None,
+                on_token_rejected=lambda binding_id: gitlab_link._update(
+                    store,
+                    caller.project.id,
+                    binding_id,
+                    {"state": "needs_repair", "token_state": "needs_repair"},
+                ),
+            )
+            return channel_outbox._view(row)
+
+        return await asyncio.to_thread(run)
+
+    @router.post(base + "/outbox/{row_id}/reject")
+    async def reject_outbox(request: Request, row_id: str, caller: manager) -> dict[str, Any]:
+        from omnigent.factory.beta import channel_outbox
+
+        def run() -> dict[str, Any]:
+            row = channel_outbox.reject(
+                request.app.state.factory.beta,
+                caller.project,
+                row_id,
+                actor=caller.user_id,
+            )
+            return channel_outbox._view(row)
 
         return await asyncio.to_thread(run)

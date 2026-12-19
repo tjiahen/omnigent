@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from omnigent.db.account_authority import current_account_user
 from omnigent.errors import OmnigentError
 from omnigent.factory.access import agent_caller
+from omnigent.factory.beta.channel_outbox import ReplyInput, reply_tool
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpi_values import (
     AttributionOptions,
@@ -170,6 +171,15 @@ TOOLS: dict[str, BetaTool] = {
         },
         set_tool,
         min_level=LEVEL_MANAGE,
+    ),
+    "channel_reply": BetaTool(
+        "Reply on the GitLab merge request or work item bound to a ticket. "
+        "Give ticket_id and body only; the destination is bound server-side "
+        "and cannot be chosen. Draft mode queues for human approval in "
+        "Channels; auto mode posts as the service account; off refuses.",
+        ReplyInput.model_json_schema(),
+        reply_tool,
+        min_level=LEVEL_EDIT,
     ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "

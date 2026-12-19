@@ -21,7 +21,6 @@ import hashlib
 import ipaddress
 import json
 import logging
-import secrets
 import time
 import uuid
 from typing import Any
@@ -31,7 +30,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import channels, gitlab_api
+from omnigent.factory.beta import channels, gitlab_api, gitlab_forwarding
 from omnigent.factory.beta.gitlab_forwarding import (
     AUDIT_STREAM,
     DEFAULT_POLICY,
@@ -79,6 +78,12 @@ class GitLabLinkBody(BaseModel):
     project_path: str | None = Field(default=None, max_length=300)
     bot_username: str | None = Field(default=None, max_length=100)
     allow_private_instance: bool = False
+
+
+class GitLabCreateBotBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    maintainer_token: str = Field(min_length=1, max_length=512)
+    expires_at: int | None = None
 
 
 class GitLabServiceAccountBody(BaseModel):
@@ -255,7 +260,7 @@ def _claim_link(
     if existing is not None:
         return existing
     binding_id = uuid.uuid4().hex
-    secret = secrets.token_urlsafe(32)
+    secret = gitlab_forwarding.new_signing_secret()
     payload = {
         "v": 1,
         "claim_key": key,
@@ -469,7 +474,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """Re-issue the webhook secret without unlinking; back to starting."""
         store = beta(request)
-        secret = secrets.token_urlsafe(32)
+        secret = gitlab_forwarding.new_signing_secret()
 
         def repair() -> dict[str, Any]:
             _binding(store, caller.project.id, binding_id)
@@ -560,6 +565,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 code=ErrorCode.CONFLICT,
             )
         username = result.data.get("username")
+        if not isinstance(username, str) or not username:
+            raise _invalid("GitLab did not name that token's user; check it and its scopes")
+        if body.expires_at is not None and body.expires_at <= int(time.time()):
+            raise _invalid("That token expiry is in the past; rotate the token first")
 
         def change() -> dict[str, Any]:
             payload = _update(
@@ -571,7 +580,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "service_token_expires_at": body.expires_at,
                     "service_token_set_at": int(time.time()),
                     "token_state": "ok",
-                    "bot_username": username or binding.get("bot_username"),
+                    "bot_username": username,
                 },
             )
             record(
@@ -584,6 +593,111 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return _link_json(binding_id, payload, owner=True)
 
         return await asyncio.to_thread(change)
+
+
+    @router.post(base + "/links/{binding_id}/service-account/create-bot")
+    async def create_gitlab_bot_token(
+        request: Request,
+        binding_id: str,
+        body: GitLabCreateBotBody,
+        caller: BetaCaller = owner,
+    ) -> dict[str, Any]:
+        """Create the bot token for the maintainer; never store their token.
+
+        POST project access_tokens (Developer, api scope) with the
+        one-time maintainer token, seal the bot token as the service
+        account, then create the signing webhook with the bot token if
+        permitted, else with the maintainer token before discarding it.
+        """
+        import datetime
+
+        store = beta(request)
+        binding = _binding(store, caller.project.id, binding_id)
+        now = int(time.time())
+        expires_at = body.expires_at or now + 364 * 86400
+        if expires_at <= now or expires_at > now + 366 * 86400:
+            raise _invalid("Bot token expiry must be within the next year")
+        expiry_date = datetime.datetime.fromtimestamp(
+            expires_at, tz=datetime.UTC
+        ).date().isoformat()
+        created = await asyncio.to_thread(
+            gitlab_api.create_project_access_token,
+            binding,
+            body.maintainer_token,
+            expiry_date,
+        )
+        if created.status in (401, 403):
+            raise _invalid(
+                "GitLab refused to create a project bot token (access tokens "
+                "may be disabled, or the token lacks Maintainer access). "
+                "Create a token manually and paste it instead."
+            )
+        if not created.ok or not isinstance(created.data, dict) or not created.data.get("token"):
+            raise OmnigentError(
+                "GitLab could not create the bot token; retry or paste a token instead",
+                code=ErrorCode.CONFLICT,
+            )
+        bot_token = str(created.data["token"])
+        who = await asyncio.to_thread(gitlab_api.validate_token, binding["instance_url"], bot_token)
+        username = who.data.get("username") if isinstance(who.data, dict) else None
+        if not who.ok or not username:
+            raise OmnigentError(
+                "GitLab created a bot token but it did not validate; paste a token instead",
+                code=ErrorCode.CONFLICT,
+            )
+
+        def save() -> dict[str, Any]:
+            return _update(
+                store,
+                caller.project.id,
+                binding_id,
+                {
+                    "service_token": bot_token,
+                    "service_token_expires_at": expires_at,
+                    "service_token_set_at": now,
+                    "token_state": "ok",
+                    "bot_username": username,
+                },
+            )
+
+        payload = await asyncio.to_thread(save)
+        url = (
+            str(request.base_url).rstrip("/")
+            + f"/v1/projects/{caller.project.id}/gitlab/webhooks/{binding_id}"
+        )
+        secret = binding.get("secret") or ""
+        webhook_by = "failed"
+        for label, token in (("bot", bot_token), ("maintainer", body.maintainer_token)):
+            attempt_binding = {**binding, "service_token": token}
+            existing = await asyncio.to_thread(gitlab_api.list_webhooks, attempt_binding)
+            if existing.ok and isinstance(existing.data, list) and any(
+                isinstance(hook, dict) and hook.get("url") == url for hook in existing.data
+            ):
+                webhook_by = "existing"
+                break
+            result = await asyncio.to_thread(
+                gitlab_api.create_webhook, attempt_binding, url, secret
+            )
+            if result.status == 400 and secret.startswith("whsec_"):
+                result = await asyncio.to_thread(
+                    gitlab_api.create_webhook, attempt_binding, url, secret, signing=False
+                )
+            if result.ok:
+                webhook_by = label
+                break
+        record(
+            store,
+            caller.project.id,
+            "bot_token_created",
+            actor=caller.user_id,
+            binding_id=binding_id,
+            reason=webhook_by,
+        )
+        return {
+            **_link_json(binding_id, payload, owner=True),
+            "webhook_created_by": webhook_by,
+            "webhook_url": url,
+        }
 
     @router.delete(base + "/links/{binding_id}/service-account")
     async def remove_gitlab_service_account(
@@ -640,9 +754,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if existing.ok and isinstance(existing.data, list):
             if any(isinstance(hook, dict) and hook.get("url") == url for hook in existing.data):
                 return {"object": "project.gitlab_webhook", "url": url, "created": False}
-        result = await asyncio.to_thread(
-            gitlab_api.create_webhook, binding, url, binding.get("secret") or ""
-        )
+        secret = binding.get("secret") or ""
+        result = await asyncio.to_thread(gitlab_api.create_webhook, binding, url, secret)
+        if result.status == 400 and secret.startswith("whsec_"):
+            # Instance without signing-token support: plain secret token.
+            result = await asyncio.to_thread(
+                gitlab_api.create_webhook, binding, url, secret, signing=False
+            )
         if result.token_rejected:
             _update(
                 store,
