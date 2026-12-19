@@ -10,10 +10,14 @@ webhook payload alone. A 401/403 marks the token as needing repair.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
+import socket
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
@@ -31,6 +35,22 @@ POST_TIMEOUT_SECONDS = 60
 
 #: Tests replace this with a factory returning an ``httpx.MockTransport``.
 transport_factory: Any = None
+#: Tests replace this to stub DNS. Production uses ``socket.getaddrinfo``.
+resolve_host: Callable[[str], list[str]] | None = None
+
+_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+    }
+)
+_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("169.254.169.254"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
 
 
 def _client() -> httpx.Client:
@@ -64,7 +84,58 @@ class ApiResult:
         return self.status == 0 or self.status >= 500
 
 
-def _call(method: str, url: str, token: str, **kwargs: Any) -> ApiResult:
+def resolved_addresses(host: str) -> list[str]:
+    """Every IPv4 and IPv6 address *host* currently resolves to."""
+    if resolve_host is not None:
+        return list(resolve_host(host))
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror as error:
+        raise ValueError(f"The GitLab host {host!r} could not be resolved") from error
+    addresses = []
+    for info in infos:
+        address = info[4][0]
+        if address not in addresses:
+            addresses.append(address)
+    if not addresses:
+        raise ValueError(f"The GitLab host {host!r} could not be resolved")
+    return addresses
+
+
+def assert_safe_instance_url(instance_url: str, *, allow_private: bool = False) -> None:
+    """Refuse a GitLab URL whose host resolves to a non-public or metadata address.
+
+    :raises ValueError: When the host is missing, unresolvable, or unsafe.
+    """
+    parsed = urlparse(instance_url)
+    host = parsed.hostname
+    if not host:
+        raise ValueError("The GitLab instance URL has no host")
+    if host in _METADATA_HOSTS:
+        raise ValueError("That GitLab host is not allowed")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    addresses = [str(literal)] if literal is not None else resolved_addresses(host)
+    for raw in addresses:
+        address = ipaddress.ip_address(raw)
+        if address in _METADATA_IPS or address.is_loopback or address.is_link_local:
+            raise ValueError("That GitLab host resolves to a blocked address")
+        if address.is_multicast or address.is_unspecified or address.is_reserved:
+            raise ValueError("That GitLab host resolves to a blocked address")
+        if not address.is_global and not (allow_private and address.is_private):
+            raise ValueError("That GitLab host resolves to a private address")
+
+
+def _call(
+    method: str, url: str, token: str, *, allow_private: bool = False, **kwargs: Any
+) -> ApiResult:
+    try:
+        assert_safe_instance_url(url, allow_private=allow_private)
+    except ValueError:
+        _logger.warning("GitLab API call refused an unsafe instance URL")
+        return ApiResult(0)
     try:
         with _client() as client:
             response = client.request(method, url, headers=_headers(token), **kwargs)
@@ -78,9 +149,9 @@ def _call(method: str, url: str, token: str, **kwargs: Any) -> ApiResult:
     return ApiResult(response.status_code, data)
 
 
-def validate_token(instance_url: str, token: str) -> ApiResult:
+def validate_token(instance_url: str, token: str, *, allow_private: bool = False) -> ApiResult:
     """Who the token acts as; the bot username comes from GitLab, not the owner."""
-    return _call("GET", f"{instance_url}/api/v4/user", token)
+    return _call("GET", f"{instance_url}/api/v4/user", token, allow_private=allow_private)
 
 
 _ENRICH_QUERY = """
@@ -115,6 +186,7 @@ def enrich(binding: dict[str, Any], event: dict[str, Any]) -> tuple[dict[str, An
         "POST",
         f"{binding['instance_url']}/api/graphql",
         token,
+        allow_private=bool(binding.get("allow_private_instance")),
         json={
             "query": _ENRICH_QUERY,
             "variables": {
@@ -260,6 +332,7 @@ def post_comment(binding: dict[str, Any], kind: str, iid: int, body: str) -> Api
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
         f"/{resource}/{iid}/notes",
         binding["service_token"],
+        allow_private=bool(binding.get("allow_private_instance")),
         json={"body": body},
     )
 
@@ -279,6 +352,7 @@ def set_labels(
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
         f"/{resource}/{iid}",
         binding["service_token"],
+        allow_private=bool(binding.get("allow_private_instance")),
         json=payload,
     )
 
@@ -289,6 +363,7 @@ def create_webhook(binding: dict[str, Any], url: str, secret: str) -> ApiResult:
         "POST",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
         binding["service_token"],
+        allow_private=bool(binding.get("allow_private_instance")),
         json={
             "url": url,
             "token": secret,
@@ -306,6 +381,7 @@ def list_webhooks(binding: dict[str, Any]) -> ApiResult:
         "GET",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
         binding["service_token"],
+        allow_private=bool(binding.get("allow_private_instance")),
     )
 
 

@@ -211,8 +211,8 @@ export function FactoryProjectChannels({
             onChange={(event) => setYaml(event.target.value)}
           />
           <p className="text-muted-foreground text-xs">
-            GitLab webhook: derived from rules (merge request, issue, note, pipeline) · secret in
-            Connections.
+            GitLab webhook triggers are set on the hook (issues, merge requests, pipelines, and
+            notes). The secret is in Connections.
           </p>
           {notice && <p className="text-sm">{notice}</p>}
           <DialogFooter>

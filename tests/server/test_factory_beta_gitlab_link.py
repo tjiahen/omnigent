@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import socket
 import uuid
 from typing import Any
 
 import pytest
 
-from omnigent.factory.beta import channels, gitlab_forwarding, gitlab_link
+from omnigent.factory.beta import channels, gitlab_api, gitlab_forwarding, gitlab_link
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -17,6 +18,22 @@ from tests.server.test_factory_beta import make as make
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
 # Tests drain explicitly with an injected clock; no worker races, no sleeps.
 gitlab_link.WORKER_AUTOSTART = False
+
+
+def _resolve_test_host(host: str) -> list[str]:
+    """Keep gitlab.example.com off the public DNS path used by link tests."""
+    if host == "gitlab.example.com":
+        return ["1.1.1.1"]
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise ValueError(f"The GitLab host {host!r} could not be resolved") from error
+    return [info[4][0] for info in infos]
+
+
+@pytest.fixture(autouse=True)
+def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
 
 
 def _drain(app: Any, project: str) -> int:
@@ -151,6 +168,16 @@ async def test_webhook_creates_one_ticket_and_hard_rules_hold(
     bad = await _deliver(client, project, binding, _issue(), secret="wrong")
     assert bad.status_code == 403
 
+    live_ticket = (
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
+    )
+    assert (
+        await client.put(
+            f"/v1/projects/{project}/factory/channels/intake",
+            json={"yaml": live_ticket, "confirm_multi_live": True},
+        )
+    ).status_code == 200
+
     delivery = uuid.uuid4().hex
     first = await _deliver(client, project, binding, _issue(), delivery=delivery)
     assert first.status_code == 200, first.text
@@ -238,7 +265,12 @@ async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
     _drain(app, project)
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
     items = tickets.items if hasattr(tickets, "items") else tickets
-    assert [ticket.latest_update for ticket in items] == ["CI red"]
+    # Default factory-ci is observe, so the red pipeline records a stream row
+    # and does not mutate the tracked ticket.
+    assert items and all(ticket.latest_update != "CI red" for ticket in items)
+    stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
+    red_rows = [item for item in stream["items"] if item["type"] == "pipeline_failed"]
+    assert any(item["decision"] == "would_route" for item in red_rows)
 
 
 @pytest.mark.asyncio
@@ -254,21 +286,54 @@ async def test_lead_not_ready_acks_queues_and_retries(
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
 
+    live_ci = (
+        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      mode: live\n"
+        '      when: "mr.tracked && !mr.draft"\n      do: Keep factory MRs green.\n'
+    )
+    assert (
+        await client.put(
+            f"/v1/projects/{project}/factory/channels/intake",
+            json={"yaml": live_ci, "confirm_multi_live": True},
+        )
+    ).status_code == 200
+    mr = {
+        "object_kind": "merge_request",
+        "user": {"username": "factory-bot"},
+        "project": {"id": 42},
+        "object_attributes": {
+            "iid": 9,
+            "action": "open",
+            "title": "Fix",
+            "description": "",
+            "url": "https://gitlab.example.com/group/project/-/merge_requests/9",
+            "target_branch": "main",
+            "draft": False,
+        },
+    }
+    await _deliver(client, project, binding, mr)
+    _drain(app, project)
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            (None, "lead_not_started") if not available["lead"] else ("lead-session", None)
+        ),
+    )
     delivery = uuid.uuid4().hex
-    acked = await _deliver(client, project, binding, _issue(), delivery=delivery)
+    acked = await _deliver(client, project, binding, _pipeline(9), delivery=delivery)
     assert acked.status_code == 200 and acked.json()["status"] == "accepted"
     _drain(app, project)  # Lead down: pending -> retrying, webhook not held
     stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
-    row = stream["items"][0]
+    row = next(item for item in stream["items"] if item["type"] == "pipeline_failed")
     assert row["decision"] == "retrying" and row["attempts"] == 1
     assert row["next_retry_at"] == clock[0] + 30
 
     available["lead"] = True
     clock[0] += 31
     _drain(app, project)
-    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
-    items = tickets.items if hasattr(tickets, "items") else tickets
-    assert len(items) == 1
+    stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
+    routed = [item for item in stream["items"] if item["decision"] == "routed"]
+    assert routed and routed[0]["rule"]
 
 
 async def test_policy_toggles_and_cel_filter(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,6 +347,18 @@ async def test_policy_toggles_and_cel_filter(make: Any, monkeypatch: pytest.Monk
     unknown = await client.patch(policy_url, json={"policy": {"everything": True}})
     assert unknown.status_code == 400
 
+    # No issue rule: Channels does not claim the event, so the link CEL filter
+    # and toggles still gate legacy ticket creation.
+    pipeline_only = (
+        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      mode: observe\n"
+        "      do: Keep factory MRs green.\n"
+    )
+    assert (
+        await client.put(
+            f"/v1/projects/{project}/factory/channels/intake",
+            json={"yaml": pipeline_only},
+        )
+    ).status_code == 200
     set_filter = await client.patch(policy_url, json={"cel_filter": '"bug" in event.labels'})
     assert set_filter.status_code == 200, set_filter.text
     assert (await _deliver(client, project, binding, _issue())).json()["status"] == "accepted"
@@ -412,13 +489,9 @@ async def test_service_account_token_sealed_and_enrichment_and_outbound(
     _drain(app, project)
     notes = [r for r in requests if r.url.path.endswith("/notes")]
     labels = [r for r in requests if r.method == "PUT"]
-    assert len(notes) == 1 and len(labels) == 1
-
-    # A redelivered pipeline (new delivery id, same sha) does not double-post.
-    again = await _deliver(client, project, binding, _pipeline(9), delivery="red-2")
-    assert again.json()["status"] == "accepted"
-    _drain(app, project)
-    assert len([r for r in requests if r.url.path.endswith("/notes")]) == 1
+    # Default factory-ci is observe: enrichment may run for the tracked MR, but
+    # the red pipeline must not comment or label.
+    assert notes == [] and labels == []
 
 
 @pytest.mark.asyncio
@@ -431,7 +504,16 @@ async def test_enrichment_failure_and_no_token_degrade(
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
 
-    # No token: PR 1 behaviour, no API calls needed.
+    live_ticket = (
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
+    )
+    assert (
+        await client.put(
+            f"/v1/projects/{project}/factory/channels/intake",
+            json={"yaml": live_ticket, "confirm_multi_live": True},
+        )
+    ).status_code == 200
+    # No token: ticket still created from the webhook payload alone.
     await _deliver(client, project, binding, _issue())
     _drain(app, project)
 
@@ -468,9 +550,41 @@ async def test_rejected_token_surfaces_needs_repair(
 
     _mock_gitlab(monkeypatch, handler)
     assert (await _set_token(client, project, binding)).status_code == 200
+    live_ci = (
+        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      mode: live\n"
+        '      when: "mr.tracked && !mr.draft"\n      do: Keep factory MRs green.\n'
+    )
+    assert (
+        await client.put(
+            f"/v1/projects/{project}/factory/channels/intake",
+            json={"yaml": live_ci, "confirm_multi_live": True},
+        )
+    ).status_code == 200
+    mr = {
+        "object_kind": "merge_request",
+        "user": {"username": "factory-bot"},
+        "project": {"id": 42},
+        "object_attributes": {
+            "iid": 9,
+            "action": "open",
+            "title": "Fix",
+            "description": "",
+            "url": "https://gitlab.example.com/group/project/-/merge_requests/9",
+            "target_branch": "main",
+            "draft": False,
+        },
+    }
+    await _deliver(client, project, binding, mr)
+    _drain(app, project)
     state["valid"] = False
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: ("lead-session", None),
+    )
     # Enrichment 401 marks the link needs-repair; delivery still processed.
-    await _deliver(client, project, binding, _issue())
+    await _deliver(client, project, binding, _pipeline(9))
     _drain(app, project)
     listed = (await client.get(_links(project))).json()["data"]
     assert listed[0]["state"] == "needs_repair"
@@ -526,3 +640,63 @@ async def test_outbound_rate_limit_and_webhook_creation(
     limited = gitlab_api.reserve_outbound(store, project, "c" * 32, "d" * 32, "t3")
     assert limited.status == "rate_limited" and limited.retry_after
     assert requests  # token validation and hook calls went through the mock
+
+
+@pytest.mark.asyncio
+async def test_mandate_outcome_cannot_overwrite_gitlab_binding(make: Any) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    store = app.state.factory.beta
+    store.put_doc(
+        project,
+        "mandate_outcome",
+        binding["id"],
+        {"v": 1, "outcome": "accepted", "text": "mandate text"},
+    )
+    listed = (await client.get(_links(project))).json()["data"]
+    assert listed[0]["id"] == binding["id"]
+    assert listed[0]["instance_url"] == "https://gitlab.example.com"
+    rebound = store.get_doc(project, "gitlab_binding", binding["id"])
+    assert rebound is not None and rebound.payload.get("secret")
+    outcome = store.get_doc(project, "mandate_outcome", binding["id"])
+    assert outcome is not None and outcome.payload["text"] == "mandate text"
+
+
+@pytest.mark.asyncio
+async def test_missing_project_id_is_rejected(make: Any) -> None:
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    payload = _issue()
+    payload.pop("project")
+    missing = await _deliver(client, project, binding, payload)
+    assert missing.status_code == 403
+    other = _issue(11)
+    other["project"] = {"id": 99}
+    wrong = await _deliver(client, project, binding, other)
+    assert wrong.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_ssrf_hosts_are_rejected(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+
+    def resolve(host: str) -> list[str]:
+        mapping = {
+            "metadata.google.internal": ["169.254.169.254"],
+            "gitlab.internal.example": ["10.0.0.8"],
+            "link-local.example": ["169.254.1.1"],
+            "gitlab.example.com": ["1.1.1.1"],
+        }
+        if host not in mapping:
+            raise ValueError(f"The GitLab host {host!r} could not be resolved")
+        return mapping[host]
+
+    monkeypatch.setattr(gitlab_api, "resolve_host", resolve)
+    metadata = await _link(client, project, instance_url="https://metadata.google.internal")
+    assert metadata.status_code == 400
+    private = await _link(client, project, instance_url="https://gitlab.internal.example")
+    assert private.status_code == 400
+    link_local = await _link(client, project, instance_url="https://link-local.example")
+    assert link_local.status_code == 400
+    allowed = await _link(client, project)
+    assert allowed.status_code == 200

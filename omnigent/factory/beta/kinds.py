@@ -319,7 +319,7 @@ DOC_KINDS: dict[str, DocKind] = {
         project_total_cap=40_000,
     ),
     # A project's link to one GitLab project; its payload names the claim key.
-    "gitlab_binding": DocKind(code=121, cap=50, key=key_format(ID)),
+    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID)),
     # Hash of instance URL + GitLab project id, so each GitLab project is linked
     # to one Factory project in the workspace. The URL itself is in the payload.
     "gitlab_project": DocKind(
@@ -374,11 +374,16 @@ DOC_KINDS: dict[str, DocKind] = {
 
 
 def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
-    """Refuse *registry* if a claim's holder isn't one of its kinds living under a project.
+    """Refuse *registry* if a code is reused or a claim's holder is invalid.
 
-    :raises ValueError: Naming the first such claim.
+    :raises ValueError: Naming the first duplicate code or invalid claim.
     """
+    seen: dict[int, str] = {}
     for name, kind in registry.items():
+        previous = seen.get(kind.code)
+        if previous is not None:
+            raise ValueError(f"{name} reuses code {kind.code} already used by {previous}")
+        seen[kind.code] = name
         holder = kind.held_by
         if holder is not None and (
             holder.kind not in registry or registry[holder.kind].scope is not Scope.PROJECT

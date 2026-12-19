@@ -17,6 +17,7 @@ needs-repair.
 # No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
 import asyncio
 import contextlib
+import hashlib
 import ipaddress
 import json
 import logging
@@ -117,6 +118,13 @@ def _cleaned(body: GitLabLinkBody) -> str:
     private = host in ("localhost",) or host.endswith(".local")
     with contextlib.suppress(ValueError):
         private = private or not ipaddress.ip_address(host).is_global
+    try:
+        gitlab_api.assert_safe_instance_url(
+            f"{parsed.scheme}://{parsed.netloc}",
+            allow_private=body.allow_private_instance,
+        )
+    except ValueError as error:
+        raise _invalid(str(error)) from error
     if private and not body.allow_private_instance:
         raise _invalid(
             "That instance looks private; allow a private instance explicitly to link it"
@@ -255,6 +263,7 @@ def _claim_link(
         "gitlab_project_id": body.gitlab_project_id,
         "project_path": (body.project_path or "").strip() or None,
         "bot_username": (body.bot_username or "").strip() or None,
+        "allow_private_instance": bool(body.allow_private_instance),
         "secret": secret,
         "state": "starting",
         "policy": dict(DEFAULT_POLICY),
@@ -538,7 +547,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         store = beta(request)
         binding = _binding(store, caller.project.id, binding_id)
         result = await asyncio.to_thread(
-            gitlab_api.validate_token, binding["instance_url"], body.token
+            gitlab_api.validate_token,
+            binding["instance_url"],
+            body.token,
+            allow_private=bool(binding.get("allow_private_instance")),
         )
         if result.token_rejected:
             raise _invalid("GitLab refused that token; check it and its scopes")
@@ -736,7 +748,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if not isinstance(payload, dict):
                 raise _invalid("The delivery is not a GitLab event")
             gitlab_project = (payload.get("project") or {}).get("id")
-            if gitlab_project is not None and gitlab_project != binding["gitlab_project_id"]:
+            if gitlab_project != binding["gitlab_project_id"]:
                 raise OmnigentError(
                     "The delivery is for another GitLab project",
                     code=ErrorCode.FORBIDDEN,
@@ -744,7 +756,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             delivery_id = (
                 request.headers.get("x-gitlab-event-uuid")
                 or request.headers.get("webhook-id")
-                or f"{binding_id}:{hash(body)}"
+                or hashlib.sha256(body).hexdigest()
             )
             result = handle_delivery(factory, project, binding_id, payload, delivery_id)
             current = _binding(store, project.id, binding_id)

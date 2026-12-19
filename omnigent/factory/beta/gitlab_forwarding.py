@@ -9,6 +9,7 @@ failures (Lead down/busy) with backoff instead of holding the webhook.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import logging
@@ -66,6 +67,23 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
         _logger.warning("Couldn't record a GitLab event (%s)", type(error).__name__)
 
 
+def _signing_key(secret: str) -> bytes:
+    """Standard Webhooks key bytes from a ``whsec_`` token or raw secret."""
+    value = secret.strip()
+    encoded = value[6:] if value.startswith("whsec_") else value
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        decoded = b""
+    return decoded or value.encode()
+
+
+def _signatures_match(expected: str, candidate: str) -> bool:
+    if len(expected) != len(candidate):
+        return False
+    return hmac.compare_digest(expected, candidate)
+
+
 def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
     """Whether a delivery proves it came from GitLab with the link's secret.
 
@@ -83,11 +101,13 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
         if age > 300:
             return False
         signed = f"{message_id}.{timestamp}.".encode() + body
-        expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
-        candidates = [part.split(",", 1)[-1] for part in signature.split()]
-        return any(hmac.compare_digest(expected, candidate) for candidate in candidates)
+        digest = hmac.new(_signing_key(secret), signed, hashlib.sha256).digest()
+        expected = "v1," + base64.b64encode(digest).decode()
+        return any(_signatures_match(expected, part) for part in signature.split())
     token = headers.get("x-gitlab-token") or ""
-    return bool(token) and hmac.compare_digest(secret, token)
+    if not token or len(token) != len(secret):
+        return False
+    return hmac.compare_digest(secret, token)
 
 
 def validate_cel_filter(expression: str) -> str | None:
@@ -172,7 +192,11 @@ def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
         "draft": bool(attrs.get("draft") or attrs.get("work_in_progress")),
         "actor": user.get("username") or "",
         "tracked": False,
-        "confidential": bool(attrs.get("confidential")),
+        "confidential": bool(
+            attrs.get("confidential")
+            or (payload.get("merge_request") or {}).get("confidential")
+            or (payload.get("issue") or {}).get("confidential")
+        ),
         "entity_number": attrs.get("iid"),
         "title": attrs.get("title") or "",
         "body": attrs.get("description") or attrs.get("note") or "",
@@ -601,6 +625,11 @@ def _channels_stage(
         channels.finish_event(
             store, project.id, claim["key"], channels_done=True, legacy_done=True
         )
+        return True
+    # Observe records the gate decision and must not fall through to legacy
+    # ticket creation, MR comments, labels, or latest_update mutations.
+    if payload.get("mode") == "observe" or payload.get("reason") == "invalid_config":
+        channels.update_event(store, project.id, claim["key"], channels_done=True)
         return True
     if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
         channels.update_event(store, project.id, claim["key"], channels_done=True)
