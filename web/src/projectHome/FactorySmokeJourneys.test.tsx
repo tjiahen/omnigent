@@ -806,11 +806,11 @@ it.each([
       expect(connectionReads()).toHaveLength(2);
     }
     if (mode === "shared-capabilities-off-no-slack") {
-      expect(screen.getByRole("button", { name: "View" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "View Slack channels" })).toBeDisabled();
       expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
       return;
     }
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    fireEvent.click(screen.getByRole("button", { name: "View Slack channels" }));
     const details = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
     if (mode === "shared-details-unavailable") {
       expect(await within(details).findByRole("alert")).toHaveTextContent("Project not found");

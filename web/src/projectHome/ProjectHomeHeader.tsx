@@ -245,6 +245,7 @@ function FactoryHeaderConnections({
       owner={owner}
       initialStage={initialStage}
       slackAvailable={betaAvailable}
+      gitlabAvailable={betaAvailable}
       compact={compact}
     />
   );
@@ -649,7 +650,7 @@ export function useProjectTicketSearchNavigation() {
   return (query: string) => {
     if (
       query.trim() !== "" &&
-      ["home", "summary", "rules"].includes(searchParams.get("tab") ?? "")
+      ["home", "summary", "rules", "channels"].includes(searchParams.get("tab") ?? "")
     ) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");

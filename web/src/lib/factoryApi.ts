@@ -650,6 +650,7 @@ export const factoryKeys = {
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   mandateProposalState: (projectId: string, proposalId: string) =>
     ["factory", projectId, "mandate-proposal-state", proposalId] as const,
+  channels: (projectId: string) => ["factory", projectId, "channels"] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ownerFilterCandidates: (projectId: string, viewer: string) =>
@@ -684,6 +685,7 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  gitlabLinks: (projectId: string) => ["factory", projectId, "gitlab-links"] as const,
   connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -739,6 +741,49 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+/** Per-link GitLab event toggles; the server owns the defaults. */
+export interface GitLabPolicy {
+  issue_opened: boolean;
+  mr_lifecycle: boolean;
+  mr_updates: boolean;
+  pipeline_failed: boolean;
+  notes: boolean;
+}
+
+/** One GitLab project link; policy and webhook fields are present only for the owner. */
+export interface GitLabLink {
+  id: string;
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path: string | null;
+  state: "starting" | "active" | "needs_repair";
+  linked_at: number | null;
+  last_delivery_at: number | null;
+  linked_by?: string | null;
+  bot_username?: string | null;
+  policy?: GitLabPolicy;
+  cel_filter?: string | null;
+  /** Owner only; the token itself is never returned. */
+  service_account?: {
+    configured: boolean;
+    bot_username: string | null;
+    expires_at: number | null;
+    token_state: "ok" | "needs_repair" | null;
+  };
+  webhook_path?: string;
+  triggers?: string[];
+  /** Present once, on link and repair responses only. */
+  webhook_secret?: string;
+}
+
+export interface GitLabLinkInput {
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path?: string;
+  bot_username?: string;
+  allow_private_instance?: boolean;
 }
 
 export interface ProjectConnections {
@@ -1088,6 +1133,261 @@ export function unlinkSlackChannel(
   return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
     method: "DELETE",
   });
+}
+
+/** One page of GitLab links; policy and webhook fields are returned only to the owner. */
+export function listGitLabLinks(
+  projectId: string,
+  after: string | null = null,
+): Promise<Page<GitLabLink>> {
+  return request(projectPath(projectId, `/gitlab/links${query({ after, limit: PAGE })}`));
+}
+
+/** Link a GitLab project (owner only); the response carries the webhook secret once. */
+export function linkGitLabProject(projectId: string, link: GitLabLinkInput): Promise<GitLabLink> {
+  return send(projectPath(projectId, "/gitlab/links"), "POST", link, true);
+}
+
+/** Re-issue a GitLab link's webhook secret without unlinking (owner only). */
+export function repairGitLabLink(projectId: string, linkId: string): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Set a GitLab link's event toggles and CEL filter (owner only); invalid CEL is refused. */
+export function setGitLabPolicy(
+  projectId: string,
+  linkId: string,
+  change: { policy?: Partial<GitLabPolicy>; cel_filter?: string },
+): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/policy`),
+    "PATCH",
+    change,
+    true,
+  );
+}
+
+/** Store/rotate the service account token (owner only); it is never echoed back. */
+export function setGitLabServiceAccount(
+  projectId: string,
+  linkId: string,
+  change: { token: string; expires_at?: number },
+): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
+    "PATCH",
+    change,
+    true,
+  );
+}
+
+/** Remove the service account token (owner only); inbound webhooks keep working. */
+export function removeGitLabServiceAccount(projectId: string, linkId: string): Promise<GitLabLink> {
+  return request(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
+    { method: "DELETE" },
+  );
+}
+
+/** Create the project webhook in GitLab with the service token (owner only). */
+export function createGitLabBotToken(
+  projectId: string,
+  linkId: string,
+  change: { maintainer_token: string; expires_at?: number },
+): Promise<GitLabLink & { webhook_created_by: string }> {
+  return send(
+    projectPath(
+      projectId,
+      `/gitlab/links/${encodeURIComponent(linkId)}/service-account/create-bot`,
+    ),
+    "POST",
+    change,
+    true,
+  );
+}
+
+export function createGitLabWebhook(
+  projectId: string,
+  linkId: string,
+): Promise<{ url: string; created: boolean }> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/webhook`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Unlink a GitLab project from a Factory project (owner only). */
+export function unlinkGitLabProject(
+  projectId: string,
+  linkId: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request(projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}`), {
+    method: "DELETE",
+  });
+}
+
+/** One channel event decision; live rules act, observe rules only record. */
+export interface ChannelEvent {
+  source: string;
+  external_id: string;
+  entity_key: string;
+  type: string;
+  actor: string;
+  decision:
+    | "pending"
+    | "retrying"
+    | "routed"
+    | "batched"
+    | "would_route"
+    | "would_batch"
+    | "action_failed"
+    | "escalated"
+    | "dropped"
+    | "coalesced";
+  reason: string;
+  rule: string | null;
+  mode?: string | null;
+  action?: string | null;
+  batch_id?: string | null;
+  flush_at?: number | null;
+  ticket_id?: string | null;
+  lead_session_id?: string | null;
+  duplicate_count?: number;
+  state?: string | null;
+  attempts?: number;
+  next_retry_at?: number | null;
+  last_error?: string | null;
+  escalation?: { cap: number; needs_you: boolean; attempts: unknown[] } | null;
+  config_version: number | null;
+  created_at: number;
+  outbox?: ChannelOutboxRow | null;
+  event: {
+    entity_kind: string;
+    entity_number: number | null;
+    url: string;
+    title: string;
+    status: string;
+    failed_jobs: string[];
+  };
+}
+
+export interface ChannelOutboxRow {
+  id: string;
+  ticket_id: string;
+  binding_id: string;
+  kind: string;
+  entity_number: number;
+  url: string;
+  body: string;
+  original_body: string;
+  edited: boolean;
+  actor_role: string;
+  state: string;
+  mode: string;
+  attempts: number;
+  next_retry_at: number | null;
+  last_error: string | null;
+  approved_by: string | null;
+  note_url: string | null;
+  created_at: number;
+}
+
+export function listChannelOutbox(
+  projectId: string,
+): Promise<{ items: ChannelOutboxRow[]; mode: string }> {
+  return request(projectPath(projectId, "/factory/channels/outbox"));
+}
+
+export function approveChannelOutbox(
+  projectId: string,
+  rowId: string,
+  body?: string,
+): Promise<ChannelOutboxRow> {
+  return send(
+    projectPath(projectId, `/factory/channels/outbox/${rowId}/approve`),
+    "POST",
+    body === undefined ? {} : { body },
+    true,
+  );
+}
+
+export function rejectChannelOutbox(
+  projectId: string,
+  rowId: string,
+): Promise<ChannelOutboxRow> {
+  return send(projectPath(projectId, `/factory/channels/outbox/${rowId}/reject`), "POST", {}, true);
+}
+
+export interface ChannelIntake {
+  yaml: string;
+  version: number;
+  updated_by?: string | null;
+  updated_at?: number | null;
+  has_previous?: boolean;
+  observe_only: boolean;
+}
+
+export function listChannelEvents(
+  projectId: string,
+  decision: string | null = null,
+): Promise<{
+  items: ChannelEvent[];
+  next_offset: number | null;
+  dropped_count: number;
+  observe_only: boolean;
+}> {
+  return request(
+    projectPath(projectId, `/factory/channels/events${query({ decision, limit: PAGE })}`),
+  );
+}
+
+export function getChannelIntake(projectId: string): Promise<ChannelIntake> {
+  return request(projectPath(projectId, "/factory/channels/intake"));
+}
+
+export function putChannelIntake(
+  projectId: string,
+  yaml: string,
+  confirmMultiLive = false,
+): Promise<ChannelIntake> {
+  return send(
+    projectPath(projectId, "/factory/channels/intake"),
+    "PUT",
+    { yaml, confirm_multi_live: confirmMultiLive },
+    true,
+  );
+}
+
+export function rollbackChannelIntake(
+  projectId: string,
+  confirmMultiLive = false,
+): Promise<ChannelIntake> {
+  return send(
+    projectPath(projectId, "/factory/channels/intake/rollback"),
+    "POST",
+    { confirm_multi_live: confirmMultiLive },
+    true,
+  );
+}
+
+export function testChannelIntake(
+  projectId: string,
+  yaml: string,
+): Promise<{
+  tested: number;
+  would_route: number;
+  dropped: number;
+  coalesced: number;
+  changed: number;
+}> {
+  return send(projectPath(projectId, "/factory/channels/intake/test"), "POST", { yaml });
 }
 
 export function getTicketSummary(
