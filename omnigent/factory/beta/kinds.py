@@ -366,7 +366,8 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # Channels index/claim/state documents, keyed by prefixed shapes:
     # q:<due>:<hash> queue, f:<due>:<hash> batch flush, b:<hash> business
-    # claim, a:<hash> attempt state, o:<hash> observe count, m:<hash> marker.
+    # claim, a:<hash> attempt state, o:<hash> observe count, m:<hash> marker,
+    # r:<hash> ticket -> GitLab destination reverse index.
     "channel_index": DocKind(
         code=129,
         cap=60_000,
@@ -377,8 +378,19 @@ DOC_KINDS: dict[str, DocKind] = {
             key_format(literal("a"), HASH),
             key_format(literal("o"), HASH),
             key_format(literal("m"), HASH),
+            key_format(literal("r"), HASH),
         ),
         ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+    ),
+    # One outbound channel reply (draft/approved/sent), keyed by its
+    # idempotency hash; destination is bound server-side, never model-chosen.
+    "channel_outbox": DocKind(
+        code=130,
+        cap=20_000,
+        key=key_format(HASH),
+        ttl_days=90,
         writes_per_second=20,
         burst=100,
     ),

@@ -283,20 +283,53 @@ def set_labels(
     )
 
 
-def create_webhook(binding: dict[str, Any], url: str, secret: str) -> ApiResult:
-    """Create the project webhook in GitLab with the service account token."""
+def create_webhook(
+    binding: dict[str, Any], url: str, secret: str, *, signing: bool = True
+) -> ApiResult:
+    """Create the project webhook in GitLab with the service account token.
+
+    A ``whsec_`` secret goes in ``signing_token`` (Standard Webhooks);
+    anything else, or ``signing=False`` for instances without signing
+    support, goes in the legacy plain ``token`` field.
+    """
+    auth = (
+        {"signing_token": secret}
+        if signing and secret.startswith("whsec_")
+        else {"token": secret}
+    )
     return _call(
         "POST",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
         binding["service_token"],
         json={
             "url": url,
-            "token": secret,
+            **auth,
             "issues_events": True,
             "merge_requests_events": True,
             "pipeline_events": True,
             "note_events": True,
             "enable_ssl_verification": True,
+        },
+    )
+
+
+def create_project_access_token(
+    binding: dict[str, Any], maintainer_token: str, expires_at: str
+) -> ApiResult:
+    """Create a project bot user + token with a maintainer's one-time token.
+
+    The maintainer token is used for this call (and possibly webhook
+    creation) and never stored by the caller.
+    """
+    return _call(
+        "POST",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/access_tokens",
+        maintainer_token,
+        json={
+            "name": "factory-bot",
+            "scopes": ["api"],
+            "access_level": 30,
+            "expires_at": expires_at,
         },
     )
 

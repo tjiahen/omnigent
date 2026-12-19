@@ -10,6 +10,7 @@ import { getApiBasePath } from "@/lib/basePath";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
+  createGitLabBotToken,
   createGitLabWebhook,
   factoryKeys,
   getFactoryOptInSettings,
@@ -346,16 +347,17 @@ function WebhookSetupNotice({
     <div className="flex flex-col gap-2 rounded-md border px-3 py-2 text-sm" role="note">
       <p className="font-medium">Finish setup in GitLab</p>
       <p className="text-muted-foreground">
-        In the GitLab project, open Settings → Webhooks and add a webhook with this URL and secret,
-        ticking the issue, merge request and pipeline triggers. Send a test delivery; the link turns
-        Active when it arrives. The secret is shown only once.
+        In the GitLab project, open Settings → Webhooks and add a webhook with this URL, paste the
+        secret into the Signing token field (Secret token only on GitLab without signing support),
+        ticking the issue, merge request, comment and pipeline triggers. Send a test delivery; the
+        link turns Active when it arrives. The secret is shown only once.
       </p>
       <label className="flex flex-col gap-1">
         <span>Webhook URL</span>
         <Input readOnly value={receiverUrl} onFocus={(event) => event.target.select()} />
       </label>
       <label className="flex flex-col gap-1">
-        <span>Webhook secret</span>
+        <span>Signing token (whsec_…)</span>
         <Input
           readOnly
           value={link.webhook_secret ?? ""}
@@ -528,6 +530,8 @@ function GitLabServiceAccountEditor({
   const queryClient = useQueryClient();
   const [token, setToken] = useState("");
   const [expiry, setExpiry] = useState("");
+  const [maintainerToken, setMaintainerToken] = useState("");
+  const [botNotice, setBotNotice] = useState("");
   const account = link.service_account as NonNullable<GitLabLink["service_account"]>;
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
@@ -546,6 +550,22 @@ function GitLabServiceAccountEditor({
   const remove = useMutation({
     mutationFn: () => removeGitLabServiceAccount(projectId, link.id),
     onSuccess: refresh,
+  });
+  const createBot = useMutation({
+    mutationFn: () =>
+      createGitLabBotToken(projectId, link.id, {
+        maintainer_token: maintainerToken.trim(),
+        ...(expiry ? { expires_at: Math.floor(new Date(expiry).getTime() / 1000) } : {}),
+      }),
+    onSuccess: async (result) => {
+      setMaintainerToken("");
+      setBotNotice(
+        result.webhook_created_by === "failed"
+          ? "Bot token created and saved. Webhook creation failed — use Create webhook in GitLab."
+          : `Bot token created and saved; webhook ${result.webhook_created_by === "existing" ? "already existed" : `created with the ${result.webhook_created_by} token`}. Your maintainer token was not stored.`,
+      );
+      await refresh();
+    },
   });
   const webhook = useMutation({
     mutationFn: () => createGitLabWebhook(projectId, link.id),
@@ -588,11 +608,49 @@ function GitLabServiceAccountEditor({
           />
         </label>
       </div>
-      {(save.isError || remove.isError || webhook.isError) && (
+      {(save.isError || remove.isError || webhook.isError || createBot.isError) && (
         <p role="alert" className="text-destructive">
-          {writeErrorMessage(save.error ?? remove.error ?? webhook.error)}
+          {writeErrorMessage(save.error ?? remove.error ?? webhook.error ?? createBot.error)}
         </p>
       )}
+      {botNotice && (
+        <p role="status" className="text-muted-foreground text-xs">
+          {botNotice}
+        </p>
+      )}
+      <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+        <p className="font-medium">Create bot token for me</p>
+        <p className="text-muted-foreground text-xs">
+          Paste a one-time personal token (api scope, Maintainer on the GitLab project). We create
+          a Developer bot token (expiry above, default one year) and the signing webhook, then
+          discard your token — it is never stored. If your instance disables project access
+          tokens, paste a token above instead.
+        </p>
+        <label className="flex flex-col gap-1">
+          <span>Maintainer token (one-time)</span>
+          <Input
+            type="password"
+            value={maintainerToken}
+            onChange={(event) => setMaintainerToken(event.target.value)}
+            placeholder="glpat-…"
+            maxLength={512}
+            autoComplete="off"
+            aria-label={`Maintainer token for ${name}`}
+          />
+        </label>
+        <div>
+          <Button
+            type="button"
+            size="sm"
+            disabled={maintainerToken.trim() === ""}
+            loading={createBot.isPending}
+            onClick={() => createBot.mutate()}
+            aria-label={`Create bot token for ${name}`}
+          >
+            Create bot token for me
+          </Button>
+        </div>
+      </div>
       {webhook.isSuccess && (
         <p role="status" className="text-muted-foreground text-xs">
           {webhook.data.created

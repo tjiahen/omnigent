@@ -1195,6 +1195,22 @@ export function removeGitLabServiceAccount(projectId: string, linkId: string): P
 }
 
 /** Create the project webhook in GitLab with the service token (owner only). */
+export function createGitLabBotToken(
+  projectId: string,
+  linkId: string,
+  change: { maintainer_token: string; expires_at?: number },
+): Promise<GitLabLink & { webhook_created_by: string }> {
+  return send(
+    projectPath(
+      projectId,
+      `/gitlab/links/${encodeURIComponent(linkId)}/service-account/create-bot`,
+    ),
+    "POST",
+    change,
+    true,
+  );
+}
+
 export function createGitLabWebhook(
   projectId: string,
   linkId: string,
@@ -1249,8 +1265,9 @@ export interface ChannelEvent {
   next_retry_at?: number | null;
   last_error?: string | null;
   escalation?: { cap: number; needs_you: boolean; attempts: unknown[] } | null;
-  config_version: number;
+  config_version: number | null;
   created_at: number;
+  outbox?: ChannelOutboxRow | null;
   event: {
     entity_kind: string;
     entity_number: number | null;
@@ -1259,6 +1276,53 @@ export interface ChannelEvent {
     status: string;
     failed_jobs: string[];
   };
+}
+
+export interface ChannelOutboxRow {
+  id: string;
+  ticket_id: string;
+  binding_id: string;
+  kind: string;
+  entity_number: number;
+  url: string;
+  body: string;
+  original_body: string;
+  edited: boolean;
+  actor_role: string;
+  state: string;
+  mode: string;
+  attempts: number;
+  next_retry_at: number | null;
+  last_error: string | null;
+  approved_by: string | null;
+  note_url: string | null;
+  created_at: number;
+}
+
+export function listChannelOutbox(
+  projectId: string,
+): Promise<{ items: ChannelOutboxRow[]; mode: string }> {
+  return request(projectPath(projectId, "/factory/channels/outbox"));
+}
+
+export function approveChannelOutbox(
+  projectId: string,
+  rowId: string,
+  body?: string,
+): Promise<ChannelOutboxRow> {
+  return send(
+    projectPath(projectId, `/factory/channels/outbox/${rowId}/approve`),
+    "POST",
+    body === undefined ? {} : { body },
+    true,
+  );
+}
+
+export function rejectChannelOutbox(
+  projectId: string,
+  rowId: string,
+): Promise<ChannelOutboxRow> {
+  return send(projectPath(projectId, `/factory/channels/outbox/${rowId}/reject`), "POST", {}, true);
 }
 
 export interface ChannelIntake {

@@ -526,3 +526,166 @@ async def test_outbound_rate_limit_and_webhook_creation(
     limited = gitlab_api.reserve_outbound(store, project, "c" * 32, "d" * 32, "t3")
     assert limited.status == "rate_limited" and limited.retry_after
     assert requests  # token validation and hook calls went through the mock
+
+
+def test_signed_webhook_standard_vector_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standard Webhooks documented vector; tamper/stale/no-fallback fail."""
+    secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+    body = b'{"test": 2432232314}'
+    headers = {
+        "webhook-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+        "webhook-timestamp": "1614265330",
+        "webhook-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+    }
+    monkeypatch.setattr(gitlab_forwarding.time, "time", lambda: 1614265330)
+    assert gitlab_forwarding.verify_delivery(secret, headers, body)
+    # Space-separated list: any candidate may match.
+    listed = {**headers, "webhook-signature": "v1,bogus " + headers["webhook-signature"]}
+    assert gitlab_forwarding.verify_delivery(secret, listed, body)
+    # Tampered body, stale timestamp, wrong id all fail.
+    assert not gitlab_forwarding.verify_delivery(secret, headers, b'{"test": 1}')
+    monkeypatch.setattr(gitlab_forwarding.time, "time", lambda: 1614265330 + 301)
+    assert not gitlab_forwarding.verify_delivery(secret, headers, body)
+    monkeypatch.setattr(gitlab_forwarding.time, "time", lambda: 1614265330)
+    assert not gitlab_forwarding.verify_delivery(
+        secret, {**headers, "webhook-id": "msg_other"}, body
+    )
+    # Signature present: never fall back to the plain token, even if correct.
+    forged = {
+        **headers,
+        "webhook-signature": "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "x-gitlab-token": secret,
+    }
+    assert not gitlab_forwarding.verify_delivery(secret, forged, body)
+    # Legacy plain secret still works without a signature header.
+    assert gitlab_forwarding.verify_delivery("plain-secret", {"x-gitlab-token": "plain-secret"}, body)
+    assert not gitlab_forwarding.verify_delivery("plain-secret", {"x-gitlab-token": "nope"}, body)
+    # Empty secret fails closed, both paths.
+    assert not gitlab_forwarding.verify_delivery("", {"x-gitlab-token": ""}, body)
+    assert not gitlab_forwarding.verify_delivery("", headers, body)
+    # New secrets are whsec_ + base64(32 bytes).
+    import base64
+
+    generated = gitlab_forwarding.new_signing_secret()
+    assert generated.startswith("whsec_")
+    assert len(base64.b64decode(generated.removeprefix("whsec_"))) == 32
+
+
+@pytest.mark.asyncio
+async def test_service_account_validation_and_webhook_signing(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid token is refused unstored; valid stores bot; webhook signs."""
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project, bot_username="wrong-name")).json()
+    assert binding["webhook_secret"].startswith("whsec_")
+
+    state = {"user_status": 401, "hook_status": 201}
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        if path == "/api/v4/user":
+            if state["user_status"] != 200:
+                return httpx.Response(state["user_status"], json={"message": "401"})
+            assert request.headers.get("private-token") == "glpat-test-token"
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path.endswith("/hooks") and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path.endswith("/hooks") and request.method == "POST":
+            return httpx.Response(state["hook_status"], json={"id": 5})
+        return httpx.Response(200, json={})
+
+    requests = _mock_gitlab(monkeypatch, handler)
+    refused = await _set_token(client, project, binding)
+    assert refused.status_code == 400, refused.text
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["service_account"]["configured"] is False
+
+    state["user_status"] = 200
+    saved = await _set_token(client, project, binding)
+    assert saved.status_code == 200, saved.text
+    account = saved.json()["service_account"]
+    assert account["configured"] is True
+    assert account["bot_username"] == "factory-bot"  # from GitLab, not the form
+
+    created = await client.post(f"{_links(project)}/{binding['id']}/webhook")
+    assert created.status_code == 200, created.text
+    hook_posts = [r for r in requests if r.url.path.endswith("/hooks") and r.method == "POST"]
+    import json as _json
+
+    payload = _json.loads(hook_posts[-1].content)
+    assert payload["signing_token"] == binding["webhook_secret"]
+    assert "token" not in payload
+
+    # Instance without signing support: 400 on signing_token, plain retry.
+    state["hook_status"] = 400
+    fallback = await client.post(f"{_links(project)}/{binding['id']}/webhook")
+    assert fallback.status_code == 409  # both attempts refused by this mock
+    hook_posts = [r for r in requests if r.url.path.endswith("/hooks") and r.method == "POST"]
+    last = _json.loads(hook_posts[-1].content)
+    assert last["token"] == binding["webhook_secret"] and "signing_token" not in last
+
+
+@pytest.mark.asyncio
+async def test_create_bot_token_flow_and_fallback(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Maintainer token creates bot + webhook, is never stored; 403 falls back."""
+    import json as _json
+
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    state = {"access_status": 403, "bot_hook_status": 403}
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        token = request.headers.get("private-token")
+        if path.endswith("/access_tokens"):
+            assert token == "glpat-maintainer-secret"
+            if state["access_status"] != 201:
+                return httpx.Response(state["access_status"], json={"message": "403"})
+            payload = _json.loads(request.content)
+            assert payload["name"] == "factory-bot"
+            assert payload["scopes"] == ["api"] and payload["access_level"] == 30
+            assert payload["expires_at"]
+            return httpx.Response(201, json={"id": 7, "token": "glpat-bot-token", "user_id": 99})
+        if path == "/api/v4/user":
+            assert token == "glpat-bot-token"
+            return httpx.Response(200, json={"username": "factory-bot-99"})
+        if path.endswith("/hooks") and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path.endswith("/hooks") and request.method == "POST":
+            if token == "glpat-bot-token":
+                return httpx.Response(state["bot_hook_status"], json={"message": "403"})
+            assert token == "glpat-maintainer-secret"
+            payload = _json.loads(request.content)
+            assert payload["signing_token"] == binding["webhook_secret"]
+            return httpx.Response(201, json={"id": 5})
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    url = f"{_links(project)}/{binding['id']}/service-account/create-bot"
+    refused = await client.post(url, json={"maintainer_token": "glpat-maintainer-secret"})
+    assert refused.status_code == 400, refused.text
+    assert "paste" in refused.text.lower()
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["service_account"]["configured"] is False
+
+    state["access_status"] = 201
+    created = await client.post(url, json={"maintainer_token": "glpat-maintainer-secret"})
+    assert created.status_code == 200, created.text
+    body = created.json()
+    # Bot is Developer: webhook fell back to the maintainer token.
+    assert body["webhook_created_by"] == "maintainer"
+    assert body["service_account"]["bot_username"] == "factory-bot-99"
+    assert "glpat-maintainer-secret" not in created.text
+    assert "glpat-bot-token" not in created.text
+    # Stored doc: bot token sealed, maintainer token nowhere.
+    store = app.state.factory.beta
+    docs = store.list_docs(project, "gitlab_binding", limit=10).items
+    assert docs and docs[0].payload["service_token"] == "glpat-bot-token"
+    assert "glpat-maintainer-secret" not in str(docs[0].payload)

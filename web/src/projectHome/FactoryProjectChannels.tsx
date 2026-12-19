@@ -16,9 +16,12 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  approveChannelOutbox,
   factoryKeys,
   getChannelIntake,
   listChannelEvents,
+  listChannelOutbox,
+  rejectChannelOutbox,
   putChannelIntake,
   rollbackChannelIntake,
   testChannelIntake,
@@ -53,11 +56,18 @@ export function FactoryProjectChannels({
   const [yaml, setYaml] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmSave, setConfirmSave] = useState(false);
+  const [draftBodies, setDraftBodies] = useState<Record<string, string>>({});
 
   const events = useQuery({
     queryKey: [...factoryKeys.channels(projectId), decision],
     queryFn: () => listChannelEvents(projectId, decision === "all" ? null : decision),
     enabled: active,
+  });
+  const outbox = useQuery({
+    queryKey: [...factoryKeys.channels(projectId), "outbox"],
+    queryFn: () => listChannelOutbox(projectId),
+    enabled: active,
+    retry: false,
   });
   const intake = useQuery({
     queryKey: [...factoryKeys.channels(projectId), "intake"],
@@ -92,6 +102,27 @@ export function FactoryProjectChannels({
         `Test vs last ${result.tested}: would route ${result.would_route}, ` +
           `dropped ${result.dropped}, coalesced ${result.coalesced}, changed ${result.changed}.`,
       ),
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+  const approveDraft = useMutation({
+    mutationFn: (row: { id: string; body: string }) =>
+      approveChannelOutbox(projectId, row.id, draftBodies[row.id] ?? row.body),
+    onSuccess: (row) => {
+      setNotice(
+        row.state === "sent"
+          ? `Reply sent to ${row.kind} ${row.entity_number}.`
+          : `Reply ${row.state.replaceAll("_", " ")}${row.last_error ? `: ${row.last_error}` : ""}.`,
+      );
+      invalidate();
+    },
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+  const rejectDraft = useMutation({
+    mutationFn: (rowId: string) => rejectChannelOutbox(projectId, rowId),
+    onSuccess: () => {
+      setNotice("Reply draft rejected.");
+      invalidate();
+    },
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
   const rollback = useMutation({
@@ -131,6 +162,57 @@ export function FactoryProjectChannels({
         </Button>
       </div>
       {notice && !editorOpen && <p className="text-sm">{notice}</p>}
+      {outbox.data && (
+        <section aria-label="Outbound replies" className="flex flex-col gap-2">
+          <h3 className="text-sm font-semibold">
+            Outbound replies · mode {outbox.data.mode}
+          </h3>
+          {outbox.data.items
+            .filter((row) => row.state === "pending_draft")
+            .map((row) => (
+              <div key={row.id} className="flex flex-col gap-2 rounded-md border px-3 py-2">
+                <p className="text-muted-foreground text-xs">
+                  Draft by {row.actor_role} → {row.kind} {row.entity_number}
+                  {row.url ? (
+                    <>
+                      {" · "}
+                      <a className="underline" href={row.url} target="_blank" rel="noreferrer">
+                        open in GitLab
+                      </a>
+                    </>
+                  ) : null}
+                </p>
+                <Textarea
+                  aria-label={`Reply draft for ${row.kind} ${row.entity_number}`}
+                  value={draftBodies[row.id] ?? row.body}
+                  onChange={(event) =>
+                    setDraftBodies((current) => ({ ...current, [row.id]: event.target.value }))
+                  }
+                />
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    onClick={() => approveDraft.mutate(row)}
+                    disabled={approveDraft.isPending}
+                  >
+                    Approve and send
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => rejectDraft.mutate(row.id)}
+                    disabled={rejectDraft.isPending}
+                  >
+                    Reject
+                  </Button>
+                </div>
+              </div>
+            ))}
+          {outbox.data.items.every((row) => row.state !== "pending_draft") && (
+            <p className="text-muted-foreground text-sm">No reply drafts waiting.</p>
+          )}
+        </section>
+      )}
       {events.isPending ? (
         <Spinner />
       ) : events.isError ? (
@@ -161,7 +243,22 @@ export function FactoryProjectChannels({
                   <td className="py-1.5 pr-2">
                     {item.source} · {item.type}
                   </td>
-                  <td className="py-1.5 pr-2">{item.entity_key}</td>
+                  <td className="py-1.5 pr-2">
+                    {item.entity_key}
+                    {item.outbox?.note_url && item.outbox.state === "sent" ? (
+                      <>
+                        {" · "}
+                        <a
+                          className="underline"
+                          href={item.outbox.note_url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          GitLab note
+                        </a>
+                      </>
+                    ) : null}
+                  </td>
                   <td className="py-1.5 pr-2">
                     {item.decision.replaceAll("_", " ")}
                     {item.action ? ` · ${item.action.replaceAll("_", " ")}` : ""}
