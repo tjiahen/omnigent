@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from omnigent.factory.beta import channels, gitlab_forwarding, kinds
+from omnigent.factory.beta import channels, gitlab_api, gitlab_forwarding, kinds
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -89,7 +89,10 @@ def test_cel_matches_banned_and_length_capped() -> None:
     )
     with pytest.raises(ValueError, match="too long"):
         channels.parse_intake_yaml(long_yaml)
-    assert gitlab_forwarding.validate_cel_filter("event.actor.matches('^(a+)+$')")
+    # Numeric-IP SSRF forms are blocked at call time too (unified guard).
+    assert gitlab_api.outbound_blocked("https://2130706433/api")
+    assert gitlab_api.outbound_blocked("https://0x7f000001/api")
+    assert not gitlab_api.outbound_blocked("https://2130706433/api", allow_private=True)
 
 
 @pytest.mark.asyncio
@@ -111,7 +114,6 @@ async def test_intake_test_endpoint_is_manage_level(make: Any, db_uri: str) -> N
 async def test_confidential_note_no_ticket_no_stream_body(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     note = {
@@ -309,7 +311,6 @@ def test_batch_stamp_failure_keeps_stamping_for_reclaim(monkeypatch: pytest.Monk
 
 @pytest.mark.asyncio
 async def test_observe_shadow_and_kill_switch(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -499,7 +500,6 @@ def test_batch_join_callback_replay_is_not_false_success(
 async def test_join_during_flush_retries_into_next_batch(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -598,7 +598,7 @@ def test_ssrf_instance_url_canonicalisation(monkeypatch: pytest.MonkeyPatch) -> 
     assert cleaned("https://GITLAB.Example.COM.:443/") == "https://gitlab.example.com"
     # Name resolving to an internal address is refused.
     monkeypatch.setattr(
-        gitlab_link.socket,
+        gitlab_api.socket,
         "getaddrinfo",
         lambda *a, **k: [(2, 1, 6, "", ("10.1.2.3", 443))],
     )
@@ -624,7 +624,6 @@ def test_env_oauth_app_requires_instance_pin(monkeypatch: pytest.MonkeyPatch) ->
 async def test_synthetic_test_delivery_is_inert(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     base = f"/v1/projects/{project}/factory/channels"
@@ -822,7 +821,6 @@ def test_ssrf_metadata_and_unresolvable_refused(monkeypatch: pytest.MonkeyPatch)
 async def test_missing_project_id_refused_and_multiple_channels_allowed(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     _app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     from tests.server.test_factory_beta_gitlab_link import _deliver
@@ -850,7 +848,6 @@ async def test_missing_project_id_refused_and_multiple_channels_allowed(
 async def test_invalid_stored_yaml_fails_closed_and_repairs(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     base = f"/v1/projects/{project}/factory/channels"

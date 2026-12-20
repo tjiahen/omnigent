@@ -775,3 +775,19 @@ async def auth_client(
     """HTTP client wired to the auth-enabled app."""
     async with _app_client(auth_app, mock_llm, tmp_path) as client:
         yield client
+
+
+@pytest.fixture(autouse=True)
+def _gitlab_secret_cipher() -> Iterator[None]:
+    """GitLab channel secrets fail closed without a credential cipher;
+    server tests run with the fake cipher (real deployments configure
+    KMS/Vault). Fail-closed tests override ``cipher_factory`` themselves."""
+    from omnigent.factory.beta import gitlab_secrets
+    from tests.server.test_credential_store import _FakeCipher
+
+    cipher = _FakeCipher()
+    gitlab_secrets.cipher_factory = lambda: cipher
+    gitlab_secrets._stores.clear()
+    yield
+    gitlab_secrets.cipher_factory = None
+    gitlab_secrets._stores.clear()

@@ -135,10 +135,9 @@ async def test_only_the_owner_changes_links_and_second_claim_conflicts(
     assert linked.status_code == 200, linked.text
     binding = linked.json()
     assert binding["state"] == "starting" and binding["webhook_secret"]
-    assert binding["policy"]["pipeline_failed"] is True
-    assert binding["policy"]["notes"] is False
+    assert "policy" not in binding and "cel_filter" not in binding
 
-    # Readers see sanitized metadata, never the secret or policy.
+    # Readers see sanitized metadata, never the secret.
     listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()["data"]
     assert listed[0]["state"] == "starting"
     assert "webhook_secret" not in listed[0] and "policy" not in listed[0]
@@ -174,7 +173,6 @@ async def test_only_the_owner_changes_links_and_second_claim_conflicts(
 async def test_webhook_pipes_to_lead_and_hard_rules_hold(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -227,7 +225,6 @@ async def test_webhook_pipes_to_lead_and_hard_rules_hold(
 async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     monkeypatch.setattr(
         gitlab_forwarding,
         "deliver_to_lead",
@@ -297,9 +294,6 @@ async def test_lead_not_ready_acks_queues_and_retries(
 ) -> None:
     available = {"lead": False}
     monkeypatch.setattr(
-        gitlab_forwarding, "lead_available", lambda factory, project: available["lead"]
-    )
-    monkeypatch.setattr(
         gitlab_forwarding,
         "deliver_to_lead",
         lambda factory, project, text, stable_id, lead_deliver: (
@@ -328,25 +322,14 @@ async def test_lead_not_ready_acks_queues_and_retries(
     assert stream["items"][0]["decision"] == "routed"
 
 
-async def test_policy_toggles_and_cel_filter(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Policy/CEL still validate; default observe shadows legacy admission."""
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+async def test_default_observe_admits_nothing(make: Any) -> None:
+    """No per-link policy: built-in observe records would-route only."""
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
-    policy_url = f"{_links(project)}/{binding['id']}/policy"
-
-    invalid = await client.patch(policy_url, json={"cel_filter": "event.kind =="})
-    assert invalid.status_code == 400
-    unknown = await client.patch(policy_url, json={"policy": {"everything": True}})
-    assert unknown.status_code == 400
-
-    set_filter = await client.patch(policy_url, json={"cel_filter": '"bug" in event.labels'})
-    assert set_filter.status_code == 200, set_filter.text
     issue = _issue()
     issue["labels"] = [{"title": "factory"}]
     assert (await _deliver(client, project, binding, issue)).json()["status"] == "accepted"
     _drain(app, project)
-    # No saved intake: built-in observe records would-route, creates nothing.
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
     assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
     stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
@@ -387,12 +370,11 @@ async def _set_token(client: Any, project: str, binding: dict[str, Any]) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_service_account_token_sealed_and_enrichment_and_outbound(
+async def test_service_account_token_encrypted_and_enrichment(
     make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
     import httpx
 
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
     assert entity is not None
@@ -486,7 +468,6 @@ async def test_enrichment_failure_and_no_token_degrade(
 ) -> None:
     import httpx
 
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -524,7 +505,6 @@ async def test_rejected_token_surfaces_needs_repair(
 ) -> None:
     import httpx
 
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
 
@@ -572,16 +552,10 @@ async def test_rejected_token_surfaces_needs_repair(
 
 
 @pytest.mark.asyncio
-async def test_outbound_rate_limit_and_webhook_creation(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_webhook_creation(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
 
-    from omnigent.factory.beta import gitlab_api
-
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
-    monkeypatch.setattr(gitlab_api, "PROJECT_HOURLY_LIMIT", 2)
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
 
     def handler(request: Any) -> Any:
@@ -600,18 +574,6 @@ async def test_outbound_rate_limit_and_webhook_creation(
     assert created_hook.status_code == 200, created_hook.text
     assert created_hook.json()["created"] is True
 
-    # Ledger: two reservations pass, the third in the hour is rate limited,
-    # and a repeat of the first returns its stored outcome, not a new slot.
-    store = app.state.factory.beta
-    first = gitlab_api.reserve_outbound(store, project, "a" * 32, "d" * 32, "t1")
-    assert first.status == "reserved"
-    gitlab_api.record_outbound_outcome(store, project, "a" * 32, "posted")
-    assert gitlab_api.reserve_outbound(store, project, "a" * 32, "d" * 32, "t1").status == "posted"
-    assert (
-        gitlab_api.reserve_outbound(store, project, "b" * 32, "d" * 32, "t2").status == "reserved"
-    )
-    limited = gitlab_api.reserve_outbound(store, project, "c" * 32, "d" * 32, "t3")
-    assert limited.status == "rate_limited" and limited.retry_after
     assert requests  # token validation and hook calls went through the mock
 
 
@@ -780,11 +742,14 @@ async def test_create_bot_token_flow_and_fallback(
     assert hook_payloads[0]["url"] == body["webhook_url"]
     assert hook_payloads[0]["url"].endswith(f"/gitlab/webhooks/{binding['id']}")
     assert hook_payloads[0]["issues_events"] and hook_payloads[0]["note_events"]
-    # Stored doc: bot token sealed, maintainer token nowhere — not in the
-    # binding, the list response, or the audit stream.
+    # Stored doc: bot token is a credential-store reference only, and the
+    # maintainer token is nowhere — not in the binding, list, or audit.
     store = app.state.factory.beta
     docs = store.list_docs(project, "gitlab_binding", limit=10).items
-    assert docs and docs[0].payload["service_token"] == "glpat-bot-token"
+    assert docs and docs[0].payload["service_token"] is None
+    assert docs[0].payload["service_token_ref"]["provider"] == "gitlab"
+    assert "glpat-bot-token" not in str(docs[0].payload)
+    assert gitlab_link._binding(store, project, binding["id"])["service_token"] == "glpat-bot-token"
     assert "glpat-maintainer-secret" not in str(docs[0].payload)
     listed = await client.get(_links(project))
     audit = await client.get(f"/v1/projects/{project}/gitlab/audit")
@@ -2037,7 +2002,8 @@ async def test_channel_repair_maintainer_token_recreates_bot_and_webhook(
     )
     store = app.state.factory.beta
     docs = store.list_docs(project, "gitlab_binding", limit=10).items
-    assert all(doc.payload["service_token"] == "glpat-new-bot" for doc in docs)
+    assert all(doc.payload["service_token"] is None for doc in docs)
+    assert "glpat-new-bot" not in str([doc.payload for doc in docs])
     assert "glpat-maintainer-secret" not in str([doc.payload for doc in docs])
     audit = await client.get(f"/v1/projects/{project}/gitlab/audit")
     assert "glpat-maintainer-secret" not in audit.text

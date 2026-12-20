@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
 import { getApiBasePath } from "@/lib/basePath";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -23,26 +22,16 @@ import {
   startGitLabOAuth,
   removeGitLabServiceAccount,
   repairGitLabLink,
-  setGitLabPolicy,
   setGitLabServiceAccount,
   unlinkGitLabProject,
   writeErrorMessage,
   type GitLabLink,
   type GitLabLinkInput,
-  type GitLabPolicy,
 } from "@/lib/factoryApi";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { ApiError } from "@/lib/sessionsApi";
 import { FactoryGitLabOwnerBreadcrumb } from "./FactoryGitLabOwnerBreadcrumb";
 import { useFactoryFeature } from "./useFactoryProject";
-
-const POLICY_TOGGLES: { key: keyof GitLabPolicy; label: string }[] = [
-  { key: "issue_opened", label: "Issue opened" },
-  { key: "mr_lifecycle", label: "Merge request opened, merged or closed" },
-  { key: "mr_updates", label: "Every merge request update" },
-  { key: "pipeline_failed", label: "Pipeline failed (tracked merge requests)" },
-  { key: "notes", label: "Notes and mentions" },
-];
 
 const STATE_LABELS = {
   starting: "Starting",
@@ -467,9 +456,6 @@ function GitLabLinkRow({
           )}
         </div>
       </div>
-      {canManage && link.policy && (
-        <GitLabPolicyEditor projectId={projectId} link={link} name={name} />
-      )}
       {canManage && link.service_account && (
         <GitLabServiceAccountEditor
           projectId={projectId}
@@ -479,80 +465,6 @@ function GitLabLinkRow({
         />
       )}
     </li>
-  );
-}
-
-/** Event toggles and the CEL filter; the server validates and refuses bad CEL. */
-function GitLabPolicyEditor({
-  projectId,
-  link,
-  name,
-}: {
-  projectId: string;
-  link: GitLabLink;
-  name: string;
-}) {
-  const queryClient = useQueryClient();
-  const [policy, setPolicy] = useState<GitLabPolicy>(link.policy as GitLabPolicy);
-  const [celFilter, setCelFilter] = useState(link.cel_filter ?? "");
-  const save = useMutation({
-    mutationFn: () => setGitLabPolicy(projectId, link.id, { policy, cel_filter: celFilter }),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) }),
-  });
-  const dirty =
-    JSON.stringify(policy) !== JSON.stringify(link.policy) || celFilter !== (link.cel_filter ?? "");
-  return (
-    <div className="flex flex-col gap-2 border-t pt-2 text-sm">
-      <p className="font-medium">Events</p>
-      <div className="grid gap-1 sm:grid-cols-2">
-        {POLICY_TOGGLES.map(({ key, label }) => (
-          <label key={key} className="flex items-center gap-2">
-            <Checkbox
-              checked={policy[key]}
-              onCheckedChange={(checked) =>
-                setPolicy((current) => ({ ...current, [key]: checked === true }))
-              }
-              aria-label={`${label} for ${name}`}
-            />
-            <span>{label}</span>
-          </label>
-        ))}
-      </div>
-      <label className="flex flex-col gap-1">
-        <span>CEL filter (optional)</span>
-        <Textarea
-          value={celFilter}
-          onChange={(event) => setCelFilter(event.target.value)}
-          placeholder={'"factory" in event.labels'}
-          maxLength={4096}
-          rows={2}
-          aria-label={`CEL filter for ${name}`}
-        />
-        <span className="text-muted-foreground text-xs">
-          Narrows which events come in, on top of the toggles. Confidential issues and the bot’s own
-          notes are always skipped.
-        </span>
-      </label>
-      {save.isError && (
-        <p role="alert" className="text-destructive">
-          {writeErrorMessage(save.error)}
-        </p>
-      )}
-      <div>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={!dirty}
-          loading={save.isPending}
-          onClick={() => save.mutate()}
-          aria-label={`Save events for ${name}`}
-        >
-          Save events
-        </Button>
-      </div>
-    </div>
   );
 }
 
@@ -629,29 +541,29 @@ function GitLabServiceAccountEditor({
                 account.expires_at
                   ? `, expires ${new Date(account.expires_at * 1000).toLocaleDateString()}`
                   : ""
-              }. Used for enrichment and outbound comments and labels.`
-          : "Optional. A group access or service-user token (api scope) enables enrichment and outbound comments and labels as the bot."}
+              }. Used for enrichment.`
+          : "Optional. A group access or service-user token (api scope) enables enrichment as the bot."}
       </p>
       {pasteVisible && (
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="flex flex-col gap-1">
             <span>{account.configured ? "Rotate token" : "Token"}</span>
-          <Input
-            type="password"
-            value={token}
-            onChange={(event) => setToken(event.target.value)}
-            placeholder="glpat-…"
-            maxLength={512}
-            autoComplete="off"
-            aria-label={`Service account token for ${name}`}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          <span>Expiry (optional)</span>
-          <Input
-            type="date"
-            value={expiry}
-            onChange={(event) => setExpiry(event.target.value)}
+            <Input
+              type="password"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              placeholder="glpat-…"
+              maxLength={512}
+              autoComplete="off"
+              aria-label={`Service account token for ${name}`}
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span>Expiry (optional)</span>
+            <Input
+              type="date"
+              value={expiry}
+              onChange={(event) => setExpiry(event.target.value)}
               aria-label={`Token expiry for ${name}`}
             />
           </label>
@@ -708,33 +620,33 @@ function GitLabServiceAccountEditor({
       {pasteVisible && (
         <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
           <p className="font-medium">Create bot token for me</p>
-        <p className="text-muted-foreground text-xs">
-          Paste a one-time personal token (api scope, Maintainer on the GitLab project). We create a
-          Developer bot token (expiry above, default one year) and the signing webhook, then discard
-          your token — it is never stored. If your instance disables project access tokens, paste a
-          token above instead.
-        </p>
-        <label className="flex flex-col gap-1">
-          <span>Maintainer token (one-time)</span>
-          <Input
-            type="password"
-            value={maintainerToken}
-            onChange={(event) => setMaintainerToken(event.target.value)}
-            placeholder="glpat-…"
-            maxLength={512}
-            autoComplete="off"
-            aria-label={`Maintainer token for ${name}`}
-          />
-        </label>
-        <div>
-          <Button
-            type="button"
-            size="sm"
-            disabled={maintainerToken.trim() === ""}
-            loading={createBot.isPending}
-            onClick={() => createBot.mutate()}
-            aria-label={`Create bot token for ${name}`}
-          >
+          <p className="text-muted-foreground text-xs">
+            Paste a one-time personal token (api scope, Maintainer on the GitLab project). We create
+            a Developer bot token (expiry above, default one year) and the signing webhook, then
+            discard your token — it is never stored. If your instance disables project access
+            tokens, paste a token above instead.
+          </p>
+          <label className="flex flex-col gap-1">
+            <span>Maintainer token (one-time)</span>
+            <Input
+              type="password"
+              value={maintainerToken}
+              onChange={(event) => setMaintainerToken(event.target.value)}
+              placeholder="glpat-…"
+              maxLength={512}
+              autoComplete="off"
+              aria-label={`Maintainer token for ${name}`}
+            />
+          </label>
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={maintainerToken.trim() === ""}
+              loading={createBot.isPending}
+              onClick={() => createBot.mutate()}
+              aria-label={`Create bot token for ${name}`}
+            >
               Create bot token for me
             </Button>
           </div>
@@ -844,14 +756,14 @@ function GitLabOAuthAppPanel({ projectId }: { projectId: string }) {
         <p className="text-muted-foreground text-xs">
           One-click Connect is enabled by your service owner
           {apps.data?.env.instance_url ? ` for ${apps.data.env.instance_url}` : ""}. Factory users
-          just click Connect with GitLab; the project application below is only a fallback for
-          other instances.
+          just click Connect with GitLab; the project application below is only a fallback for other
+          instances.
         </p>
       ) : (
         <p className="text-muted-foreground text-xs">
-          Register an application in GitLab (Admin or group Settings → Applications, scope api)
-          with this redirect URI, then save its credentials here. Maintainers can then Connect
-          with GitLab instead of pasting a token. The secret is stored sealed and never shown back.
+          Register an application in GitLab (Admin or group Settings → Applications, scope api) with
+          this redirect URI, then save its credentials here. Maintainers can then Connect with
+          GitLab instead of pasting a token. The secret is stored sealed and never shown back.
         </p>
       )}
       <label className="flex flex-col gap-1">

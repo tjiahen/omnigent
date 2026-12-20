@@ -21,14 +21,6 @@ const LINK = {
   linked_at: 1797000000,
   last_delivery_at: 1797000100,
   bot_username: "factory-bot",
-  policy: {
-    issue_opened: true,
-    mr_lifecycle: true,
-    mr_updates: false,
-    pipeline_failed: true,
-    notes: false,
-  },
-  cel_filter: null,
   service_account: {
     configured: false,
     bot_username: null,
@@ -44,7 +36,6 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   getFactoryOptInSettings: vi.fn(async () => ({ enabled: true, beta_available: true })),
   listGitLabLinks: vi.fn(async () => ({ data: [LINK], next_cursor: null })),
   linkGitLabProject: vi.fn(async () => ({ ...LINK, state: "starting", webhook_secret: "s3cret" })),
-  setGitLabPolicy: vi.fn(async () => LINK),
   setGitLabServiceAccount: vi.fn(async () => LINK),
   listGitLabOAuthApps: vi.fn(async () => ({
     data: [
@@ -55,7 +46,11 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
       },
     ],
     redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
-    env: { configured: false, instance_url: null, default_instance_url: "https://gitlab.example.com" },
+    env: {
+      configured: false,
+      instance_url: null,
+      default_instance_url: "https://gitlab.example.com",
+    },
     env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
   })),
   setGitLabOAuthApp: vi.fn(async () => ({
@@ -92,12 +87,11 @@ function renderSettings(canManage = true) {
 }
 
 describe("FactoryGitLabLinksSettings", () => {
-  it("shows the linked project, its state and event toggles to the owner", async () => {
+  it("shows the linked project and its state to the owner", async () => {
     renderSettings();
     expect(await screen.findByText("group/project")).toBeInTheDocument();
     expect(screen.getByText("Active")).toBeInTheDocument();
-    expect(screen.getByLabelText("Issue opened for group/project")).toBeChecked();
-    expect(screen.getByLabelText("Every merge request update for group/project")).not.toBeChecked();
+    expect(screen.queryByLabelText("CEL filter for group/project")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Repair group/project" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Unlink group/project" })).toBeInTheDocument();
   });
@@ -131,18 +125,6 @@ describe("FactoryGitLabLinksSettings", () => {
     );
   });
 
-  it("surfaces a CEL validation error from the server", async () => {
-    vi.mocked(factoryApi.setGitLabPolicy).mockRejectedValueOnce(
-      new Error("The CEL filter is not valid: CELParseError"),
-    );
-    renderSettings();
-    fireEvent.change(await screen.findByLabelText("CEL filter for group/project"), {
-      target: { value: "event.kind ==" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save events for group/project" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("CEL filter is not valid");
-  });
-
   it("shows the OAuth app panel, redirect URI and Connect button", async () => {
     renderSettings();
     expect(await screen.findByText("GitLab OAuth application")).toBeInTheDocument();
@@ -164,7 +146,9 @@ describe("FactoryGitLabLinksSettings", () => {
     expect(breadcrumb).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET/)).not.toBeInTheDocument();
     // Paste fallback collapsed behind the toggle in project-app state.
-    expect(screen.queryByLabelText("Service account token for group/project")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Service account token for group/project"),
+    ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Use a token instead" }));
     expect(screen.getByLabelText("Service account token for group/project")).toBeInTheDocument();
   });
@@ -173,7 +157,11 @@ describe("FactoryGitLabLinksSettings", () => {
     vi.mocked(factoryApi.listGitLabOAuthApps).mockResolvedValue({
       data: [],
       redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
-      env: { configured: true, instance_url: "https://gitlab.example.com", default_instance_url: "https://gitlab.example.com" },
+      env: {
+        configured: true,
+        instance_url: "https://gitlab.example.com",
+        default_instance_url: "https://gitlab.example.com",
+      },
       env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
     });
     renderSettings();
@@ -193,7 +181,6 @@ describe("FactoryGitLabLinksSettings", () => {
       data: [
         {
           ...LINK,
-          policy: undefined,
           webhook_path: undefined,
           triggers: undefined,
           service_account: undefined,

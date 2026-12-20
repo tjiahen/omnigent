@@ -732,6 +732,7 @@ class SqlAlchemyBetaFactoryStore:
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
     ) -> None:
+        self.storage_location = storage_location
         self._engine = get_or_create_engine(storage_location)
         prefix = "omnigent.factory.beta.store"
         # Each read returns its connection at once, so a shared read scope can't hold the pool.

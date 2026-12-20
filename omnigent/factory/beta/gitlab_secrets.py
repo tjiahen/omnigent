@@ -1,0 +1,214 @@
+"""GitLab secret material lives in the encrypted credential store.
+
+Beta doc payloads (binding, subgroup, OAuth app/state, identity proof)
+carry only a reference per secret field — ``<field>_ref`` naming the
+credential-store row — never the value. Values are encrypted by the
+deployment's credential cipher (KMS/Vault, see
+``omnigent/stores/credential_store``) bound to the owning user.
+
+Fail closed: with no cipher configured, storing a secret is refused and
+a legacy plaintext secret is never used. Legacy docs written before this
+module are migrated on first read when a cipher is available: the value
+moves into the credential store and the doc is rewritten reference-only.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.stores.credential_store.secret_cipher import SecretCipher, build_secret_cipher
+from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+
+if TYPE_CHECKING:
+    from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+
+PROVIDER = "gitlab"
+
+#: Payload fields that are secret material wherever they appear in a
+#: GitLab beta doc. Everything else in the payload is metadata.
+SECRET_FIELDS = (
+    "secret",
+    "service_token",
+    "oauth_client_secret",
+    "client_secret",
+    "access_token",
+    "code_verifier",
+)
+
+#: Tests replace this with a fake-cipher factory (precedent:
+#: ``gitlab_api.transport_factory``). Production reads deployment config.
+cipher_factory: Callable[[], SecretCipher | None] | None = None
+
+_stores: dict[str, CredentialStore] = {}
+
+
+def _cipher() -> SecretCipher | None:
+    if cipher_factory is not None:
+        return cipher_factory()
+    return build_secret_cipher()
+
+
+def cipher_configured() -> bool:
+    """Whether secret storage is available (health/UI copy, no values)."""
+    try:
+        return _cipher() is not None
+    except ValueError:
+        return False
+
+
+def _unavailable() -> OmnigentError:
+    return OmnigentError(
+        "GitLab secrets need an encrypted credential store: configure "
+        "OMNIGENT_CREDENTIAL_CIPHER (kms or vault) and its key, then retry. "
+        "Nothing was stored.",
+        code=ErrorCode.STORAGE_UNAVAILABLE,
+    )
+
+
+def _credentials(store: SqlAlchemyBetaFactoryStore) -> CredentialStore:
+    cipher = _cipher()
+    if cipher is None:
+        raise _unavailable()
+    location = store.storage_location
+    cached = _stores.get(location)
+    if cached is None or cached._cipher is not cipher:
+        cached = CredentialStore(location, cipher)
+        _stores[location] = cached
+    return cached
+
+
+def _account(scope: str, doc_id: str, field: str) -> str:
+    """Connections-table account id: ``repo:<project>:<binding>:<field>``,
+    ``subgroup:<subgroup>:<field>``, ``proof:<key>:<field>``, …"""
+    return f"{scope}:{doc_id}:{field}"
+
+
+def protect(
+    store: SqlAlchemyBetaFactoryStore,
+    payload: dict[str, Any],
+    *,
+    scope: str,
+    doc_id: str,
+    user_id: str | None,
+) -> dict[str, Any]:
+    """Reference-only copy of *payload*; secret values move to the store.
+
+    A field set to ``None``/``""`` deletes its credential row (unlink,
+    disconnect, rotation to none). Fields absent from a partial payload
+    are untouched. Raises when no cipher is configured and a real value
+    would be stored — never falls back to plaintext in the doc.
+    """
+    result = dict(payload)
+    owner = user_id or "local"
+    for field in SECRET_FIELDS:
+        if field not in result:
+            continue
+        value = result[field]
+        account = _account(scope, doc_id, field)
+        if value:
+            _credentials(store).upsert(
+                owner,
+                PROVIDER,
+                secret={"value": str(value)},
+                metadata={"scope": scope, "doc_id": doc_id, "field": field},
+                account_id=account,
+            )
+            result[field] = None
+            result[f"{field}_ref"] = {
+                "provider": PROVIDER,
+                "account_id": account,
+                "user_id": owner,
+            }
+        else:
+            # Clearing: remove the row if a cipher exists to address it;
+            # with no cipher there is no row this deployment could read.
+            if _cipher() is not None:
+                _credentials(store).delete(owner, PROVIDER, account_id=account)
+            result[field] = None
+            result[f"{field}_ref"] = None
+    return result
+
+
+def resolve(
+    store: SqlAlchemyBetaFactoryStore,
+    payload: dict[str, Any],
+    *,
+    scope: str,
+    doc_id: str,
+    user_id: str | None,
+    migrate_write: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Payload with secret fields decrypted in memory (never persisted).
+
+    Legacy plaintext fields migrate into the credential store and the
+    doc is rewritten reference-only via *migrate_write*; without a
+    cipher they fail closed (refused, not used). A reference whose row
+    is missing/undecryptable resolves to ``None`` plus
+    ``_secret_unavailable`` so callers surface needs-repair instead of
+    acting on a wrong or empty secret.
+    """
+    result = dict(payload)
+    legacy = [field for field in SECRET_FIELDS if result.get(field)]
+    if legacy:
+        if _cipher() is None:
+            raise _unavailable()
+        protected = protect(store, result, scope=scope, doc_id=doc_id, user_id=user_id)
+        if migrate_write is not None:
+            migrate_write(protected)
+        for field in legacy:
+            result[f"{field}_ref"] = protected.get(f"{field}_ref")
+        return result
+    for field in SECRET_FIELDS:
+        ref = result.get(f"{field}_ref")
+        if not isinstance(ref, dict) or not ref.get("account_id"):
+            continue
+        if _cipher() is None:
+            result[field] = None
+            result["_secret_unavailable"] = True
+            continue
+        row = _credentials(store).get(
+            str(ref.get("user_id") or user_id or "local"),
+            PROVIDER,
+            account_id=str(ref["account_id"]),
+            with_secret=True,
+        )
+        value = (row.secret or {}).get("value") if row is not None else None
+        result[field] = value
+        if not value:
+            result["_secret_unavailable"] = True
+    return result
+
+
+def delete_refs(
+    store: SqlAlchemyBetaFactoryStore,
+    payload: dict[str, Any],
+    *,
+    scope: str,
+    doc_id: str,
+    user_id: str | None,
+) -> None:
+    """Delete credential rows for a doc being removed (best effort)."""
+    if _cipher() is None or not any(
+        isinstance(payload.get(f"{field}_ref"), dict) for field in SECRET_FIELDS
+    ):
+        return
+    owner = user_id or "local"
+    for field in SECRET_FIELDS:
+        ref = payload.get(f"{field}_ref")
+        account = (
+            str(ref["account_id"])
+            if isinstance(ref, dict) and ref.get("account_id")
+            else _account(scope, doc_id, field)
+        )
+        ref_owner = str(ref.get("user_id") or owner) if isinstance(ref, dict) else owner
+        _credentials(store).delete(ref_owner, PROVIDER, account_id=account)
+
+
+def env_cipher_hint() -> str:
+    """Non-secret operator hint naming the missing configuration."""
+    if os.environ.get("OMNIGENT_CREDENTIAL_CIPHER"):
+        return "credential cipher key unset"
+    return "OMNIGENT_CREDENTIAL_CIPHER unset"

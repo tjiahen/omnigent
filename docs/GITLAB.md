@@ -173,7 +173,14 @@ client secret is only ever sent to that GitLab; without it the env
 app is ignored (fail closed). Precedence is env app, then a per-project app saved in Connections,
 then token paste. Without the env app the server logs one startup
 warning and the wizard shows a collapsible note for the service owner;
-paste setup keeps working. Channel health and Repair in the Channels
+paste setup keeps working. Stored GitLab secrets (bot tokens, signing
+secrets, group app secrets, identity proofs) live encrypted in the
+connections table (`provider=gitlab`, `secret_enc` via the credential
+cipher); channel documents carry only a reference. Configure
+`OMNIGENT_CREDENTIAL_CIPHER` (`kms` or `vault`) and its key — without a
+cipher, storing a secret is refused (fail closed, nothing plaintext).
+Legacy plaintext documents migrate into the credential store on first
+read. Channel health and Repair in the Channels
 tab check the bot token, webhook triggers/signing and recent
 deliveries, and recreate or fix the webhook idempotently; a dead bot
 token needs a fresh Connect or paste, since minting one needs human
@@ -239,7 +246,7 @@ Admin setup and factory selection are separate:
    secret) remains the fallback. The admin sets the minimum access to select a repo:
    Developer, Maintainer (default), or Owner.
 3. Factory owner opens **Channels → Add repo → Connect GitLab**.
-   The resulting short-lived identity proof (sealed, bound to that
+   The resulting short-lived identity proof (encrypted, bound to that
    user + subgroup, no refresh token stored) lists eligible repos via
    Bearer auth automatically — no maintainer token. Paste maintainer
    token remains the fallback. Channels start in observe mode.

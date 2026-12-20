@@ -658,16 +658,7 @@ export interface SlackLinkInput {
   channel_name?: string;
 }
 
-/** Per-link GitLab event toggles; the server owns the defaults. */
-export interface GitLabPolicy {
-  issue_opened: boolean;
-  mr_lifecycle: boolean;
-  mr_updates: boolean;
-  pipeline_failed: boolean;
-  notes: boolean;
-}
-
-/** One GitLab project link; policy and webhook fields are present only for the owner. */
+/** One GitLab project link; webhook fields are present only for the owner. */
 export interface GitLabLink {
   id: string;
   instance_url: string;
@@ -683,8 +674,6 @@ export interface GitLabLink {
   last_delivery_at: number | null;
   linked_by?: string | null;
   bot_username?: string | null;
-  policy?: GitLabPolicy;
-  cel_filter?: string | null;
   /** Owner only; the token itself is never returned. */
   service_account?: {
     configured: boolean;
@@ -1075,7 +1064,7 @@ export function unlinkSlackChannel(
   });
 }
 
-/** One page of GitLab links; policy and webhook fields are returned only to the owner. */
+/** One page of GitLab links; webhook fields are returned only to the owner. */
 export function listGitLabLinks(
   projectId: string,
   after: string | null = null,
@@ -1094,20 +1083,6 @@ export function repairGitLabLink(projectId: string, linkId: string): Promise<Git
     projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/repair`),
     "POST",
     {},
-    true,
-  );
-}
-
-/** Set a GitLab link's event toggles and CEL filter (owner only); invalid CEL is refused. */
-export function setGitLabPolicy(
-  projectId: string,
-  linkId: string,
-  change: { policy?: Partial<GitLabPolicy>; cel_filter?: string },
-): Promise<GitLabLink> {
-  return send(
-    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/policy`),
-    "PATCH",
-    change,
     true,
   );
 }

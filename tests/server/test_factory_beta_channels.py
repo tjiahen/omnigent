@@ -109,7 +109,6 @@ def test_gate_decisions() -> None:
 
 @pytest.mark.asyncio
 async def test_observe_stream_and_intake_api(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -138,8 +137,7 @@ async def test_observe_stream_and_intake_api(make: Any, monkeypatch: pytest.Monk
     assert saved.json()["version"] == 1
 
     # Bot MR tracks, red pipeline would route; observe creates no extra ticket
-    # beyond the existing forwarding path's tracking ticket, and no Lead wake
-    # is attempted by channels (lead_available is only the old path's gate).
+    # beyond the tracking ticket, and no Lead wake is attempted.
     mr = {
         "object_kind": "merge_request",
         "user": {"username": "factory-bot"},
@@ -239,7 +237,6 @@ def _live_yaml(extra: str = "") -> str:
 async def test_live_lead_cel_false_and_lead_failure(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -322,7 +319,6 @@ async def test_live_lead_cel_false_and_lead_failure(
 async def test_batching_window_max_entities_and_observe(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
 
     def fake_deliver(
@@ -458,7 +454,6 @@ def test_unknown_key_error_names_line() -> None:
 async def test_idempotency_and_defined_away_errors(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -551,7 +546,6 @@ def test_lead_message_carries_external_ref() -> None:
 async def test_ack_fast_pending_then_drain_and_unmapped(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -667,7 +661,6 @@ async def test_enrichment_timeout_still_forwards(
         raise httpx.ConnectTimeout("slow", request=request)
 
     monkeypatch.setattr(gitlab_api, "transport_factory", lambda: httpx.MockTransport(handler))
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -697,7 +690,6 @@ async def test_enrichment_timeout_still_forwards(
 async def test_attempt_cap_escalates_and_success_resets(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,
@@ -761,7 +753,6 @@ async def test_attempt_cap_escalates_and_success_resets(
 
 @pytest.mark.asyncio
 async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     base = f"/v1/projects/{project}/factory/channels"

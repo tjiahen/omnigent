@@ -90,14 +90,12 @@ def test_channel_kinds_reserve_board_headroom(
     """Channel rows stop at 40k of the 50k project cap, leaving board room."""
     channel_kinds = (
         "gitlab_binding",
-        "gitlab_delivery",
         "gitlab_ticket",
         "channel_event",
         "channel_batch",
         "channel_index",
         "gitlab_oauth_app",
         "gitlab_oauth_state",
-        "gitlab_msg",
     )
     assert kinds.PROJECT_DOC_CAP == 50_000
     for name in channel_kinds:

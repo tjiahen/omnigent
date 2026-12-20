@@ -12,7 +12,7 @@ read their audit, or see the webhook secret, because linked projects reach
 agents using the owner's authority. Inbound is a webhook verified by its
 first delivery, which flips the link to active. The owner may also configure
 a service account token (group access or service-user token) for GraphQL
-enrichment and outbound comments/labels; it lives only in the sealed link
+enrichment; it lives only in the encrypted credential store
 payload, is never serialised back, and expiry or rejection surfaces as
 needs-repair.
 """
@@ -28,7 +28,6 @@ import json
 import logging
 import os
 import secrets
-import socket
 import time
 import uuid
 from typing import Any
@@ -39,15 +38,19 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import channel_state, channels, gitlab_api, gitlab_forwarding
+from omnigent.factory.beta import (
+    channel_state,
+    channels,
+    gitlab_api,
+    gitlab_forwarding,
+    gitlab_secrets,
+)
 from omnigent.factory.beta.gitlab_forwarding import (
     AUDIT_STREAM,
-    DEFAULT_POLICY,
     claim_key,
     drain_project,
     handle_delivery,
     record,
-    validate_cel_filter,
     verify_delivery,
 )
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
@@ -138,21 +141,12 @@ class GitLabOAuthAppBody(BaseModel):
 
 
 class GitLabServiceAccountBody(BaseModel):
-    """The service account token to store, sealed, for one link."""
+    """The service account token to store, encrypted, for one link."""
 
     model_config = ConfigDict(extra="forbid")
 
     token: str = Field(min_length=1, max_length=512)
     expires_at: int | None = Field(default=None, gt=0)
-
-
-class GitLabPolicyBody(BaseModel):
-    """Event toggles and the optional CEL filter for one link."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    policy: dict[str, bool] | None = None
-    cel_filter: str | None = Field(default=None, max_length=4096)
 
 
 class _MinAccessBody(BaseModel):
@@ -235,93 +229,6 @@ async def _read_webhook_body(request: Request) -> bytes:
     return bytes(body)
 
 
-_INTERNAL_NETWORKS = tuple(
-    ipaddress.ip_network(cidr)
-    for cidr in (
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-        "::1/128",
-        "fc00::/7",
-        "fe80::/10",
-        "ff00::/8",
-    )
-)
-
-
-def _is_internal_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    mapped = getattr(address, "ipv4_mapped", None)
-    if mapped is not None:
-        address = mapped
-    return any(
-        address in network for network in _INTERNAL_NETWORKS if network.version == address.version
-    )
-
-
-def _numeric_ipv4(host: str) -> ipaddress.IPv4Address | None:
-    """Parse inet_aton-style numeric hosts (2130706433, 0x7f000001, 0177.0.0.1)."""
-    parts = host.split(".")
-    if len(parts) > 4:
-        return None
-    values: list[int] = []
-    for part in parts:
-        if not part:
-            return None
-        try:
-            if part.lower().startswith("0x"):
-                value = int(part, 16)
-            elif len(part) > 1 and part.startswith("0") and part.isdigit():
-                value = int(part, 8)
-            elif part.isdigit():
-                value = int(part, 10)
-            else:
-                return None
-        except ValueError:
-            return None
-        values.append(value)
-    if len(values) == 1:
-        number = values[0]
-        if number > 0xFFFFFFFF:
-            return None
-        return ipaddress.IPv4Address(number)
-    if any(value > 255 for value in values[:-1]):
-        return None
-    last_max = 256 ** (5 - len(values)) - 1
-    if values[-1] > last_max:
-        return None
-    number = values[-1]
-    for index, value in enumerate(values[:-1]):
-        number += value << (8 * (3 - index))
-    return ipaddress.IPv4Address(number)
-
-
-def _host_is_private(host: str) -> bool:
-    """True for localhost variants, internal IPs, and names resolving internal."""
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    numeric = _numeric_ipv4(host)
-    if numeric is not None:
-        return _is_internal_ip(numeric)
-    with contextlib.suppress(ValueError):
-        return _is_internal_ip(ipaddress.ip_address(host))
-    try:
-        answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-    except (OSError, UnicodeError):
-        return True  # Unresolvable: fail closed, never guess public.
-    for answer in answers:
-        sockaddr = answer[4]
-        with contextlib.suppress(ValueError):
-            if _is_internal_ip(ipaddress.ip_address(str(sockaddr[0]))):
-                return True
-    return False
-
-
 def _cleaned(body: GitLabLinkBody) -> str:
     """The canonical instance URL as stored, refusing unsafe targets.
 
@@ -345,7 +252,7 @@ def _cleaned(body: GitLabLinkBody) -> str:
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise _invalid("The instance URL must not carry credentials, a query or a fragment")
     host = parsed.hostname.rstrip(".").lower()
-    numeric = _numeric_ipv4(host)
+    numeric = gitlab_api.numeric_ipv4(host)
     if numeric is not None:
         host = str(numeric)
     else:
@@ -360,7 +267,7 @@ def _cleaned(body: GitLabLinkBody) -> str:
                 ) from None
     if gitlab_api.host_is_metadata(host):
         raise _invalid("That instance URL points at a cloud metadata endpoint")
-    private = host.endswith(".local") or _host_is_private(host)
+    private = gitlab_api.host_is_private(host)
     if private and not body.allow_private_instance:
         raise _invalid(
             "That instance looks private; allow a private instance explicitly to link it"
@@ -411,8 +318,6 @@ def _link_json(binding_id: str, payload: dict[str, Any], *, owner: bool) -> dict
                 "scope": payload.get("bot_scope")
                 or ("subgroup" if payload.get("ingress") == "subgroup" else "repo"),
             },
-            policy={**DEFAULT_POLICY, **(payload.get("policy") or {})},
-            cel_filter=payload.get("cel_filter"),
             unlinked_at=payload.get("unlinked_at"),
             webhook_removed=payload.get("webhook_removed"),
             webhook_removal_reason=payload.get("webhook_removal_reason"),
@@ -571,8 +476,6 @@ def _claim_link(
         "service_token": None,
         "service_token_expires_at": None,
         "token_state": None,
-        "policy": {**DEFAULT_POLICY, **(previous.get("policy") or {})},
-        "cel_filter": previous.get("cel_filter"),
         "linked_by": actor,
         "linked_at": int(time.time()),
         "last_delivery_at": previous.get("last_delivery_at"),
@@ -580,9 +483,12 @@ def _claim_link(
         "webhook_removed": None,
         "webhook_removal_reason": None,
     }
+    stored = gitlab_secrets.protect(
+        store, payload, scope=f"repo:{project_id}", doc_id=binding_id, user_id=actor
+    )
     try:
         claimed = store.put_with_claim(
-            project_id, BINDING_KIND, binding_id, payload, claim_kind=CLAIM_KIND
+            project_id, BINDING_KIND, binding_id, stored, claim_kind=CLAIM_KIND
         )
     except BetaClaimTakenError as error:
         existing = _link_for(store, project_id, key)
@@ -615,7 +521,20 @@ def _raw_binding(
     doc = store.get_doc(project_id, BINDING_KIND, key) if key else None
     if doc is None or doc.payload.get("v") != 1:
         raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
-    return doc.payload
+    return gitlab_secrets.resolve(
+        store,
+        doc.payload,
+        scope=f"repo:{project_id}",
+        doc_id=key,
+        user_id=doc.payload.get("linked_by"),
+        migrate_write=lambda protected: store.update_claim_metadata(
+            project_id,
+            BINDING_KIND,
+            key,
+            {k: v for k, v in protected.items() if k not in ("v", "claim_key")},
+            claim_kind=CLAIM_KIND,
+        ),
+    )
 
 
 def _binding(
@@ -638,6 +557,14 @@ def _update(
     binding_id: str,
     metadata: dict[str, Any],
 ) -> dict[str, Any]:
+    raw = _raw_binding(store, project_id, binding_id)
+    metadata = gitlab_secrets.protect(
+        store,
+        metadata,
+        scope=f"repo:{project_id}",
+        doc_id=binding_id,
+        user_id=raw.get("linked_by"),
+    )
     if not store.update_claim_metadata(
         project_id, BINDING_KIND, binding_id, metadata, claim_kind=CLAIM_KIND
     ):
@@ -663,7 +590,13 @@ def _reclaim_update(
             project_id,
             BINDING_KIND,
             binding_id,
-            {**raw, **metadata},
+            gitlab_secrets.protect(
+                store,
+                {**raw, **metadata},
+                scope=f"repo:{project_id}",
+                doc_id=binding_id,
+                user_id=raw.get("linked_by"),
+            ),
             claim_kind=CLAIM_KIND,
         )
     except BetaClaimTakenError:
@@ -804,7 +737,21 @@ def _consume_oauth_state(
         return None
     if not store.delete_doc(project_id, OAUTH_STATE_KIND, state_key):
         return None
-    return doc.payload
+    resolved = gitlab_secrets.resolve(
+        store,
+        doc.payload,
+        scope=f"oauth-state:{project_id}",
+        doc_id=state_key,
+        user_id=doc.payload.get("user_id"),
+    )
+    gitlab_secrets.delete_refs(
+        store,
+        doc.payload,
+        scope=f"oauth-state:{project_id}",
+        doc_id=state_key,
+        user_id=doc.payload.get("user_id"),
+    )
+    return resolved
 
 
 def _oauth_redirect_uri(base_url: str, project_id: str) -> str:
@@ -815,7 +762,18 @@ def _oauth_app(
     store: SqlAlchemyBetaFactoryStore, project_id: str, instance_url: str
 ) -> dict[str, Any] | None:
     doc = store.get_doc(project_id, OAUTH_APP_KIND, _hash_key(instance_url))
-    return doc.payload if doc is not None and doc.payload.get("v") == 1 else None
+    if doc is None or doc.payload.get("v") != 1:
+        return None
+    return gitlab_secrets.resolve(
+        store,
+        doc.payload,
+        scope=f"oauth-app:{project_id}",
+        doc_id=_hash_key(instance_url),
+        user_id=doc.payload.get("set_by"),
+        migrate_write=lambda protected: store.put_doc(
+            project_id, OAUTH_APP_KIND, _hash_key(instance_url), protected
+        ),
+    )
 
 
 # Deployment-level GitLab OAuth application, set by the service owner so
@@ -928,7 +886,7 @@ async def _create_bot_with_user_token(
     """Mint the bot token + webhook with a one-time maintainer credential.
 
     Shared by the paste route and the OAuth callback. The user credential
-    is used for these calls only and never stored; the bot token is sealed
+    is used for these calls only and never stored; the bot token is encrypted
     as the service account.
     """
     now = int(time.time())
@@ -1629,20 +1587,46 @@ def _subgroup_json(
 
 def _subgroups(store: SqlAlchemyBetaFactoryStore) -> list[tuple[str, dict[str, Any]]]:
     page = store.list_docs(WORKSPACE_SCOPE, SUBGROUP_KIND, limit=PAGE_MAX)
-    return [(doc.key, doc.payload) for doc in page.items if doc.payload.get("v") == 1]
+    return [
+        (_doc.key, _resolve_subgroup(store, _doc.key, _doc.payload))
+        for _doc in page.items
+        if _doc.payload.get("v") == 1
+    ]
+
+
+def _resolve_subgroup(
+    store: SqlAlchemyBetaFactoryStore, subgroup_id: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    return gitlab_secrets.resolve(
+        store,
+        payload,
+        scope="subgroup",
+        doc_id=subgroup_id,
+        user_id=payload.get("connected_by"),
+        migrate_write=lambda protected: store.put_doc(
+            WORKSPACE_SCOPE, SUBGROUP_KIND, subgroup_id, protected
+        ),
+    )
 
 
 def _subgroup(store: SqlAlchemyBetaFactoryStore, subgroup_id: str) -> dict[str, Any]:
     doc = store.get_doc(WORKSPACE_SCOPE, SUBGROUP_KIND, subgroup_id)
     if doc is None or doc.payload.get("v") != 1:
         raise OmnigentError("No such connected GitLab subgroup", code=ErrorCode.NOT_FOUND)
-    return doc.payload
+    return _resolve_subgroup(store, subgroup_id, doc.payload)
 
 
 def _save_subgroup(
     store: SqlAlchemyBetaFactoryStore, subgroup_id: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    store.put_doc(WORKSPACE_SCOPE, SUBGROUP_KIND, subgroup_id, payload)
+    stored = gitlab_secrets.protect(
+        store,
+        payload,
+        scope="subgroup",
+        doc_id=subgroup_id,
+        user_id=payload.get("connected_by"),
+    )
+    store.put_doc(WORKSPACE_SCOPE, SUBGROUP_KIND, subgroup_id, stored)
     return payload
 
 
@@ -2004,7 +1988,16 @@ def _subgroup_proof(
         return None
     if int(doc.payload.get("expires_at") or 0) <= int(time.time()):
         return None
-    return doc.payload
+    return gitlab_secrets.resolve(
+        store,
+        doc.payload,
+        scope="proof",
+        doc_id=_proof_key(user_id, subgroup_id),
+        user_id=user_id,
+        migrate_write=lambda protected: store.put_doc(
+            WORKSPACE_SCOPE, SUBGROUP_PROOF_KIND, _proof_key(user_id, subgroup_id), protected
+        ),
+    )
 
 
 def _subgroup_oauth_app(
@@ -2064,25 +2057,31 @@ def _start_workspace_oauth(
         WORKSPACE_SCOPE,
         WORKSPACE_OAUTH_STATE_KIND,
         _hash_key(state),
-        {
-            "v": 1,
-            "purpose": purpose,
-            "user_id": user_id,
-            "instance_url": instance_url,
-            "allow_private_instance": allow_private,
-            "app_source": app.get("source"),
-            # Group-owned app secret rides only in this sealed, single-use,
-            # 10-minute state (then the sealed subgroup payload); env app
-            # secret is re-read from env and never copied here.
-            "oauth_client_id": app["client_id"] if app.get("source") == "group" else None,
-            "oauth_client_secret": (
-                app["client_secret"] if app.get("source") == "group" else None
-            ),
-            "code_verifier": verifier,
-            "redirect_uri": redirect_uri,
-            "expires_at": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
-            **extra,
-        },
+        gitlab_secrets.protect(
+            store,
+            {
+                "v": 1,
+                "purpose": purpose,
+                "user_id": user_id,
+                "instance_url": instance_url,
+                "allow_private_instance": allow_private,
+                "app_source": app.get("source"),
+                # Group-owned app secret rides only in this single-use state
+                # (credential-store encrypted); env app
+                # secret is re-read from env and never copied here.
+                "oauth_client_id": app["client_id"] if app.get("source") == "group" else None,
+                "oauth_client_secret": (
+                    app["client_secret"] if app.get("source") == "group" else None
+                ),
+                "code_verifier": verifier,
+                "redirect_uri": redirect_uri,
+                "expires_at": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
+                **extra,
+            },
+            scope="workspace-oauth-state",
+            doc_id=_hash_key(state),
+            user_id=user_id,
+        ),
         insert_only=True,
     )
     authorize_url = f"{instance_url}/oauth/authorize?" + urlencode(
@@ -2204,46 +2203,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return await asyncio.to_thread(repair)
 
-    @router.patch(base + "/links/{binding_id}/policy")
-    async def set_gitlab_policy(
-        request: Request,
-        binding_id: str,
-        body: GitLabPolicyBody,
-        caller: BetaCaller = owner,
-    ) -> dict[str, Any]:
-        """Set the link's event toggles and CEL filter; invalid CEL is refused."""
-        if body.policy is not None and set(body.policy) - set(DEFAULT_POLICY):
-            raise _invalid("Unknown event toggle; use " + ", ".join(sorted(DEFAULT_POLICY)))
-        if body.cel_filter:
-            error = validate_cel_filter(body.cel_filter)
-            if error:
-                raise _invalid(error)
-        store = beta(request)
-
-        def change() -> dict[str, Any]:
-            payload = _binding(store, caller.project.id, binding_id)
-            metadata: dict[str, Any] = {}
-            if body.policy is not None:
-                metadata["policy"] = {
-                    **DEFAULT_POLICY,
-                    **(payload.get("policy") or {}),
-                    **body.policy,
-                }
-            if body.cel_filter is not None:
-                metadata["cel_filter"] = body.cel_filter or None
-            if metadata:
-                payload = _update(store, caller.project.id, binding_id, metadata)
-                record(
-                    store,
-                    caller.project.id,
-                    "policy_changed",
-                    actor=caller.user_id,
-                    binding_id=binding_id,
-                )
-            return _link_json(binding_id, payload, owner=True)
-
-        return await asyncio.to_thread(change)
-
     @router.patch(base + "/links/{binding_id}/service-account")
     async def set_gitlab_service_account(
         request: Request,
@@ -2251,7 +2210,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         body: GitLabServiceAccountBody,
         caller: BetaCaller = owner,
     ) -> dict[str, Any]:
-        """Store/rotate the service account token, sealed; never echoed back.
+        """Store/rotate the service account token, encrypted; never echoed back.
 
         The token is validated against GitLab and the bot username is taken
         from GitLab's answer, so loop prevention uses the real identity.
@@ -2493,7 +2452,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def set_gitlab_oauth_app(
         request: Request, body: GitLabOAuthAppBody, caller: BetaCaller = owner
     ) -> dict[str, Any]:
-        """Save GitLab OAuth app credentials for one instance, sealed."""
+        """Save GitLab OAuth app credentials for one instance, encrypted."""
         instance_url = _cleaned(
             GitLabLinkBody(
                 instance_url=body.instance_url,
@@ -2507,14 +2466,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             caller.project.id,
             OAUTH_APP_KIND,
             _hash_key(instance_url),
-            {
-                "v": 1,
-                "instance_url": instance_url,
-                "client_id": body.client_id.strip(),
-                "client_secret": body.client_secret,
-                "set_by": caller.user_id,
-                "set_at": int(time.time()),
-            },
+            gitlab_secrets.protect(
+                store,
+                {
+                    "v": 1,
+                    "instance_url": instance_url,
+                    "client_id": body.client_id.strip(),
+                    "client_secret": body.client_secret,
+                    "set_by": caller.user_id,
+                    "set_at": int(time.time()),
+                },
+                scope=f"oauth-app:{caller.project.id}",
+                doc_id=_hash_key(instance_url),
+                user_id=caller.user_id,
+            ),
         )
         record(
             store,
@@ -2539,11 +2504,21 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """Remove OAuth app credentials for one instance; links keep working."""
         store = beta(request)
+        doc_id = _hash_key(instance_url.rstrip("/"))
+        existing = store.get_doc(caller.project.id, OAUTH_APP_KIND, doc_id)
+        if existing is not None:
+            gitlab_secrets.delete_refs(
+                store,
+                existing.payload,
+                scope=f"oauth-app:{caller.project.id}",
+                doc_id=doc_id,
+                user_id=existing.payload.get("set_by"),
+            )
         removed = await asyncio.to_thread(
             store.delete_doc,
             caller.project.id,
             OAUTH_APP_KIND,
-            _hash_key(instance_url.rstrip("/")),
+            doc_id,
         )
         record(
             store,
@@ -2594,17 +2569,23 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             caller.project.id,
             OAUTH_STATE_KIND,
             _hash_key(state),
-            {
-                "v": 1,
-                "project_id": caller.project.id,
-                "binding_id": binding_id,
-                "app_source": app.get("source"),
-                "instance_url": binding["instance_url"],
-                "user_id": caller.user_id,
-                "code_verifier": verifier,
-                "redirect_uri": redirect_uri,
-                "expires_at": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
-            },
+            gitlab_secrets.protect(
+                store,
+                {
+                    "v": 1,
+                    "project_id": caller.project.id,
+                    "binding_id": binding_id,
+                    "app_source": app.get("source"),
+                    "instance_url": binding["instance_url"],
+                    "user_id": caller.user_id,
+                    "code_verifier": verifier,
+                    "redirect_uri": redirect_uri,
+                    "expires_at": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
+                },
+                scope=f"oauth-state:{caller.project.id}",
+                doc_id=_hash_key(state),
+                user_id=caller.user_id,
+            ),
             insert_only=True,
         )
         authorize_url = f"{binding['instance_url']}/oauth/authorize?" + urlencode(
@@ -2765,12 +2746,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return back("error", "GitLab OAuth state was missing; start Connect again.")
         key = _hash_key(state)
         doc = store.get_doc(WORKSPACE_SCOPE, WORKSPACE_OAUTH_STATE_KIND, key)
-        pending = (
-            doc.payload
-            if doc is not None
-            and store.delete_doc(WORKSPACE_SCOPE, WORKSPACE_OAUTH_STATE_KIND, key)
-            else None
-        )
+        pending = None
+        if doc is not None and store.delete_doc(WORKSPACE_SCOPE, WORKSPACE_OAUTH_STATE_KIND, key):
+            pending = gitlab_secrets.resolve(
+                store,
+                doc.payload,
+                scope="workspace-oauth-state",
+                doc_id=key,
+                user_id=doc.payload.get("user_id"),
+            )
+            gitlab_secrets.delete_refs(
+                store,
+                doc.payload,
+                scope="workspace-oauth-state",
+                doc_id=key,
+                user_id=doc.payload.get("user_id"),
+            )
         if (
             pending is None
             or pending.get("v") != 1
@@ -2848,15 +2839,21 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     WORKSPACE_SCOPE,
                     SUBGROUP_PROOF_KIND,
                     _proof_key(user_id, str(pending["subgroup_id"])),
-                    {
-                        "v": 1,
-                        "subgroup_id": pending["subgroup_id"],
-                        "instance_url": pending["instance_url"],
-                        "username": username,
-                        "access_token": user_token,
-                        "scope": "read_api read_user",
-                        "expires_at": int(time.time()) + min(ttl, 7200),
-                    },
+                    gitlab_secrets.protect(
+                        store,
+                        {
+                            "v": 1,
+                            "subgroup_id": pending["subgroup_id"],
+                            "instance_url": pending["instance_url"],
+                            "username": username,
+                            "access_token": user_token,
+                            "scope": "read_api read_user",
+                            "expires_at": int(time.time()) + min(ttl, 7200),
+                        },
+                        scope="proof",
+                        doc_id=_proof_key(user_id, str(pending["subgroup_id"])),
+                        user_id=user_id,
+                    ),
                 )
                 return back(
                     "ok",
