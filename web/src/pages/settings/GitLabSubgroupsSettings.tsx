@@ -14,6 +14,7 @@ import {
   listGitLabSubgroupsAdmin,
   updateGitLabSubgroup,
   writeErrorMessage,
+  type GitLabSubgroup,
   type GitLabSubgroups,
 } from "@/lib/factoryApi";
 import { getCurrentIsAdmin } from "@/lib/identity";
@@ -32,6 +33,16 @@ export function GitLabSubgroupsSettings() {
   const [allowPrivate, setAllowPrivate] = useState(false);
   const [minAccessLevel, setMinAccessLevel] = useState<30 | 40 | 50>(40);
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<GitLabSubgroup | null>(null);
+  const [editKind, setEditKind] = useState<GitLabInstanceKind>("public");
+  const [editUrl, setEditUrl] = useState("");
+  const [editPrivate, setEditPrivate] = useState(false);
+  const [editPath, setEditPath] = useState("");
+  const [editGroupId, setEditGroupId] = useState("");
+  const [editFloor, setEditFloor] = useState<30 | 40 | 50>(40);
+  const [editToken, setEditToken] = useState("");
+  const [editSecret, setEditSecret] = useState("");
+  const [editExpiry, setEditExpiry] = useState("");
   const isAdmin = getCurrentIsAdmin();
 
   const refresh = async () => {
@@ -57,9 +68,7 @@ export function GitLabSubgroupsSettings() {
       <div className="text-sm">
         <p className="font-medium">GitLab subgroups</p>
         <p className="text-muted-foreground mt-1">
-          Only an Omnigent admin can connect a subgroup. Ask an admin to connect it here; then
-          factory users pick repos at the admin-set access level in Channels. Single-repo fallback
-          still works.
+          Ask an admin to connect the subgroup here. Then pick your repo in Channels.
         </p>
       </div>
     );
@@ -85,14 +94,13 @@ export function GitLabSubgroupsSettings() {
   };
 
   return (
-    <div className="flex flex-col gap-4 text-sm">
+    <div className="flex max-w-2xl flex-col gap-5 text-base [&_label]:font-medium">
       <div>
-        <p className="font-medium">GitLab subgroups (admin)</p>
+        <p className="text-lg font-semibold">GitLab subgroups</p>
         <p className="text-muted-foreground mt-1">
-          Connect each root subgroup once by pasting its service-account token. No GitLab OAuth app
-          is needed for subgroups. Factory installs the signed group webhook for the one subgroup
-          bot, shared by every factory and repo. Factory users then select repos at the minimum
-          access you set. Multiple subgroups are allowed.
+          Connect a subgroup once with its service-account token.
+          <br />
+          Factory users can then pick repos from it.
         </p>
       </div>
       {notice && <p role="status">{notice}</p>}
@@ -108,11 +116,22 @@ export function GitLabSubgroupsSettings() {
                 subgroup.state === "connected" ? "bg-emerald-500" : "bg-amber-500"
               }`}
             />
-            <span className="font-medium">{subgroup.group_path}</span>
+            <span
+              className="font-medium"
+              title={`Connected means GitLab events can reach Factory. ${subgroup.group_path} is the GitLab subgroup path.`}
+            >
+              {subgroup.state === "connected" ? "Connected" : subgroup.state.replace("_", " ")} ·{" "}
+              {subgroup.group_path}
+            </span>
+            <span className="text-muted-foreground w-full text-sm">
+              {subgroup.state === "connected"
+                ? "Connected = GitLab events can reach Factory. "
+                : "Not connected yet. "}
+              {subgroup.group_path} is the GitLab subgroup path.
+            </span>
             <span className="text-muted-foreground">
-              {subgroup.state.replace("_", " ")} · one subgroup bot{" "}
-              {subgroup.bot_username ?? "not named"} · webhook{" "}
-              {subgroup.webhook_configured ? "signed" : "missing"} · select repos:{" "}
+              Bot {subgroup.bot_username ?? "not named"} · Webhook{" "}
+              {subgroup.webhook_configured ? "ready" : "missing"} · Repo access:{" "}
               {subgroup.min_access_label ?? "Maintainer"}+
               {subgroup.expires_at
                 ? ` · token expires ${new Date(subgroup.expires_at * 1000).toLocaleDateString()}`
@@ -120,29 +139,33 @@ export function GitLabSubgroupsSettings() {
             </span>
             {subgroup.detail && <span className="w-full">{subgroup.detail}</span>}
             <span className="flex-1" />
-            <label className="flex items-center gap-1">
-              Minimum access
-              <select
-                aria-label={`Minimum access for ${subgroup.group_path}`}
-                className="border-border bg-background rounded-md border px-2 py-1"
-                value={subgroup.min_access_level ?? 40}
-                disabled={busy}
-                onChange={(event) =>
-                  void run(async () => {
-                    const level = Number(event.target.value) as 30 | 40 | 50;
-                    await updateGitLabSubgroup(subgroup.id, level);
-                    setNotice(
-                      `Factory users now need ${level === 30 ? "Developer" : level === 50 ? "Owner" : "Maintainer"} access to select repos in ${subgroup.group_path}.`,
-                    );
-                    await refresh();
-                  })
-                }
-              >
-                <option value={30}>Developer</option>
-                <option value={40}>Maintainer</option>
-                <option value={50}>Owner</option>
-              </select>
-            </label>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                setEditing(subgroup);
+                setEditKind(gitLabInstanceKindForUrl(subgroup.instance_url));
+                setEditUrl(
+                  gitLabInstanceKindForUrl(subgroup.instance_url) === "self-managed"
+                    ? subgroup.instance_url
+                    : "",
+                );
+                setEditPrivate(Boolean(subgroup.allow_private_instance));
+                setEditPath(subgroup.group_path);
+                setEditGroupId(String(subgroup.group_id));
+                setEditFloor(subgroup.min_access_level ?? 40);
+                setEditToken("");
+                setEditSecret("");
+                setEditExpiry(
+                  subgroup.expires_at
+                    ? new Date(subgroup.expires_at * 1000).toISOString().slice(0, 10)
+                    : "",
+                );
+              }}
+            >
+              Edit connection
+            </Button>
             {subgroup.state !== "disconnected" && (
               <Button
                 size="sm"
@@ -173,7 +196,132 @@ export function GitLabSubgroupsSettings() {
           <li className="text-muted-foreground">No subgroup connected yet.</li>
         )}
       </ul>
-      <div className="grid gap-2 sm:grid-cols-2">
+      {editing && (
+        <div className="border-border flex flex-col gap-3 rounded-lg border p-3">
+          <p className="font-medium">Edit connection · {editing.group_path}</p>
+          <p className="text-muted-foreground">
+            Save checks the subgroup, token and webhook in GitLab.
+            <br />
+            Leave token or secret blank to keep the current value.
+          </p>
+          <GitLabInstancePicker
+            name="edit-subgroup-instance-kind"
+            kind={editKind}
+            onKindChange={setEditKind}
+            selfManagedUrl={editUrl}
+            onSelfManagedUrlChange={setEditUrl}
+            allowPrivate={editPrivate}
+            onAllowPrivateChange={setEditPrivate}
+            urlLabel="Edit subgroup instance URL"
+            privateLabel="Edit allow private GitLab instance"
+          />
+          <div className="flex flex-col gap-4">
+            <label className="flex flex-col gap-1">
+              Subgroup path
+              <Input
+                aria-label="Edit subgroup path"
+                value={editPath}
+                onChange={(e) => setEditPath(e.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              Subgroup ID
+              <Input
+                aria-label="Edit subgroup ID"
+                inputMode="numeric"
+                value={editGroupId}
+                onChange={(e) => setEditGroupId(e.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              Minimum access to select a repo
+              <select
+                aria-label="Edit minimum access"
+                className="border-border bg-background rounded-md border px-2 py-1.5"
+                value={editFloor}
+                onChange={(e) => setEditFloor(Number(e.target.value) as 30 | 40 | 50)}
+              >
+                <option value={30}>Developer</option>
+                <option value={40}>Maintainer</option>
+                <option value={50}>Owner</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1">
+              Rotate service-account token (optional)
+              <Input
+                aria-label="Rotate subgroup service-account token"
+                type="password"
+                value={editToken}
+                onChange={(e) => setEditToken(e.target.value)}
+                placeholder="Leave blank to keep current token"
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              Signing secret (optional)
+              <Input
+                aria-label="Edit subgroup webhook signing secret"
+                type="password"
+                value={editSecret}
+                onChange={(e) => setEditSecret(e.target.value)}
+                placeholder="Leave blank to keep current secret"
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              Token expiry (optional)
+              <Input
+                aria-label="Edit subgroup token expiry"
+                type="date"
+                value={editExpiry}
+                onChange={(e) => setEditExpiry(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              disabled={
+                busy ||
+                !editPath ||
+                !editGroupId ||
+                (editKind === "self-managed" && !editUrl.trim())
+              }
+              onClick={() =>
+                void run(async () => {
+                  const result = await updateGitLabSubgroup(editing.id, {
+                    instance_url: editKind === "public" ? PUBLIC_GITLAB_URL : editUrl.trim(),
+                    group_id: Number(editGroupId),
+                    group_path: editPath.trim(),
+                    min_access_level: editFloor,
+                    allow_private_instance: editKind === "self-managed" && editPrivate,
+                    ...(editToken.trim() ? { token: editToken.trim() } : {}),
+                    ...(editSecret.trim() ? { webhook_secret: editSecret.trim() } : {}),
+                    ...(editExpiry
+                      ? {
+                          expires_at: Math.floor(
+                            new Date(`${editExpiry}T23:59:59`).getTime() / 1000,
+                          ),
+                        }
+                      : { clear_expires_at: true }),
+                  });
+                  setEditing(null);
+                  setNotice(
+                    result.state === "connected"
+                      ? `Connected · ${result.group_path}. Webhook revalidated.`
+                      : (result.detail ?? "Subgroup needs repair."),
+                  );
+                  await refresh();
+                })
+              }
+            >
+              Save connection
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(null)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      <div className="flex flex-col gap-4">
         <label className="flex flex-col gap-1">
           Subgroup path
           <Input
@@ -223,8 +371,8 @@ export function GitLabSubgroupsSettings() {
         urlLabel="Subgroup instance URL"
         privateLabel="Allow private GitLab instance"
       />
-      <div className="flex flex-wrap items-end gap-2">
-        <label className="flex min-w-64 flex-1 flex-col gap-1">
+      <div className="flex flex-col gap-4">
+        <label className="flex flex-col gap-1">
           Service-account token
           <Input
             aria-label="Subgroup service-account token"
@@ -233,7 +381,7 @@ export function GitLabSubgroupsSettings() {
             onChange={(event) => setToken(event.target.value)}
           />
         </label>
-        <label className="flex min-w-64 flex-1 flex-col gap-1">
+        <label className="flex flex-col gap-1">
           Signing secret (optional)
           <Input
             aria-label="Subgroup webhook signing secret"

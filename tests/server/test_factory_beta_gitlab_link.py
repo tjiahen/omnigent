@@ -1545,6 +1545,29 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
     )
     assert ignored.json()["status"] == "ignored_unselected"
 
+    edited = await client.patch(
+        f"/v1/gitlab/subgroups/{subgroup['id']}",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 7,
+            "group_path": "innersource",
+            "min_access_level": 40,
+            "token": "rotated-group-token",
+            "webhook_secret": "whsec_" + "B" * 43 + "=",
+            "expires_at": 4102444800,
+            "allow_private_instance": False,
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["id"] == subgroup["id"] and edited.json()["state"] == "connected"
+    assert edited.json()["min_access_label"] == "Maintainer"
+    assert "rotated-group-token" not in edited.text
+    assert "whsec_" + "B" * 43 + "=" not in edited.text
+    assert group_hook_payloads[-1]["signing_token"] == "whsec_" + "B" * 43 + "="
+    subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    assert subgroup_payload["service_token"] == "rotated-group-token"
+    assert subgroup_payload["service_token_expires_at"] == 4102444800
+
     # Expired subgroup token is needs-repair and picker refuses selection.
     gitlab_link._save_subgroup(
         store,

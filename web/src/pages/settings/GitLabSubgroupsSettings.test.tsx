@@ -56,7 +56,7 @@ describe("GitLabSubgroupsSettings", () => {
       env: { default_instance_url: null },
     } as never);
     render(<GitLabSubgroupsSettings />);
-    expect(await screen.findByText(/No GitLab OAuth app is needed/)).toBeTruthy();
+    expect(await screen.findByText(/Connect a subgroup once/)).toBeTruthy();
     // GitLab.com default: no URL or private-network checkbox.
     expect(screen.getByLabelText("GitLab.com (default)")).toBeChecked();
     expect(screen.queryByLabelText("Subgroup instance URL")).not.toBeTruthy();
@@ -94,10 +94,58 @@ describe("GitLabSubgroupsSettings", () => {
     );
   });
 
+  it("admin edits connection and label explains subgroup path", async () => {
+    vi.mocked(factoryApi.listGitLabSubgroupsAdmin).mockResolvedValue({
+      data: [
+        {
+          id: "subgroup-1",
+          instance_url: "https://gitlab.example.com",
+          group_id: 7,
+          group_path: "innersource",
+          state: "connected",
+          bot_username: "factory-bot",
+          bot_scope: "subgroup",
+          min_access_level: 40,
+          min_access_label: "Maintainer",
+          expires_at: null,
+          last_delivery_at: null,
+          webhook_configured: true,
+          allow_private_instance: true,
+        },
+      ],
+      env: { default_instance_url: null },
+    } as never);
+    render(<GitLabSubgroupsSettings />);
+    expect(await screen.findByText("Connected · innersource")).toBeTruthy();
+    expect(screen.getByText(/innersource is the GitLab subgroup path/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Edit connection" }));
+    expect(screen.getByLabelText("Edit subgroup instance URL")).toHaveValue(
+      "https://gitlab.example.com",
+    );
+    expect(screen.getByLabelText("Edit allow private GitLab instance")).toBeChecked();
+    fireEvent.change(screen.getByLabelText("Rotate subgroup service-account token"), {
+      target: { value: "rotated-token" },
+    });
+    fireEvent.change(screen.getByLabelText("Edit minimum access"), { target: { value: "30" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    expect(await screen.findByText(/Webhook revalidated/)).toBeTruthy();
+    expect(factoryApi.updateGitLabSubgroup).toHaveBeenCalledWith(
+      "subgroup-1",
+      expect.objectContaining({
+        instance_url: "https://gitlab.example.com",
+        group_id: 7,
+        group_path: "innersource",
+        min_access_level: 30,
+        token: "rotated-token",
+        allow_private_instance: true,
+      }),
+    );
+  });
+
   it("non-admin sees breadcrumb, no connect controls", async () => {
     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(false);
     render(<GitLabSubgroupsSettings />);
-    expect(await screen.findByText(/Only an Omnigent admin/)).toBeTruthy();
+    expect(await screen.findByText(/Ask an admin to connect/)).toBeTruthy();
     expect(screen.queryByLabelText("Subgroup service-account token")).not.toBeTruthy();
   });
 });

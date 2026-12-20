@@ -1249,6 +1249,7 @@ export interface GitLabSubgroup {
   expires_at: number | null;
   last_delivery_at: number | null;
   webhook_configured: boolean;
+  allow_private_instance?: boolean;
   detail?: string | null;
 }
 
@@ -1282,16 +1283,20 @@ export function disconnectGitLabSubgroup(id: string): Promise<GitLabSubgroup> {
 
 export function updateGitLabSubgroup(
   id: string,
-  minAccessLevel: 30 | 40 | 50,
+  change: {
+    instance_url: string;
+    group_id: number;
+    group_path: string;
+    min_access_level: 30 | 40 | 50;
+    token?: string;
+    webhook_secret?: string;
+    expires_at?: number;
+    clear_expires_at?: boolean;
+    allow_private_instance?: boolean;
+  },
 ): Promise<GitLabSubgroup> {
-  return send(
-    `/v1/gitlab/subgroups/${encodeURIComponent(id)}`,
-    "PATCH",
-    { min_access_level: minAccessLevel },
-    true,
-  );
+  return send(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, "PATCH", change, true);
 }
-
 
 export function listProjectGitLabSubgroups(projectId: string): Promise<GitLabSubgroups> {
   return request(projectPath(projectId, "/gitlab/subgroups"));

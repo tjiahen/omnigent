@@ -163,17 +163,17 @@ class GitLabSubgroupBody(_MinAccessBody):
 
 
 class GitLabSubgroupUpdateBody(_MinAccessBody):
-    model_config = ConfigDict(extra="forbid")
-    min_access_level: int
+    """Edit one subgroup connection; blank token/secret keep the stored values."""
 
-    @field_validator("min_access_level")
-    @classmethod
-    def _required_access_level(cls, value: int) -> int:
-        if value not in ACCESS_LEVEL_LABELS:
-            raise ValueError(
-                "min_access_level must be 30 (Developer), 40 (Maintainer) or 50 (Owner)"
-            )
-        return value
+    model_config = ConfigDict(extra="forbid")
+    instance_url: str | None = Field(default=None, max_length=300)
+    group_id: int | None = Field(default=None, gt=0)
+    group_path: str | None = Field(default=None, min_length=1, max_length=300)
+    token: str | None = Field(default=None, min_length=1, max_length=512)
+    webhook_secret: str | None = Field(default=None, max_length=512)
+    expires_at: int | None = Field(default=None, gt=0)
+    clear_expires_at: bool = False
+    allow_private_instance: bool | None = None
 
 
 class GitLabMaintainerReposBody(BaseModel):
@@ -1293,6 +1293,7 @@ def _subgroup_json(
             connected_at=payload.get("connected_at"),
             detail=payload.get("detail"),
             webhook_path=f"/v1/gitlab/subgroups/{subgroup_id}/webhooks",
+            allow_private_instance=bool(payload.get("allow_private_instance")),
         )
     return result
 
@@ -1483,6 +1484,8 @@ async def _connect_subgroup_paste(
     *,
     actor: str | None,
     base_url: str,
+    subgroup_id_override: str | None = None,
+    existing_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     instance_url = _cleaned(
         GitLabLinkBody(
@@ -1532,10 +1535,11 @@ async def _connect_subgroup_paste(
     username = who.data.get("username") if isinstance(who.data, dict) else None
     if not username:
         raise _invalid("GitLab could not identify that subgroup service account")
-    subgroup_id = _subgroup_id(instance_url, body.group_id)
-    existing = None
-    with contextlib.suppress(OmnigentError):
-        existing = _subgroup(store, subgroup_id)
+    subgroup_id = subgroup_id_override or _subgroup_id(instance_url, body.group_id)
+    existing = existing_override
+    if existing is None:
+        with contextlib.suppress(OmnigentError):
+            existing = _subgroup(store, subgroup_id)
     payload = {
         "v": 1,
         "instance_url": instance_url,
@@ -2350,12 +2354,61 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def update_gitlab_subgroup(
         request: Request, subgroup_id: str, body: GitLabSubgroupUpdateBody
     ) -> dict[str, Any]:
-        """Admin-only subgroup policy; factory users cannot lower the floor."""
-        _require_admin(request, gate.auth_provider)
+        """Admin-only edit; connection fields revalidate group, token and webhook."""
+        actor = _require_admin(request, gate.auth_provider)
         store = beta(request)
-        payload = {**_subgroup(store, subgroup_id), "min_access_level": body.min_access_level}
-        await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
-        return _subgroup_json(subgroup_id, payload, admin=True)
+        existing = _subgroup(store, subgroup_id)
+        connection_fields = {
+            "instance_url",
+            "group_id",
+            "group_path",
+            "token",
+            "webhook_secret",
+            "expires_at",
+            "clear_expires_at",
+            "allow_private_instance",
+        }
+        if not (body.model_fields_set & connection_fields):
+            if body.min_access_level is None:
+                raise _invalid("Nothing to update")
+            payload = {**existing, "min_access_level": body.min_access_level}
+            await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
+            return _subgroup_json(subgroup_id, payload, admin=True)
+        token = body.token or existing.get("service_token")
+        if not token:
+            raise _invalid("Paste a service-account token to reconnect this subgroup")
+        expires_at = (
+            None
+            if body.clear_expires_at
+            else (
+                body.expires_at
+                if "expires_at" in body.model_fields_set
+                else existing.get("service_token_expires_at")
+            )
+        )
+        # Keep the subgroup id stable so selected repo channels and the
+        # receiver URL survive an instance/group edit.
+        return await _connect_subgroup_paste(
+            store,
+            GitLabSubgroupBody(
+                instance_url=body.instance_url or existing["instance_url"],
+                group_id=body.group_id or existing["group_id"],
+                group_path=body.group_path or existing["group_path"],
+                token=token,
+                webhook_secret=body.webhook_secret,
+                expires_at=expires_at,
+                allow_private_instance=(
+                    body.allow_private_instance
+                    if body.allow_private_instance is not None
+                    else bool(existing.get("allow_private_instance"))
+                ),
+                min_access_level=body.min_access_level,
+            ),
+            actor=actor,
+            base_url=str(request.base_url),
+            subgroup_id_override=subgroup_id,
+            existing_override=existing,
+        )
 
     @router.get(base + "/subgroups")
     async def list_gitlab_subgroups_for_project(
