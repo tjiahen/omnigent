@@ -14,6 +14,7 @@ import ipaddress
 import logging
 import socket
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -27,6 +28,8 @@ _logger = logging.getLogger(__name__)
 TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
 #: Tests replace this with a factory returning an ``httpx.MockTransport``.
 transport_factory: Any = None
+#: Tests replace this to stub DNS. Production uses ``socket.getaddrinfo``.
+resolve_host: Callable[[str], list[str]] | None = None
 
 
 def _client() -> httpx.Client:
@@ -100,8 +103,25 @@ def _is_internal(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     )
 
 
+def _unwrap_mapped(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped if mapped is not None else address
+
+
 def _resolved_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address] | None:
     """Resolved addresses, or None when the name does not resolve (fail closed)."""
+    if resolve_host is not None:
+        try:
+            answers = resolve_host(host)
+        except ValueError:
+            return None
+        found = []
+        for raw in answers:
+            with contextlib.suppress(ValueError):
+                found.append(_unwrap_mapped(ipaddress.ip_address(raw)))
+        return found or None
     try:
         answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
     except (OSError, UnicodeError):
@@ -109,7 +129,7 @@ def _resolved_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Addre
     found = []
     for answer in answers:
         with contextlib.suppress(ValueError):
-            found.append(ipaddress.ip_address(str(answer[4][0])))
+            found.append(_unwrap_mapped(ipaddress.ip_address(str(answer[4][0]))))
     return found or None
 
 
@@ -182,6 +202,20 @@ def host_is_metadata(host: str) -> bool:
         address in _METADATA_IPS or getattr(address, "ipv4_mapped", None) in _METADATA_IPS
         for address in resolved
     )
+
+
+def assert_safe_instance_url(instance_url: str, *, allow_private: bool = False) -> None:
+    """Refuse a GitLab URL whose host is metadata, private, or unresolvable.
+
+    :raises ValueError: When the host is missing, unresolvable, or unsafe.
+    """
+    host = (urlparse(instance_url).hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError("The GitLab instance URL has no host")
+    if host_is_metadata(host):
+        raise ValueError("That GitLab host is a metadata endpoint")
+    if outbound_blocked(instance_url, allow_private=allow_private):
+        raise ValueError("That GitLab host resolves to a private address")
 
 
 def outbound_blocked(url: str, *, allow_private: bool = False) -> bool:

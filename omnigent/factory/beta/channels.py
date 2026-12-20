@@ -452,11 +452,8 @@ def budget_wakes_per_day(project: Any) -> int | None:
     """Hard daily Lead-wake cap from intake YAML, or None when unset."""
     try:
         text, _, _ = current_config(project)
-    except ValueError:
-        return None
-    try:
         document = yaml.safe_load(text) or {}
-    except yaml.YAMLError:
+    except (ValueError, yaml.YAMLError):
         return None
     budget = document.get("budget") if isinstance(document, dict) else None
     wakes = budget.get("wakes_per_day") if isinstance(budget, dict) else None
@@ -1143,6 +1140,7 @@ def decide_and_record(
     try:
         _, version, rules = current_config(project)
     except ValueError:
+        _logger.warning("Stored channel intake YAML is invalid; dropping the event")
         version, rules = 0, {}
         context = cel_context(event, is_bot=False)
         fields = {
@@ -2017,9 +2015,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 new_rules = parse_intake_yaml(previous)
             except ValueError as error:
                 raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
+            prior_valid = True
             try:
-                _, version, old_rules = current_config(caller.project)
+                current_text, version, old_rules = current_config(caller.project)
             except ValueError:
+                prior_valid = False
+                current_text = ""
                 version = int(setting.get("version") or 0)
                 old_rules = {}
             newly_live = [
@@ -2048,7 +2049,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "version": version + 1,
                 "updated_by": caller.user_id,
                 "updated_at": int(time.time()),
-                "previous_yaml": setting.get("yaml"),
+                "previous_yaml": current_text if prior_valid else None,
             }
             request.app.state.factory.settings.update(
                 caller.project.id,

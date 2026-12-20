@@ -19,7 +19,14 @@ from tests.server.test_factory_beta_gitlab_link import (
     _issue,
     _link,
     _pipeline,
+    _resolve_test_host,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
+
 
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
 

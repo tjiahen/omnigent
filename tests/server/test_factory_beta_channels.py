@@ -8,9 +8,21 @@ from typing import Any
 
 import pytest
 
-from omnigent.factory.beta import channels, gitlab_forwarding
+from omnigent.factory.beta import channels, gitlab_api, gitlab_forwarding
 from tests.server.test_factory_beta import make as make
-from tests.server.test_factory_beta_gitlab_link import _deliver, _drain, _issue, _link, _pipeline
+from tests.server.test_factory_beta_gitlab_link import (
+    _deliver,
+    _drain,
+    _issue,
+    _link,
+    _pipeline,
+    _resolve_test_host,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
 
 
 @pytest.fixture(autouse=True)
@@ -782,6 +794,150 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
     assert warned.status_code == 409 and "observe decisions: 0" in warned.text
     ok = await client.put(base + "/intake", json={"yaml": issue_live, "confirm_multi_live": True})
     assert ok.status_code == 200
+
+
+
+@pytest.mark.asyncio
+async def test_observe_default_has_zero_side_effects(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    requests: list[Any] = []
+
+    def handler(request: Any) -> Any:
+        requests.append(request)
+        raise AssertionError("observe must not call GitLab")
+
+    import httpx
+
+    monkeypatch.setattr(gitlab_api, "transport_factory", lambda: httpx.MockTransport(handler))
+    issue = _issue(7)
+    issue["labels"] = [{"title": "factory"}]
+    await _deliver(client, project, binding, issue)
+    await _deliver(client, project, binding, _pipeline(9))
+    _drain(app, project)
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert items == []
+    assert forwards == []
+    assert requests == []
+    stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
+    decisions = {(item["type"], item["decision"], item["reason"]) for item in stream["items"]}
+    assert ("issue_opened", "would_route", "mode_observe") in decisions
+    # Untracked pipeline is recorded and dropped by the default when: clause.
+    assert any(item["type"] == "pipeline_failed" for item in stream["items"])
+    page = app.state.factory.beta.list_docs(project, channels.EVENT_KIND, limit=20)
+    observe_rows = [doc.payload for doc in page.items if doc.payload.get("mode") == "observe"]
+    assert observe_rows and all(row.get("suppress_legacy") is True for row in observe_rows)
+    _drain(app, project)
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert items == []
+    assert forwards == []
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_corrupt_stored_yaml_can_be_repaired(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    base = f"/v1/projects/{project}/factory/channels"
+    saved = await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
+    assert saved.status_code == 200, saved.text
+    real_parse = channels.parse_intake_yaml
+
+    def accept_corrupt(text: str) -> dict[str, channels.Rule]:
+        if text.startswith("version: 2"):
+            return {}
+        return real_parse(text)
+
+    monkeypatch.setattr(channels, "parse_intake_yaml", accept_corrupt)
+    corrupt = await client.put(base + "/intake", json={"yaml": "version: 2\nintake: {}\n"})
+    assert corrupt.status_code == 200, corrupt.text
+    monkeypatch.setattr(channels, "parse_intake_yaml", real_parse)
+    loaded = await client.get(base + "/intake")
+    assert loaded.status_code == 400
+    stored = app.state.factory.project(project)
+    assert channels.budget_wakes_per_day(stored) is None
+    repaired = await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
+    assert repaired.status_code == 200, repaired.text
+    current = await client.get(base + "/intake")
+    assert current.json()["yaml"] == channels.DEFAULT_YAML
+    assert current.json()["has_previous"] is False
+
+
+@pytest.mark.asyncio
+async def test_confidential_pipeline_merge_request_is_skipped(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/factory/channels"
+    await client.put(base + "/intake", json={"yaml": _live_yaml(), "confirm_multi_live": True})
+    await _deliver(client, project, binding, _bot_mr(9))
+    _drain(app, project)
+    payload = _pipeline(9)
+    payload["merge_request"]["confidential"] = True
+    payload["merge_request"]["title"] = "Secret fix"
+    await _deliver(client, project, binding, payload)
+    _drain(app, project)
+    assert forwards == []
+    stream = (await client.get(base + "/events")).json()
+    row = next(item for item in stream["items"] if item["type"] == "pipeline_failed")
+    assert row["reason"] == "confidential"
+    assert row["event"]["title"] == ""
+
+
+def test_standard_webhooks_signature_verification() -> None:
+    import base64
+    import hashlib
+    import hmac
+    import time
+
+    secret = "whsec_" + base64.b64encode(b"k" * 32).decode()
+    body = b'{"object_kind":"issue"}'
+    message_id = "msg_1"
+    timestamp = str(int(time.time()))
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    digest = hmac.new(key, f"{message_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
+    signature = "v1," + base64.b64encode(digest).decode()
+    headers = {
+        "webhook-signature": signature,
+        "webhook-id": message_id,
+        "webhook-timestamp": timestamp,
+    }
+    assert gitlab_forwarding.verify_delivery(secret, headers, body) is True
+    other = "v1," + base64.b64encode(b"0" * 32).decode()
+    headers_multi = {**headers, "webhook-signature": f"{other} {signature}"}
+    assert gitlab_forwarding.verify_delivery(secret, headers_multi, body) is True
+    assert gitlab_forwarding.verify_delivery(secret, headers, b'{"tampered":true}') is False
+    expired = {**headers, "webhook-timestamp": str(int(time.time()) - 400)}
+    expired_digest = hmac.new(
+        key, f"{message_id}.{expired['webhook-timestamp']}.".encode() + body, hashlib.sha256
+    ).digest()
+    expired["webhook-signature"] = "v1," + base64.b64encode(expired_digest).decode()
+    assert gitlab_forwarding.verify_delivery(secret, expired, body) is False
+    assert gitlab_forwarding.verify_delivery("s3cret", {"x-gitlab-token": "s3cret"}, body) is True
+    assert gitlab_forwarding.verify_delivery("s3cret", {"X-Gitlab-Token": "s3cret"}, body) is True
+    assert gitlab_forwarding.verify_delivery("s3cret", {"x-gitlab-token": "nope!!"}, body) is False
 
 
 def test_yaml_rejects_unknown_alias_duplicate_and_matches_tab() -> None:

@@ -66,6 +66,12 @@ def new_signing_secret() -> str:
     return "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
 
 
+def _signatures_match(expected: str, candidate: str) -> bool:
+    if len(expected) != len(candidate):
+        return False
+    return hmac.compare_digest(expected, candidate)
+
+
 def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
     """Whether a delivery proves it came from GitLab with the link's secret.
 
@@ -99,9 +105,11 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
         expected = (
             "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
         )
-        return any(hmac.compare_digest(expected, candidate) for candidate in signature.split())
-    token = headers.get("x-gitlab-token") or headers.get("X-Gitlab-Token")
-    return bool(token) and hmac.compare_digest(secret, token)
+        return any(_signatures_match(expected, candidate) for candidate in signature.split())
+    token = headers.get("x-gitlab-token") or headers.get("X-Gitlab-Token") or ""
+    if not token or len(token) != len(secret):
+        return False
+    return hmac.compare_digest(secret, token)
 
 
 _ACTION_MAP = {
@@ -174,7 +182,11 @@ def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
         "draft": _flag(attrs.get("draft")) or _flag(attrs.get("work_in_progress")),
         "actor": _text(user.get("username")),
         "tracked": False,
-        "confidential": _flag(attrs.get("confidential")),
+        "confidential": (
+            _flag(attrs.get("confidential"))
+            or _flag(_mapping(payload.get("merge_request")).get("confidential"))
+            or _flag(_mapping(payload.get("issue")).get("confidential"))
+        ),
         "entity_number": _number(attrs.get("iid")),
         "title": _text(attrs.get("title")),
         "body": _text(attrs.get("description")) or _text(attrs.get("note")),
@@ -684,6 +696,16 @@ def _channels_stage(
             store, project.id, claim["key"], channels_done=True, legacy_done=True
         )
         return True
+    # Invalid stored YAML fails closed, including tracking-only mapping writes.
+    if payload.get("reason") == "invalid_config":
+        channels.update_event(
+            store,
+            project.id,
+            claim["key"],
+            channels_done=True,
+            suppress_legacy=True,
+        )
+        return True
     if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
         # Intake is authoritative from link time: observe / dropped /
         # coalesced act on nothing. Tracking-only bot MR opens still
@@ -867,6 +889,10 @@ def _track_bot_mr(
     mapped = _mapped_ticket(store, project.id, binding, event)
     key = _ticket_key(binding, "merge_request", event["entity_number"])
     if mapped is not None:
+        # A later bot open still has to notice a revoked service token.
+        _enrichment, token_rejected = gitlab_api.enrich(binding, event)
+        if token_rejected:
+            _mark_token_needs_repair(store, project.id, binding_id)
         updated = store.update_doc(
             project.id,
             TICKET_KIND,

@@ -272,6 +272,14 @@ def _cleaned(body: GitLabLinkBody) -> str:
         raise _invalid(
             "That instance looks private; allow a private instance explicitly to link it"
         )
+    try:
+        safe_host = f"[{host}]" if ":" in host else host
+        gitlab_api.assert_safe_instance_url(
+            f"{parsed.scheme}://{safe_host}",
+            allow_private=body.allow_private_instance,
+        )
+    except ValueError as error:
+        raise _invalid(str(error)) from error
     if parsed.scheme != "https" and not private:
         raise _invalid("The instance URL must use https")
     netloc = f"[{host}]" if ":" in host else host
