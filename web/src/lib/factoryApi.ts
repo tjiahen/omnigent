@@ -1274,7 +1274,6 @@ export function listGitLabSubgroupsAdmin(): Promise<GitLabSubgroups> {
 
 export function connectGitLabSubgroup(change: {
   instance_url: string;
-  group_id: number;
   group_path: string;
   min_access_level?: 30 | 40 | 50;
   token: string;
@@ -1287,7 +1286,6 @@ export function connectGitLabSubgroup(change: {
 
 export function startGitLabSubgroupOAuth(change: {
   instance_url: string;
-  group_id: number;
   group_path: string;
   min_access_level?: 30 | 40 | 50;
   allow_private_instance?: boolean;
@@ -1320,7 +1318,6 @@ export function updateGitLabSubgroup(
   id: string,
   change: {
     instance_url: string;
-    group_id: number;
     group_path: string;
     min_access_level: 30 | 40 | 50;
     token?: string;

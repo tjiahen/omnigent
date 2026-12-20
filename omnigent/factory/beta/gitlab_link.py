@@ -156,7 +156,7 @@ class _MinAccessBody(BaseModel):
 class GitLabSubgroupBody(_MinAccessBody):
     model_config = ConfigDict(extra="forbid")
     instance_url: str = Field(max_length=300)
-    group_id: int = Field(gt=0)
+    group_id: int | None = Field(default=None, gt=0)  # legacy; derived from path
     group_path: str = Field(min_length=1, max_length=300)
     token: str = Field(min_length=1, max_length=512)
     webhook_secret: str | None = Field(default=None, max_length=500)
@@ -183,7 +183,7 @@ class GitLabSubgroupOAuthStartBody(_MinAccessBody):
 
     model_config = ConfigDict(extra="forbid")
     instance_url: str = Field(max_length=300)
-    group_id: int = Field(gt=0)
+    group_id: int | None = Field(default=None, gt=0)  # legacy; derived from path
     group_path: str = Field(min_length=1, max_length=300)
     allow_private_instance: bool = False
     oauth_client_id: str | None = Field(default=None, max_length=300)
@@ -1534,10 +1534,11 @@ async def _connect_subgroup_paste(
             raise _invalid("That webhook signing secret is not valid whsec_ base64") from None
         if len(key) < 16:
             raise _invalid("That webhook signing secret is too short")
+    requested_path = body.group_path.strip().strip("/")
     group = await asyncio.to_thread(
         gitlab_api.get_group,
         instance_url,
-        body.group_id,
+        requested_path,
         body.token,
         allow_private=body.allow_private_instance,
     )
@@ -1545,9 +1546,10 @@ async def _connect_subgroup_paste(
         raise _invalid("GitLab refused that subgroup token; check Owner access and scopes")
     if not group.ok or not isinstance(group.data, dict):
         raise OmnigentError("GitLab could not verify the subgroup; retry", code=ErrorCode.CONFLICT)
-    if group.data.get("id") != body.group_id or not group.data.get("full_path"):
-        raise _invalid("GitLab returned a different subgroup; check the group id")
-    group_path = str(group.data["full_path"]).strip().strip("/")
+    group_id = group.data.get("id")
+    group_path = str(group.data.get("full_path") or "").strip().strip("/")
+    if type(group_id) is not int or group_id <= 0 or group_path.lower() != requested_path.lower():
+        raise _invalid("GitLab returned a different subgroup; check the subgroup path")
     who = await asyncio.to_thread(
         gitlab_api.validate_token,
         instance_url,
@@ -1559,7 +1561,7 @@ async def _connect_subgroup_paste(
     username = who.data.get("username") if isinstance(who.data, dict) else None
     if not username:
         raise _invalid("GitLab could not identify that subgroup service account")
-    subgroup_id = subgroup_id_override or _subgroup_id(instance_url, body.group_id)
+    subgroup_id = subgroup_id_override or _subgroup_id(instance_url, group_id)
     existing = existing_override
     if existing is None:
         with contextlib.suppress(OmnigentError):
@@ -1568,7 +1570,7 @@ async def _connect_subgroup_paste(
         "v": 1,
         "instance_url": instance_url,
         "allow_private_instance": body.allow_private_instance,
-        "group_id": body.group_id,
+        "group_id": group_id,
         "group_path": group_path,
         "secret": webhook_secret
         or (existing or {}).get("secret")
@@ -2524,19 +2526,26 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "your repos load automatically.",
                 )
             # Admin subgroup connect: Owner consent mints bot + webhook.
+            requested_path = str(pending.get("group_path") or "").strip().strip("/")
             group = await asyncio.to_thread(
                 gitlab_api.get_group,
                 pending["instance_url"],
-                int(pending["group_id"]),
+                requested_path,
                 user_token,
                 bearer=True,
                 allow_private=allow_private,
             )
+            group_id = group.data.get("id") if isinstance(group.data, dict) else None
+            group_path = (
+                str(group.data.get("full_path") or "").strip().strip("/")
+                if isinstance(group.data, dict)
+                else ""
+            )
             if (
                 not group.ok
-                or not isinstance(group.data, dict)
-                or group.data.get("id") != pending["group_id"]
-                or not group.data.get("full_path")
+                or type(group_id) is not int
+                or group_id <= 0
+                or group_path.lower() != requested_path.lower()
             ):
                 return back(
                     "error",
@@ -2550,7 +2559,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             created = await asyncio.to_thread(
                 gitlab_api.create_group_access_token,
                 pending["instance_url"],
-                int(pending["group_id"]),
+                group_id,
                 user_token,
                 expiry_date,
                 allow_private=allow_private,
@@ -2576,7 +2585,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "GitLab created a bot token but it did not validate; "
                     "paste a service-account token instead.",
                 )
-            subgroup_id = _subgroup_id(pending["instance_url"], int(pending["group_id"]))
+            subgroup_id = _subgroup_id(pending["instance_url"], group_id)
             existing = None
             with contextlib.suppress(OmnigentError):
                 existing = _subgroup(store, subgroup_id)
@@ -2584,8 +2593,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "v": 1,
                 "instance_url": pending["instance_url"],
                 "allow_private_instance": allow_private,
-                "group_id": int(pending["group_id"]),
-                "group_path": str(group.data["full_path"]).strip().strip("/"),
+                "group_id": group_id,
+                "group_path": group_path,
                 "secret": (existing or {}).get("secret") or gitlab_forwarding.new_signing_secret(),
                 "service_token": bot_token,
                 "service_token_expires_at": expiry,
@@ -2736,8 +2745,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             scope="api",
             base_url=str(request.base_url),
             extra={
-                "group_id": body.group_id,
-                "group_path": body.group_path.strip(),
+                "group_path": body.group_path.strip().strip("/"),
                 "min_access_level": body.min_access_level,
             },
         )
@@ -2778,7 +2786,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         existing = _subgroup(store, subgroup_id)
         connection_fields = {
             "instance_url",
-            "group_id",
             "group_path",
             "token",
             "webhook_secret",
@@ -2810,7 +2817,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             store,
             GitLabSubgroupBody(
                 instance_url=body.instance_url or existing["instance_url"],
-                group_id=body.group_id or existing["group_id"],
                 group_path=body.group_path or existing["group_path"],
                 token=token,
                 webhook_secret=body.webhook_secret,

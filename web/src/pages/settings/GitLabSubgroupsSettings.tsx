@@ -37,7 +37,6 @@ export function GitLabSubgroupsSettings() {
   const [instanceKind, setInstanceKind] = useState<GitLabInstanceKind>("public");
   const [selfManagedUrl, setSelfManagedUrl] = useState("");
   const instanceTouched = useRef(false);
-  const [groupId, setGroupId] = useState("");
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
   const [oauthClientId, setOauthClientId] = useState("");
@@ -52,7 +51,6 @@ export function GitLabSubgroupsSettings() {
   const [editUrl, setEditUrl] = useState("");
   const [editPrivate, setEditPrivate] = useState(false);
   const [editPath, setEditPath] = useState("");
-  const [editGroupId, setEditGroupId] = useState("");
   const [editFloor, setEditFloor] = useState<30 | 40 | 50>(40);
   const [editToken, setEditToken] = useState("");
   const [editSecret, setEditSecret] = useState("");
@@ -94,7 +92,6 @@ export function GitLabSubgroupsSettings() {
 
   const body = () => ({
     instance_url: instanceKind === "public" ? PUBLIC_GITLAB_URL : selfManagedUrl.trim(),
-    group_id: Number(groupId),
     group_path: groupPath.trim(),
     min_access_level: minAccessLevel,
     ...(instanceKind === "self-managed" && allowPrivate ? { allow_private_instance: true } : {}),
@@ -111,7 +108,7 @@ export function GitLabSubgroupsSettings() {
     }
   };
   const subgroupReady =
-    Boolean(groupId && groupPath.trim()) &&
+    Boolean(groupPath.trim()) &&
     (instanceKind !== "self-managed" || Boolean(selfManagedUrl.trim()));
   const redirectUri = `${window.location.origin}/v1/gitlab/oauth/callback`;
 
@@ -154,7 +151,6 @@ export function GitLabSubgroupsSettings() {
                   );
                   setEditPrivate(Boolean(subgroup.allow_private_instance));
                   setEditPath(subgroup.group_path);
-                  setEditGroupId(String(subgroup.group_id));
                   setEditFloor(subgroup.min_access_level ?? 40);
                   setEditToken("");
                   setEditSecret("");
@@ -223,15 +219,6 @@ export function GitLabSubgroupsSettings() {
             />
           </label>
           <label className="flex flex-col gap-1">
-            Subgroup ID
-            <Input
-              aria-label="Edit subgroup ID"
-              inputMode="numeric"
-              value={editGroupId}
-              onChange={(e) => setEditGroupId(e.target.value)}
-            />
-          </label>
-          <label className="flex flex-col gap-1">
             Minimum access to select a repo
             <select
               aria-label="Edit minimum access"
@@ -277,16 +264,12 @@ export function GitLabSubgroupsSettings() {
             <Button
               size="sm"
               disabled={
-                busy ||
-                !editPath ||
-                !editGroupId ||
-                (editKind === "self-managed" && !editUrl.trim())
+                busy || !editPath || (editKind === "self-managed" && !editUrl.trim())
               }
               onClick={() =>
                 void run(async () => {
                   const result = await updateGitLabSubgroup(editing.id, {
                     instance_url: editKind === "public" ? PUBLIC_GITLAB_URL : editUrl.trim(),
-                    group_id: Number(editGroupId),
                     group_path: editPath.trim(),
                     min_access_level: editFloor,
                     allow_private_instance: editKind === "self-managed" && editPrivate,
@@ -351,15 +334,6 @@ export function GitLabSubgroupsSettings() {
               value={groupPath}
               onChange={(event) => setGroupPath(event.target.value)}
               placeholder="innersource"
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            Subgroup ID
-            <Input
-              aria-label="Subgroup ID"
-              inputMode="numeric"
-              value={groupId}
-              onChange={(event) => setGroupId(event.target.value)}
             />
           </label>
           <label className="flex flex-col gap-1">

@@ -335,7 +335,7 @@ class _MockGitLab:
                     if username is None:
                         return self._reply(401, {"message": "401 Unauthorized"})
                     return self._reply(200, {"id": 7, "username": username})
-                if path == "/api/v4/groups/100" and self.command == "GET":
+                if path in ("/api/v4/groups/100", "/api/v4/groups/innersource") and self.command == "GET":
                     return self._reply(200, {"id": 100, "full_path": "innersource"})
                 if path == "/api/v4/groups/100/hooks" and self.command == "GET":
                     return self._reply(200, outer.hooks)
@@ -910,7 +910,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.get_by_label("Self-managed GitLab").click()
         page.get_by_label("Subgroup instance URL").fill(gitlab.base_url)
         page.get_by_label("Subgroup path").fill("innersource")
-        page.get_by_label("Subgroup ID").fill("100")
+        expect(page.get_by_label("Subgroup ID")).to_have_count(0)
         page.get_by_label("Allow private GitLab instance").click()
         page.get_by_label("Group OAuth client ID").fill("group-client")
         page.get_by_label("Group OAuth client secret").fill("group-secret")

@@ -79,7 +79,7 @@ describe("GitLabSubgroupsSettings", () => {
     fireEvent.change(screen.getByLabelText("Subgroup path"), {
       target: { value: "innersource" },
     });
-    fireEvent.change(screen.getByLabelText("Subgroup ID"), { target: { value: "7" } });
+    expect(screen.queryByLabelText("Subgroup ID")).not.toBeTruthy();
     fireEvent.change(screen.getByLabelText("Minimum access to select a repo"), {
       target: { value: "30" },
     });
@@ -95,7 +95,6 @@ describe("GitLabSubgroupsSettings", () => {
     expect(await screen.findByText(/Connected · innersource/)).toBeTruthy();
     expect(factoryApi.connectGitLabSubgroup).toHaveBeenCalledWith(
       expect.objectContaining({
-        group_id: 7,
         group_path: "innersource",
         min_access_level: 30,
         instance_url: "https://gitlab.com",
@@ -110,7 +109,6 @@ describe("GitLabSubgroupsSettings", () => {
         {
           id: "subgroup-1",
           instance_url: "https://gitlab.example.com",
-          group_id: 7,
           group_path: "innersource",
           state: "connected",
           bot_username: "factory-bot",
@@ -145,7 +143,6 @@ describe("GitLabSubgroupsSettings", () => {
       "subgroup-1",
       expect.objectContaining({
         instance_url: "https://gitlab.example.com",
-        group_id: 7,
         group_path: "innersource",
         min_access_level: 30,
         token: "rotated-token",

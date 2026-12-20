@@ -1333,8 +1333,8 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
             return httpx.Response(
                 200, json={"username": "alice" if token == "maintainer-secret" else "factory-bot"}
             )
-        if path in ("/api/v4/groups/7", "/api/v4/groups/8"):
-            group_id = int(path.rsplit("/", 1)[1])
+        if path in ("/api/v4/groups/innersource", "/api/v4/groups/other-root"):
+            group_id = 7 if path.endswith("innersource") else 8
             return httpx.Response(
                 200,
                 json={
@@ -1393,13 +1393,12 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         return httpx.Response(200, json={})
 
     _mock_gitlab(monkeypatch, handler)
-    for group_id, group_path, min_access in (
-        (7, "innersource", 30),
-        (8, "other-root", None),
+    for group_path, min_access in (
+        ("innersource", 30),
+        ("other-root", None),
     ):
         body = {
             "instance_url": "https://gitlab.example.com",
-            "group_id": group_id,
             "group_path": group_path,
             "token": "group-secret-token",
             "webhook_secret": "whsec_" + "A" * 43 + "=",
@@ -1409,6 +1408,7 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         connected = await client.post("/v1/gitlab/subgroups", json=body)
         assert connected.status_code == 200, connected.text
         assert connected.json()["state"] == "connected"
+        assert connected.json()["group_id"] == (7 if group_path == "innersource" else 8)
         assert connected.json()["bot_scope"] == "subgroup"
         assert connected.json()["min_access_level"] == (min_access or 40)
         assert "group-secret-token" not in connected.text
@@ -1418,7 +1418,6 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         "/v1/gitlab/subgroups/oauth/start",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
         },
     )
@@ -1427,7 +1426,6 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         "/v1/gitlab/subgroups",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 9,
             "group_path": "bad-floor",
             "token": "group-secret-token",
             "min_access_level": 35,
@@ -1471,7 +1469,6 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         "/v1/gitlab/subgroups",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
             "token": "group-secret-token",
             "webhook_secret": "short",
@@ -1482,7 +1479,6 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         "/v1/gitlab/subgroups",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
             "token": "read-only-token",
         },
@@ -1549,7 +1545,6 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         f"/v1/gitlab/subgroups/{subgroup['id']}",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
             "min_access_level": 40,
             "token": "rotated-group-token",
@@ -1616,7 +1611,7 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
                     "expires_in": 7200,
                 },
             )
-        if path == "/api/v4/groups/7":
+        if path == "/api/v4/groups/innersource":
             assert auth == "Bearer oauth-proof-secret"
             return httpx.Response(200, json={"id": 7, "full_path": "innersource"})
         if path == "/api/v4/groups/7/access_tokens":
@@ -1655,7 +1650,6 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
         "/v1/gitlab/subgroups/oauth/start",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
             "oauth_client_id": "group-client",
             "oauth_client_secret": "group-secret",
@@ -1675,6 +1669,7 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
     subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
     subgroup = subgroups[0]
     assert subgroup["state"] == "connected" and subgroup["oauth_app_source"] == "group"
+    assert subgroup["group_id"] == 7  # derived from subgroup path, not entered
     assert subgroup["identity_linked"] is False
 
     identity = await client.post(

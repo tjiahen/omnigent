@@ -17,7 +17,7 @@ import socket
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -533,7 +533,7 @@ def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
 
 def get_group(
     instance_url: str,
-    group_id: int,
+    group_id: int | str,
     token: str,
     *,
     bearer: bool = False,
@@ -541,7 +541,7 @@ def get_group(
 ) -> ApiResult:
     return _call(
         "GET",
-        f"{instance_url}/api/v4/groups/{group_id}",
+        f"{instance_url}/api/v4/groups/{quote(str(group_id), safe='')}",
         token,
         bearer=bearer,
         allow_private=allow_private,
