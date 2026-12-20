@@ -73,7 +73,7 @@ class ApiResult:
 
 
 #: Cloud metadata endpoints are never a GitLab instance, private opt-in or not.
-_METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
+_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "metadata", "instance-data"}
 _METADATA_IPS = {
     ipaddress.ip_address("169.254.169.254"),
     ipaddress.ip_address("fd00:ec2::254"),

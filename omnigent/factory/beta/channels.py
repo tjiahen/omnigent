@@ -1887,7 +1887,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         def load() -> dict[str, Any]:
-            register_project(caller.project.id)
             events = _all_events(request.app.state.factory.beta, caller.project.id)
             if caller.level < LEVEL_MANAGE:
                 # Draft bodies/destinations are manage-level (outbox queue);

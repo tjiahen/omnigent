@@ -934,3 +934,85 @@ async def test_worker_gate_closed_scans_and_spawns_nothing(
         enabled=lambda: True,  # type: ignore[arg-type]
     )
     assert task is None and scanned == []
+
+
+def test_metadata_goog_always_blocked() -> None:
+    from omnigent.factory.beta import gitlab_api
+
+    assert gitlab_api.host_is_metadata("metadata.goog.")
+    assert gitlab_api.outbound_blocked(
+        "https://metadata.goog/computeMetadata/v1/", allow_private=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_events_does_not_register_project(make: Any) -> None:
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    channels._registered_projects.discard(project)
+    response = await client.get(f"/v1/projects/{project}/factory/channels/events")
+    assert response.status_code == 200
+    assert project not in channels.registered_projects()
+
+
+@pytest.mark.asyncio
+async def test_oauth_persists_and_forwards_allow_private_instance(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket as _socket
+    from urllib.parse import parse_qs, urlparse
+
+    from omnigent.factory.beta import gitlab_api, gitlab_link
+
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda host, *a, **k: (
+            [(2, 1, 6, "", ("10.0.0.50", 443))]
+            if host == "git.corp.internal"
+            else [(2, 1, 6, "", ("93.184.216.34", 443))]
+        ),
+    )
+    assert _socket.getaddrinfo("git.corp.internal", 443)[0][4][0] == "10.0.0.50"
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    base = f"/v1/projects/{project}/gitlab"
+    linked = await client.post(
+        base + "/links",
+        json={
+            "instance_url": "https://git.corp.internal",
+            "gitlab_project_id": 42,
+            "allow_private_instance": True,
+        },
+    )
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    saved = await client.put(
+        base + "/oauth-app",
+        json={
+            "instance_url": "https://git.corp.internal",
+            "client_id": "app-id",
+            "client_secret": "app-secret",
+            "allow_private_instance": True,
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    start = await client.post(f"{base}/links/{binding['id']}/oauth/start")
+    assert start.status_code == 200, start.text
+    state = parse_qs(urlparse(start.json()["authorize_url"]).query)["state"][0]
+    state_key = gitlab_link._hash_key(state)
+    pending = app.state.factory.beta.get_doc(project, gitlab_link.OAUTH_STATE_KIND, state_key)
+    assert pending is not None and pending.payload["allow_private_instance"] is True
+
+    seen: list[bool] = []
+
+    def fake_exchange(*args: Any, **kwargs: Any) -> gitlab_api.ApiResult:
+        seen.append(bool(kwargs.get("allow_private")))
+        return gitlab_api.ApiResult(401)
+
+    monkeypatch.setattr(gitlab_api, "exchange_oauth_code", fake_exchange)
+    callback = await client.get(
+        f"{base}/oauth/callback",
+        params={"code": "code-1", "state": state},
+        follow_redirects=False,
+    )
+    assert callback.status_code == 302
+    assert seen == [True]

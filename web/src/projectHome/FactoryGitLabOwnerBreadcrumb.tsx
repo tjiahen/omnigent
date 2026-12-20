@@ -39,7 +39,9 @@ export function FactoryGitLabOwnerBreadcrumb({ redirectUri }: { redirectUri: str
             environment on the Omnigent server and restart. Factory users then just click Connect;
             token paste keeps working meanwhile.
           </p>
-          <pre className="overflow-auto rounded-md border p-2 font-mono text-xs">{instructions}</pre>
+          <pre className="overflow-auto rounded-md border p-2 font-mono text-xs">
+            {instructions}
+          </pre>
           <div>
             <Button
               type="button"
