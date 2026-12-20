@@ -128,6 +128,23 @@ def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
 
 
+async def _read_webhook_body(request: Request) -> bytes:
+    """One delivery body, refused as soon as it crosses the cap.
+
+    Streamed chunk by chunk so an oversize (or endless) body is never
+    fully buffered first; a truthful Content-Length refuses even sooner.
+    """
+    declared = request.headers.get("content-length") or ""
+    if declared.isdigit() and int(declared) > WEBHOOK_BODY_MAX:
+        raise _invalid("The delivery is too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > WEBHOOK_BODY_MAX:
+            raise _invalid("The delivery is too large")
+        body.extend(chunk)
+    return bytes(body)
+
+
 _INTERNAL_NETWORKS = tuple(
     ipaddress.ip_network(cidr)
     for cidr in (
@@ -465,6 +482,15 @@ def _update(
     return _binding(store, project_id, binding_id)
 
 
+def _channels_worker_enabled() -> bool:
+    """Operator kill switch: OMNIGENT_CHANNELS_WORKER=off stops the worker.
+
+    Read at every start and tick, so turning it off stops draining
+    without a code change; webhook intake still queues durably.
+    """
+    return os.environ.get("OMNIGENT_CHANNELS_WORKER", "").strip().lower() != "off"
+
+
 def ensure_worker(app: Any, factory: FactoryRuntime) -> None:
     """Start the in-process intake worker once; it drains registered projects.
 
@@ -475,6 +501,8 @@ def ensure_worker(app: Any, factory: FactoryRuntime) -> None:
     drain after a restart without waiting for the next webhook.
     """
     global _worker_task
+    if not _channels_worker_enabled():
+        return
     if not WORKER_AUTOSTART or (_worker_task is not None and not _worker_task.done()):
         return
     try:
@@ -537,9 +565,10 @@ def ensure_worker(app: Any, factory: FactoryRuntime) -> None:
                     _logger.warning("Channels worker drain failed", exc_info=True)
 
         while True:
-            await asyncio.gather(
-                *(drain_one(project_id) for project_id in channels.registered_projects())
-            )
+            if _channels_worker_enabled():
+                await asyncio.gather(
+                    *(drain_one(project_id) for project_id in channels.registered_projects())
+                )
             await asyncio.sleep(WORKER_TICK_SECONDS)
 
     _worker_task = loop.create_task(run())
@@ -547,6 +576,22 @@ def ensure_worker(app: Any, factory: FactoryRuntime) -> None:
 
 def _hash_key(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+def _consume_oauth_state(
+    store: SqlAlchemyBetaFactoryStore, project_id: str, state_key: str
+) -> dict[str, Any] | None:
+    """The pending OAuth state, single-use: only the delete winner gets it.
+
+    Two racing callbacks can both read the document; the delete result
+    is the authority, so exactly one proceeds to the code exchange.
+    """
+    doc = store.get_doc(project_id, OAUTH_STATE_KIND, state_key)
+    if doc is None:
+        return None
+    if not store.delete_doc(project_id, OAUTH_STATE_KIND, state_key):
+        return None
+    return doc.payload
 
 
 def _oauth_redirect_uri(base_url: str, project_id: str) -> str:
@@ -1572,11 +1617,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if not state:
             return back("error", "GitLab OAuth state was missing; start Connect again.")
         state_key = _hash_key(state)
-        doc = await asyncio.to_thread(store.get_doc, project_id, OAUTH_STATE_KIND, state_key)
         # Single-use: consume before any exchange, whatever happens next.
-        if doc is not None:
-            await asyncio.to_thread(store.delete_doc, project_id, OAUTH_STATE_KIND, state_key)
-        pending = doc.payload if doc is not None else None
+        pending = await asyncio.to_thread(_consume_oauth_state, store, project_id, state_key)
         if (
             pending is None
             or pending.get("v") != 1
@@ -1765,9 +1807,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         factory = request.app.state.factory
         if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        body = await request.body()
-        if len(body) > WEBHOOK_BODY_MAX:
-            raise _invalid("The delivery is too large")
+        body = await _read_webhook_body(request)
 
         def process() -> dict[str, Any]:
             project = factory.project(project_id)
@@ -1793,8 +1833,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise _invalid("The delivery is not JSON") from None
             if not isinstance(payload, dict):
                 raise _invalid("The delivery is not a GitLab event")
-            gitlab_project = (payload.get("project") or {}).get("id")
-            if gitlab_project != binding["gitlab_project_id"]:
+            project_field = payload.get("project")
+            gitlab_project = project_field.get("id") if isinstance(project_field, dict) else None
+            if type(gitlab_project) is not int or gitlab_project != binding["gitlab_project_id"]:
                 raise OmnigentError(
                     "The delivery is for another GitLab project",
                     code=ErrorCode.FORBIDDEN,

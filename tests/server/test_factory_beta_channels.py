@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from typing import Any
 
@@ -163,7 +164,16 @@ async def test_observe_stream_and_intake_api(make: Any, monkeypatch: pytest.Monk
     for item in stream["items"]:
         by_type.setdefault(item["type"], []).append(item)
     red = by_type["pipeline_failed"]
-    assert len([item for item in red if item["external_id"] == delivery]) == 1
+    assert (
+        len(
+            [
+                item
+                for item in red
+                if item["external_id"] == hashlib.sha256(delivery.encode()).hexdigest()
+            ]
+        )
+        == 1
+    )
     routed = [item for item in red if item["decision"] == "routed"]
     assert len(routed) == 1 and routed[0]["rule"] == "factory-ci"
     assert routed[0]["action"] == "lead_forward"
@@ -478,7 +488,11 @@ async def test_idempotency_and_defined_away_errors(
 
     stream = (await client.get(base + "/events")).json()
     red = [item for item in stream["items"] if item["type"] == "pipeline_failed"]
-    original = next(item for item in red if item["external_id"] == delivery)
+    original = next(
+        item
+        for item in red
+        if item["external_id"] == hashlib.sha256(delivery.encode()).hexdigest()
+    )
     assert original["decision"] == "routed" and original["duplicate_count"] == 1
     coalesced = [item for item in red if item["reason"] == "duplicate_business_key"]
     assert len(coalesced) == 1 and coalesced[0]["decision"] == "coalesced"
@@ -784,6 +798,7 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
     assert ok.status_code == 200
 
 
+
 @pytest.mark.asyncio
 async def test_observe_default_has_zero_side_effects(
     make: Any, monkeypatch: pytest.MonkeyPatch
@@ -887,3 +902,42 @@ def test_standard_webhooks_signature_verification() -> None:
     assert gitlab_forwarding.verify_delivery(secret, expired, body) is False
     assert gitlab_forwarding.verify_delivery("s3cret", {"x-gitlab-token": "s3cret"}, body) is True
     assert gitlab_forwarding.verify_delivery("s3cret", {"x-gitlab-token": "nope!!"}, body) is False
+
+
+def test_yaml_rejects_unknown_alias_duplicate_and_matches_tab() -> None:
+    """Typos, alias collisions, duplicate names/keys and matches() all refuse."""
+
+    def yaml_for(body: str) -> str:
+        return f"version: 1\nintake:\n  gitlab:\n{body}"
+
+    with pytest.raises(ValueError, match="unknown event"):
+        channels.parse_intake_yaml(yaml_for("    pipeline_faild:\n      do: ticket\n"))
+    with pytest.raises(ValueError, match="duplicate rule for event"):
+        channels.parse_intake_yaml(
+            yaml_for(
+                "    mr_opened:\n      do: ticket\n    merge_request_opened:\n      do: ticket\n"
+            )
+        )
+    with pytest.raises(ValueError, match="duplicate rule name"):
+        channels.parse_intake_yaml(
+            yaml_for(
+                "    issue_opened:\n      name: same\n      do: ticket\n"
+                "    mr_opened:\n      name: same\n      do: ticket\n"
+            )
+        )
+    with pytest.raises(ValueError, match="duplicate key"):
+        channels.parse_intake_yaml(
+            yaml_for("    issue_opened:\n      do: ticket\n      do: ignore\n")
+        )
+    with pytest.raises(ValueError, match="duplicate key"):
+        channels.parse_intake_yaml(
+            "version: 1\nversion: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: ticket\n"
+        )
+    for when in ("mr.labels.matches\t('x')", "matches\n('x')", "matches ('x')"):
+        with pytest.raises(ValueError, match="matches"):
+            channels.parse_intake_yaml(
+                yaml_for(f'    issue_opened:\n      do: ticket\n      when: "{when}"\n')
+            )
+    # The merge_request_ alias alone still works and normalises.
+    rules = channels.parse_intake_yaml(yaml_for("    merge_request_opened:\n      do: ticket\n"))
+    assert list(rules) == ["mr_opened"]

@@ -389,7 +389,8 @@ def create_webhook(
     )
     return _call(
         "POST",
-        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
+        "/hooks?per_page=100",
         binding["service_token"],
         allow_private=bool(binding.get("allow_private_instance")),
         bearer=bearer,
@@ -468,7 +469,8 @@ def create_project_access_token(
 def list_webhooks(binding: dict[str, Any], *, bearer: bool = False) -> ApiResult:
     return _call(
         "GET",
-        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
+        "/hooks?per_page=100",
         binding["service_token"],
         allow_private=bool(binding.get("allow_private_instance")),
         bearer=bearer,
@@ -480,7 +482,7 @@ def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
     return _call(
         "GET",
         f"{binding['instance_url']}/api/v4/projects/"
-        f"{binding['gitlab_project_id']}/protected_branches",
+        f"{binding['gitlab_project_id']}/protected_branches?per_page=100",
         binding["service_token"],
         allow_private=bool(binding.get("allow_private_instance")),
     )

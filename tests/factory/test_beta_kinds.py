@@ -9,7 +9,7 @@ import pytest
 
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
-from omnigent.factory.beta.kinds import DocKind, HeldBy, Scope
+from omnigent.factory.beta.kinds import DocKind, EventStream, HeldBy, Scope
 from omnigent.factory.beta.store import BetaCapError, SqlAlchemyBetaFactoryStore
 
 
@@ -126,3 +126,29 @@ def test_channel_kinds_reserve_board_headroom(
 
     # A board/ticket kind can still use the reserved headroom.
     assert store.put_doc(project, "stage_moves", f"{kinds.ID.example}:1", {"v": 1})
+
+
+def test_duplicate_and_reserved_stream_codes_are_refused() -> None:
+    """Streams sharing a code, or reusing a reserved one, would mix their events."""
+    registry = {
+        "first": EventStream(code=950, ttl_days=30),
+        "second": EventStream(code=950, ttl_days=30),
+    }
+    with pytest.raises(ValueError, match="stream code 950 is shared by 'first' and 'second'"):
+        kinds.check_event_streams(registry)
+    # 101 is retired and codes below the feature minimum are the store's own.
+    for code in (101, 99, 0):
+        with pytest.raises(ValueError, match=f"stream code {code} is reserved"):
+            kinds.check_event_streams({"only": EventStream(code=code, ttl_days=30)})
+    kinds.check_event_streams({"only": EventStream(code=950, ttl_days=30)})
+
+
+def test_channel_caps_fit_the_project_total_cap() -> None:
+    """Channel kinds stay inside the shared total; pending batches stay small."""
+    index = kinds.DOC_KINDS["channel_index"]
+    assert index.cap <= index.project_total_cap
+    batch = kinds.DOC_KINDS["channel_batch"]
+    # Batches are pending-only (deleted on flush) and flush within a day;
+    # they need neither a five-figure cap nor a month of TTL.
+    assert batch.cap <= 5_000
+    assert batch.ttl_days is not None and batch.ttl_days <= 7

@@ -178,3 +178,44 @@ tab check the bot token, webhook triggers/signing and recent
 deliveries, and recreate or fix the webhook idempotently; a dead bot
 token needs a fresh Connect or paste, since minting one needs human
 consent.
+
+## Factory channels operator runbook
+
+**Stop the worker.** Set `OMNIGENT_CHANNELS_WORKER=off` on the server to
+stop channel draining (checked at worker start and every tick; restart
+to be sure no tick is mid-flight). Webhook intake still verifies and
+queues durably, so deliveries are not lost; they drain when the worker
+is re-enabled. Use this first if a rule is misbehaving fleet-wide.
+
+**Roll back a rule.** Intake saves keep the previous YAML. The Channels
+tab rollback (or `POST /v1/projects/{id}/factory/channels/intake/rollback`)
+restores it as a new version, through the same small-batch guard and
+audit as a save. To stop acting immediately without a rollback, flip
+the rule to `mode: observe`: queued live work rechecks the current
+config before acting and drops as `suppressed_by_mode`. Observe
+evidence is bound to the exact rule (event, name, `when`, `do`, batch),
+so editing a rule resets its proof and it must be observed again before
+going live.
+
+**`outcome_unknown`.** A row or batch stamped `action_failed` /
+`outcome_unknown` means the worker may have acted (Lead wake or ticket)
+before dying, so it is never retried automatically: re-acting could
+double-wake the Lead. Check the Lead session / mapped ticket for the
+entity, then let the next real GitLab event drive fresh work. Known
+not-acted failures retry with backoff instead and do not need this.
+
+**Daily wake budget.** `budget: {wakes_per_day: N}` in intake YAML caps
+Lead wakes per project per UTC day. The reservation is atomic and
+fail-closed: a crash after reserving loses that wake rather than
+overrunning, and known-not-acted retries refund. When spent, events
+drop as `budget_exceeded` with a needs-you escalation in the stream;
+raising the cap takes effect on the next event, no restart.
+
+**Eviction at cap.** Channel documents stop at 40k of the project's
+50k document cap, reserving board headroom. When a cap refuses a new
+event, the oldest terminal rows (observed/dropped/coalesced, same
+binding first) are evicted and audited as `channel_evicted`; pending,
+batched, routed and escalated rows never evict, and business claims
+survive so dedupe holds. A project evicting steadily is receiving more
+than its 30-day dedupe/observe window holds: check for a noisy webhook
+before raising caps.

@@ -98,8 +98,11 @@ async def test_budget_cap_observe_free_and_next_day_reset(
     _drain(app, project)
     assert len(forwards) == 2
     # Invalid bounds rejected.
-    for bad in ("budget: {wakes_per_day: 0}\n", "budget: {wakes_per_day: 10001}\n",
-                "budget: {bogus: 1}\n"):
+    for bad in (
+        "budget: {wakes_per_day: 0}\n",
+        "budget: {wakes_per_day: 10001}\n",
+        "budget: {bogus: 1}\n",
+    ):
         with pytest.raises(ValueError):
             channels.parse_intake_yaml(bad + _live_yaml())
 
@@ -122,8 +125,7 @@ async def test_revocation_flip_unlink_token_remove(
     assert any(i["decision"] == "would_route" for i in stream["items"])
     # Back to live, remove bot token while queued: revoked, no wake.
     assert (
-        await client.put(base + "/intake", json={"yaml": _live_yaml(),
-                                                 "confirm_multi_live": True})
+        await client.put(base + "/intake", json={"yaml": _live_yaml(), "confirm_multi_live": True})
     ).status_code == 200
     payload = _pipeline(9)
     payload["object_attributes"]["sha"] = "d" * 40
