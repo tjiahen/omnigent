@@ -800,10 +800,12 @@ def _hash_key(value: str) -> str:
 # Deployment-level GitLab OAuth application, set by the service owner so
 # admins connect subgroups and factory users link identity. The secret is read here and never
 # serialised to the UI or logs.
+ENV_FACTORY_BASE_URL = "OMNIGENT_FACTORY_BASE_URL"
 ENV_GITLAB_INSTANCE = "OMNIGENT_GITLAB_INSTANCE"
 ENV_GITLAB_OAUTH_CLIENT_ID = "OMNIGENT_GITLAB_OAUTH_CLIENT_ID"
 ENV_GITLAB_OAUTH_CLIENT_SECRET = "OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET"
 _env_oauth_warned = False
+_factory_base_url_warned = False
 
 
 def _canonical_instance_url(raw: str) -> str | None:
@@ -829,6 +831,113 @@ def _canonical_instance_url(raw: str) -> str | None:
     ):
         netloc = f"{netloc}:{port}"
     return f"{parsed.scheme}://{netloc}{parsed.path.rstrip('/')}"
+
+
+def _canonical_factory_base_url(raw: str) -> str | None:
+    """Canonical configured Factory address, or None when unsafe/invalid.
+
+    This is the address GitLab calls back (webhooks + OAuth redirect),
+    never derived from a browser request: a proxy/internal hostname in
+    one admin's browser must not be registered in GitLab. A path prefix
+    is preserved for subpath deployments.
+    """
+    raw = raw.strip()
+    if not raw or any(ord(char) < 32 or char == "\\" for char in raw):
+        return None
+    parsed = urlparse(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    host = parsed.hostname.rstrip(".").lower()
+    numeric = gitlab_api.numeric_ipv4(host)
+    if numeric is not None:
+        host = str(numeric)
+    else:
+        with contextlib.suppress(ValueError):
+            host = str(ipaddress.ip_address(host))
+        if ":" not in host:
+            try:
+                host = host.encode("idna").decode("ascii")
+            except UnicodeError:
+                return None
+    if gitlab_api.host_is_metadata(host):
+        return None
+    path = parsed.path.rstrip("/")
+    if ".." in path.split("/"):
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and not (
+        (parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)
+    ):
+        netloc = f"{netloc}:{port}"
+    return f"{parsed.scheme}://{netloc}{path}"
+
+
+def _factory_base_url_error(instance_url: str | None = None) -> str | None:
+    """Why setup cannot use the configured Factory address, if it cannot."""
+    raw = os.environ.get(ENV_FACTORY_BASE_URL, "").strip()
+    if not raw:
+        return (
+            "Factory base URL is not configured. Set "
+            f"{ENV_FACTORY_BASE_URL} to the address GitLab can reach "
+            "(for example https://factory.example.com), restart the server, "
+            "then retry setup."
+        )
+    base_url = _canonical_factory_base_url(raw)
+    if base_url is None:
+        return (
+            f"{ENV_FACTORY_BASE_URL} is invalid. Set it to the Factory "
+            "address GitLab can reach (for example "
+            "https://factory.example.com), restart the server, then retry setup."
+        )
+    instance_host = (urlparse(instance_url or "").hostname or "").rstrip(".").lower()
+    if instance_host == "gitlab.com":
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if parsed.scheme != "https" or gitlab_api.host_is_private(host):
+            return (
+                "Factory address is private, local or not HTTPS, so "
+                "GitLab.com cannot reach it. Set "
+                f"{ENV_FACTORY_BASE_URL} to a public HTTPS address, restart "
+                "the server, then retry setup."
+            )
+    return None
+
+
+def _factory_base_url(instance_url: str | None = None) -> str:
+    """Configured Factory address for GitLab callbacks; fail closed.
+
+    Setup stops before minting tokens or registering webhooks when the
+    address is unset/invalid, or private/local/non-HTTPS while the
+    GitLab instance is GitLab.com (which cannot deliver to it).
+    Self-managed GitLab on the same network may use a private address.
+    """
+    error = _factory_base_url_error(instance_url)
+    if error is not None:
+        raise _invalid(error)
+    base_url = _canonical_factory_base_url(os.environ.get(ENV_FACTORY_BASE_URL, ""))
+    assert base_url is not None  # _factory_base_url_error just validated it.
+    return base_url
+
+
+def _configured_factory_base_url() -> str | None:
+    """Canonical configured address without setup gating (unlink/health)."""
+    return _canonical_factory_base_url(os.environ.get(ENV_FACTORY_BASE_URL, ""))
+
+
+def _factory_base_url_status() -> dict[str, Any]:
+    """Non-secret base-URL status for setup UI; never a request origin."""
+    base_url = _configured_factory_base_url()
+    return {
+        "factory_base_url": base_url,
+        "factory_redirect_uri": _fixed_oauth_redirect_uri(base_url) if base_url else None,
+        "factory_base_url_error": _factory_base_url_error(),
+    }
 
 
 def _env_oauth_app(instance_url: str | None = None) -> dict[str, Any] | None:
@@ -865,6 +974,7 @@ def _env_oauth_status() -> dict[str, Any]:
         # Non-secret form default, exposed even without an OAuth app so
         # paste-fallback setup still prefills the owner's instance.
         "default_instance_url": _canonical_instance_url(os.environ.get(ENV_GITLAB_INSTANCE, "")),
+        **_factory_base_url_status(),
     }
 
 
@@ -874,7 +984,12 @@ def _fixed_oauth_redirect_uri(base_url: str) -> str:
 
 def warn_if_env_oauth_unset() -> None:
     """One startup breadcrumb for the service owner; paste fallback works."""
-    global _env_oauth_warned
+    global _env_oauth_warned, _factory_base_url_warned
+    if not _factory_base_url_warned:
+        _factory_base_url_warned = True
+        base_error = _factory_base_url_error()
+        if base_error is not None:
+            _logger.warning("GitLab channel setup disabled: %s", base_error)
     if _env_oauth_warned or _env_oauth_app() is not None:
         return
     _env_oauth_warned = True
@@ -893,7 +1008,7 @@ def warn_if_env_oauth_unset() -> None:
     _logger.warning(
         "GitLab channel OAuth app not configured; subgroup setup falls back to "
         "token paste. Set %s, %s and %s (register the app in GitLab with "
-        "redirect URI <public-url>/v1/gitlab/oauth/callback) to enable "
+        "redirect URI <OMNIGENT_FACTORY_BASE_URL>/v1/gitlab/oauth/callback) to enable "
         "subgroup OAuth.",
         ENV_GITLAB_INSTANCE,
         ENV_GITLAB_OAUTH_CLIENT_ID,
@@ -1019,7 +1134,9 @@ def _receiver_url(base_url: str, project_id: str, binding_id: str) -> str:
     return f"{base_url.rstrip('/')}/v1/projects/{project_id}/gitlab/webhooks/{binding_id}"
 
 
-async def _remove_repo_webhook(binding: dict[str, Any], url: str) -> tuple[bool | None, str]:
+async def _remove_repo_webhook(
+    binding: dict[str, Any], url: str | None, *, receiver_path: str | None = None
+) -> tuple[bool | None, str]:
     """Delete per-repo hooks pointing at *url*, using the bot token.
 
     Returns ``(webhook_removed, reason)``. ``None`` means not applicable:
@@ -1040,7 +1157,18 @@ async def _remove_repo_webhook(binding: dict[str, Any], url: str) -> tuple[bool 
         hook_ids.extend(
             int(hook["id"])
             for hook in listed.data
-            if isinstance(hook, dict) and hook.get("url") == url and hook.get("id")
+            if isinstance(hook, dict)
+            and hook.get("id")
+            and (
+                hook.get("url") == url
+                # Base URL unset/invalid at unlink: match this binding's
+                # receiver path so local disable can still clean GitLab.
+                or (
+                    url is None
+                    and receiver_path is not None
+                    and urlparse(str(hook.get("url") or "")).path == receiver_path
+                )
+            )
         )
         if len(listed.data) < 100:
             break
@@ -1089,7 +1217,7 @@ async def _unlink_link(
     *,
     project_id: str,
     binding_id: str,
-    base_url: str,
+    base_url: str | None,
     actor: str | None,
 ) -> dict[str, Any]:
     """Disable a link, remove its per-repo webhook, release its claim.
@@ -1131,8 +1259,9 @@ async def _unlink_link(
         )
         await asyncio.to_thread(purge_rows)
         return _unlink_response(binding_id, raw)
-    url = _receiver_url(base_url, project_id, binding_id)
-    webhook_removed, reason = await _remove_repo_webhook(raw, url)
+    receiver_path = f"/v1/projects/{project_id}/gitlab/webhooks/{binding_id}"
+    url = _receiver_url(base_url, project_id, binding_id) if base_url else None
+    webhook_removed, reason = await _remove_repo_webhook(raw, url, receiver_path=receiver_path)
     metadata = {
         "state": "disabled",
         "repo_state": channel_state.RepoState.DISABLED.value,
@@ -1191,7 +1320,7 @@ async def _channel_health(
     project_id: str,
     binding_id: str,
     binding: dict[str, Any],
-    base_url: str,
+    base_url: str | None,
 ) -> dict[str, Any]:
     """Deterministic bot/webhook/delivery checks; no model, no mutation
     except marking a rejected bot token needs-repair."""
@@ -1234,9 +1363,26 @@ async def _channel_health(
         else:
             check("bot_token", None, "GitLab did not answer the bot token check; retry.")
 
-    url = _receiver_url(base_url, project_id, binding_id)
+    base_error = _factory_base_url_error(binding.get("instance_url"))
+    check(
+        "factory_base_url",
+        base_error is None,
+        base_error or f"GitLab callbacks use {base_url}.",
+    )
+    url = _receiver_url(base_url, project_id, binding_id) if base_url else None
     hook: dict[str, Any] | None = None
-    if binding.get("ingress") == "subgroup":
+    if base_error is not None:
+        check(
+            "webhook",
+            False,
+            "Webhook receiver cannot be verified until the Factory base URL is fixed.",
+        )
+        check(
+            "webhook_signing",
+            None,
+            "Signing not checked until the Factory base URL is fixed.",
+        )
+    elif binding.get("ingress") == "subgroup":
         check(
             "webhook",
             True,
@@ -2215,7 +2361,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         the link. A GitLab project another Factory project holds is 409.
         """
         instance_url = _cleaned(body)
-        return await asyncio.to_thread(
+        base_url = _factory_base_url(instance_url)
+        result = await asyncio.to_thread(
             _claim_link,
             beta(request),
             caller.project.id,
@@ -2224,6 +2371,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             actor=caller.user_id,
             factory=request.app.state.factory,
         )
+        result["webhook_url"] = _receiver_url(base_url, caller.project.id, result["id"])
+        return result
 
     @router.delete(base + "/links/{binding_id}")
     async def unlink_gitlab_project(
@@ -2241,7 +2390,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             beta(request),
             project_id=caller.project.id,
             binding_id=key,
-            base_url=str(request.base_url),
+            base_url=_configured_factory_base_url(),
             actor=caller.user_id,
         )
 
@@ -2353,7 +2502,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             user_token=body.maintainer_token,
             bearer=False,
             expires_at=body.expires_at,
-            base_url=str(request.base_url),
+            base_url=_factory_base_url(binding.get("instance_url")),
             actor=caller.user_id,
             source="maintainer",
         )
@@ -2407,9 +2556,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             )
         if not binding.get("service_token"):
             raise _invalid("Configure a service account token first")
-        url = (
-            str(request.base_url).rstrip("/")
-            + f"/v1/projects/{caller.project.id}/gitlab/webhooks/{binding_id}"
+        url = _receiver_url(
+            _factory_base_url(binding.get("instance_url")), caller.project.id, binding_id
         )
         existing = await asyncio.to_thread(gitlab_api.list_webhooks, binding)
         if existing.token_rejected:
@@ -2458,7 +2606,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             project_id=caller.project.id,
             binding_id=binding_id,
             binding=binding,
-            base_url=str(request.base_url),
+            base_url=_configured_factory_base_url(),
         )
 
     @router.post(base + "/links/{binding_id}/channel-health/repair")
@@ -2490,7 +2638,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             project_id=caller.project.id,
             binding_id=binding_id,
             binding=binding,
-            base_url=str(request.base_url),
+            base_url=_factory_base_url(binding.get("instance_url")),
             actor=caller.user_id,
             maintainer_token=body.maintainer_token if body else None,
         )
@@ -2504,7 +2652,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         error: str | None,
     ) -> RedirectResponse:
         """Subgroup-admin and identity-proof callbacks (fixed redirect)."""
-        home = str(request.base_url).rstrip("/")
+        home = _configured_factory_base_url() or str(request.base_url).rstrip("/")
         purpose = (state or "").split(".", 1)[0]
 
         def back(result: str, message: str) -> RedirectResponse:
@@ -2535,6 +2683,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return back(
                 "error",
                 "GitLab authorization was denied. Connect again, or paste a token instead.",
+            )
+        try:
+            base_url = _factory_base_url(pending.get("instance_url"))
+        except OmnigentError as failure:
+            return back("error", str(failure))
+        if pending.get("redirect_uri") != _fixed_oauth_redirect_uri(base_url):
+            return back(
+                "error",
+                "Factory base URL changed during GitLab consent; start Connect again "
+                "so the registered redirect URI matches.",
             )
         if pending.get("oauth_client_id"):
             app = {
@@ -2724,7 +2882,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     payload=payload,
                     token=user_token,
                     bearer=True,
-                    base_url=home,
+                    base_url=base_url,
                     existing=existing,
                 )
             except OmnigentError as failure:
@@ -2757,7 +2915,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> RedirectResponse:
         """Fixed callback for admin subgroup and identity OAuth only."""
         user_id = require_user(request, gate.auth_provider)
-        home = str(request.base_url).rstrip("/")
+        home = _configured_factory_base_url() or str(request.base_url).rstrip("/")
         if (state or "").split(".", 1)[0] not in ("subgroup", "identity"):
             query = urlencode(
                 {
@@ -2797,8 +2955,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, body: GitLabSubgroupBody
     ) -> dict[str, Any]:
         actor = _require_admin(request, gate.auth_provider)
+        instance_url = _cleaned(
+            GitLabLinkBody(
+                instance_url=body.instance_url,
+                gitlab_project_id=1,
+                allow_private_instance=body.allow_private_instance,
+            )
+        )
         return await _connect_subgroup_paste(
-            beta(request), body, actor=actor, base_url=str(request.base_url)
+            beta(request), body, actor=actor, base_url=_factory_base_url(instance_url)
         )
 
     @router.post("/v1/gitlab/subgroups/oauth/start")
@@ -2835,7 +3000,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             allow_private=body.allow_private_instance,
             app=app,
             scope="api",
-            base_url=str(request.base_url),
+            base_url=_factory_base_url(instance_url),
             extra={
                 "group_path": body.group_path.strip().strip("/"),
                 "min_access_level": body.min_access_level,
@@ -2942,7 +3107,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 min_access_level=body.min_access_level,
             ),
             actor=actor,
-            base_url=str(request.base_url),
+            base_url=_factory_base_url(body.instance_url or existing["instance_url"]),
             subgroup_id_override=subgroup_id,
             existing_override=existing,
         )
@@ -3000,7 +3165,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             allow_private=bool(subgroup.get("allow_private_instance")),
             app=app,
             scope="read_api read_user",
-            base_url=str(request.base_url),
+            base_url=_factory_base_url(subgroup["instance_url"]),
             extra={"subgroup_id": subgroup_id, "project_id": caller.project.id},
         )
 
@@ -3054,6 +3219,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         subgroup = _subgroup(store, subgroup_id)
         if _subgroup_json(subgroup_id, subgroup)["state"] != "connected":
             raise _invalid("That subgroup needs repair; ask an admin to reconnect it")
+        base_url = _factory_base_url(subgroup["instance_url"])
         repos = await _eligible_for_caller(
             beta(request),
             subgroup_id=subgroup_id,
@@ -3181,7 +3347,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "webhook cannot be disabled safely. Unlink it first, then select it.",
                         code=ErrorCode.CONFLICT,
                     )
-                url = _receiver_url(str(request.base_url), caller.project.id, existing["id"])
+                url = _receiver_url(base_url, caller.project.id, existing["id"])
                 listed = await asyncio.to_thread(gitlab_api.list_webhooks, binding)
                 if not listed.ok or not isinstance(listed.data, list):
                     raise OmnigentError(

@@ -144,7 +144,9 @@ export function GitLabSubgroupsSettings() {
   const subgroupReady =
     Boolean(groupPath.trim()) &&
     (instanceKind !== "self-managed" || Boolean(selfManagedUrl.trim()));
-  const redirectUri = `${window.location.origin}/v1/gitlab/oauth/callback`;
+  const redirectUri =
+    data?.env.factory_redirect_uri ?? "Set OMNIGENT_FACTORY_BASE_URL, restart, then reload";
+  const factoryBaseUrlError = data?.env.factory_base_url_error;
   const selectedInstanceUrl =
     instanceKind === "public" ? PUBLIC_GITLAB_URL : selfManagedUrl.trim().replace(/\/$/, "");
   // The env app is pinned to one instance; it does not apply elsewhere.
@@ -169,6 +171,11 @@ export function GitLabSubgroupsSettings() {
   return (
     <div className="flex max-w-xl flex-col gap-4 text-base [&_label]:font-medium">
       {notice && <p role="status">{notice}</p>}
+      {factoryBaseUrlError && (
+        <p role="alert" className="text-sm">
+          {factoryBaseUrlError}
+        </p>
+      )}
       {data === null && !loadError && (
         <p className="text-muted-foreground text-sm">Loading connected subgroups…</p>
       )}
@@ -495,6 +502,7 @@ export function GitLabSubgroupsSettings() {
             className="w-full"
             disabled={
               busy ||
+              Boolean(factoryBaseUrlError) ||
               !subgroupReady ||
               (!envApplies && (!oauthClientId.trim() || !oauthClientSecret.trim()))
             }
@@ -578,7 +586,7 @@ export function GitLabSubgroupsSettings() {
               <Button
                 variant="outline"
                 className="w-full"
-                disabled={busy || !subgroupReady || !token}
+                disabled={busy || Boolean(factoryBaseUrlError) || !subgroupReady || !token}
                 onClick={() =>
                   void run(async () => {
                     const result = await connectGitLabSubgroup({

@@ -25,6 +25,7 @@ def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
         "socket.getaddrinfo",
         lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
     )
+    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "http://test")
 
 
 async def _save_intake(client: Any, project: str, yaml: str) -> None:
@@ -867,6 +868,9 @@ async def test_per_project_oauth_surface_removed_env_status_via_subgroups(
         "configured": True,
         "instance_url": "https://gitlab.example.com",
         "default_instance_url": "https://gitlab.example.com",
+        "factory_base_url": "http://test",
+        "factory_redirect_uri": "http://test/v1/gitlab/oauth/callback",
+        "factory_base_url_error": None,
     }
     assert "env-client-secret" not in str(listed)
     assert "env-client-id" not in str(listed)
@@ -2016,3 +2020,32 @@ async def test_subgroup_repair_admin_only_and_unlink_keeps_group_webhook(
         headers=headers,
     )
     assert delivery.json()["status"] == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_factory_base_url_required_and_public_for_gitlab_com(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setup fails closed without configured base; private + GitLab.com stops."""
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    monkeypatch.delenv("OMNIGENT_FACTORY_BASE_URL", raising=False)
+    refused = await _link(client, project)
+    assert refused.status_code == 400, refused.text
+    assert "OMNIGENT_FACTORY_BASE_URL" in refused.text
+    assert "restart" in refused.text
+
+    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "https://127.0.0.1")
+    private = await _link(client, project, instance_url="https://gitlab.com")
+    assert private.status_code == 400, private.text
+    assert "GitLab.com cannot reach" in private.text
+
+    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "https://factory.example.com/")
+    created = await _link(client, project, instance_url="https://gitlab.com")
+    assert created.status_code == 200, created.text
+    assert created.json()["webhook_url"] == (
+        f"https://factory.example.com/v1/projects/{project}/gitlab/webhooks/{created.json()['id']}"
+    )
+    assert (
+        gitlab_link._fixed_oauth_redirect_uri(gitlab_link._factory_base_url("https://gitlab.com"))
+        == "https://factory.example.com/v1/gitlab/oauth/callback"
+    )

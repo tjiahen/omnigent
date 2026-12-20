@@ -1174,6 +1174,9 @@ export interface GitLabSubgroups {
     configured?: boolean;
     instance_url?: string | null;
     default_instance_url: string | null;
+    factory_base_url?: string | null;
+    factory_redirect_uri?: string | null;
+    factory_base_url_error?: string | null;
   };
   is_admin?: boolean;
   admin_breadcrumb?: string;

@@ -175,7 +175,9 @@ def test_unlink_purges_secrets_keeps_binding_and_audit(
     gitlab_link._raw_binding(store, "b" * 32, binding_id)
     record(store, "b" * 32, "linked", actor="alice@example.com", binding_id=binding_id)
 
-    async def no_webhook(binding: dict[str, Any], url: str) -> tuple[bool, str]:
+    async def no_webhook(
+        binding: dict[str, Any], url: str | None, *, receiver_path: str | None = None
+    ) -> tuple[bool, str]:
         return True, "removed"
 
     monkeypatch.setattr(gitlab_link, "_remove_repo_webhook", no_webhook)

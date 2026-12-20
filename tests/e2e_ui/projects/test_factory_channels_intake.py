@@ -32,7 +32,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
+from tests._helpers.live_server import find_free_port, isolated_local_server
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
 pytestmark = pytest.mark.min_server_version("0.26.0")
@@ -49,12 +49,15 @@ def channels_server(
 ) -> Iterator[tuple[str, Path]]:
     """A dedicated server with Factory boards on; yields (URL, server tmp dir)."""
     server_tmp = tmp_path_factory.mktemp("channels_server")
+    port = find_free_port()
     with isolated_local_server(
         server_tmp,
+        port=port,
         env={
             "OMNIGENT_FEATURES": "factory,project_kanban",
             "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
             "PYTHONPATH": server_pythonpath(_REPO_ROOT),
+            "OMNIGENT_FACTORY_BASE_URL": f"http://127.0.0.1:{port}",
         },
         executable=server_executable(),
         cwd=compat_server_cwd(),
@@ -69,10 +72,13 @@ def oauth_channels_server(
 ) -> Iterator[tuple[str, Path, Any]]:
     """Server with env GitLab OAuth app pinned to the mock instance."""
     server_tmp = tmp_path_factory.mktemp("oauth_channels_server")
+    port = find_free_port()
     with _MockGitLab() as gitlab:
         with isolated_local_server(
             server_tmp,
+            port=port,
             env={
+                "OMNIGENT_FACTORY_BASE_URL": f"http://127.0.0.1:{port}",
                 "OMNIGENT_FEATURES": "factory,project_kanban",
                 "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
                 "PYTHONPATH": server_pythonpath(_REPO_ROOT),
