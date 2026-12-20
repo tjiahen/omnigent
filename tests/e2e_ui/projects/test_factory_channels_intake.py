@@ -24,7 +24,6 @@ import uuid
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
@@ -232,7 +231,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     assert "mode: live" in intake["yaml"]
 
 
-# --- Full process: create bot token, signed intake, outbox draft approve. ---
+# --- Full process: create bot token, signed intake. ---
 
 _MAINTAINER_TOKEN = "glpat-maintainer-one-time"
 _BOT_TOKEN = "glpat-factory-bot-created"
@@ -376,7 +375,7 @@ def _signed_delivery(
 
 @_DESKTOP
 @pytest.mark.timeout(600)
-def test_channels_full_process_create_bot_signed_intake_outbox(
+def test_channels_full_process_create_bot_signed_intake(
     page: Page, channels_server: tuple[str, Path]
 ) -> None:
     base_url, server_tmp = channels_server
@@ -560,49 +559,4 @@ def test_channels_full_process_create_bot_signed_intake_outbox(
         expect(page.get_by_text("pipeline_failed").first).to_be_visible()
         expect(page.get_by_text("factory-ci").first).to_be_visible()
         expect(page.get_by_text("issue_opened").first).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
-
-        # 4. Outbox draft. No Lead session exists in this fixture, so seed
-        # via channel_outbox.enqueue() — the exact code channel_reply
-        # calls — against the server's database. Destination binding,
-        # draft state and approve/send are the real paths.
-        from omnigent.factory.beta import channel_outbox
-        from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
-
-        store = SqlAlchemyBetaFactoryStore(
-            f"sqlite:///{server_tmp / 'chat.db'}", gate=lambda _project_id: True
-        )
-        row = channel_outbox.enqueue(
-            store,
-            SimpleNamespace(id=project_id, config={}),
-            ticket_id=ticket_id,
-            body="Thanks for reporting — the factory is looking into the widget.",
-            actor_role="lead",
-            session_id="e2e-seed",
-        )
-        assert row["state"] == "pending_draft"
-        assert row["kind"] == "issue" and row["entity_number"] == 7
-
-        page.reload()
-        page.get_by_role("link", name="Channels", exact=True).click()
-        draft = page.get_by_label("Reply draft for issue 7")
-        expect(draft).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("Draft by lead")).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
-        draft.fill(
-            "Thanks for reporting — the factory is looking into the widget. Edited before sending."
-        )
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Approve and send").click()
-        expect(page.get_by_text("Reply sent to issue 7")).to_be_visible(timeout=30_000)
-        page.wait_for_timeout(_BEAT_MS)
-
-        notes = gitlab.captured("POST", "/issues/7/notes")
-        assert len(notes) == 1 and notes[0]["token"] == _BOT_TOKEN
-        assert notes[0]["body"]["body"].endswith("Edited before sending.")
-        # Stream carries the outbound sent row with the GitLab note link.
-        expect(page.get_by_text("outbound_reply").first).to_be_visible()
-        note_link = page.get_by_role("link", name="GitLab note")
-        expect(note_link).to_be_visible()
-        assert (note_link.get_attribute("href") or "").endswith("#note_4242")
         page.wait_for_timeout(_BEAT_MS)

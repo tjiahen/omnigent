@@ -16,17 +16,17 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  approveChannelOutbox,
+  checkGitLabChannelHealth,
   factoryKeys,
   getChannelIntake,
   listChannelEvents,
   listGitLabLinks,
-  listChannelOutbox,
-  rejectChannelOutbox,
+  repairGitLabChannel,
   putChannelIntake,
   rollbackChannelIntake,
   testChannelIntake,
   writeErrorMessage,
+  type GitLabChannelHealth,
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
@@ -60,22 +60,16 @@ export function FactoryProjectChannels({
   const [yaml, setYaml] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmSave, setConfirmSave] = useState(false);
-  const [draftBodies, setDraftBodies] = useState<Record<string, string>>({});
   const [wizardOpen, setWizardOpen] = useState(false);
   const [selectedChannel, setSelectedChannel] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("channel"),
   );
+  const [health, setHealth] = useState<Record<string, GitLabChannelHealth>>({});
 
   const events = useQuery({
     queryKey: [...factoryKeys.channels(projectId), decision],
     queryFn: () => listChannelEvents(projectId, decision === "all" ? null : decision),
     enabled: active,
-  });
-  const outbox = useQuery({
-    queryKey: [...factoryKeys.channels(projectId), "outbox"],
-    queryFn: () => listChannelOutbox(projectId),
-    enabled: active,
-    retry: false,
   });
   const links = useQuery({
     queryKey: factoryKeys.gitlabLinks(projectId),
@@ -118,27 +112,6 @@ export function FactoryProjectChannels({
       ),
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
-  const approveDraft = useMutation({
-    mutationFn: (row: { id: string; body: string }) =>
-      approveChannelOutbox(projectId, row.id, draftBodies[row.id] ?? row.body),
-    onSuccess: (row) => {
-      setNotice(
-        row.state === "sent"
-          ? `Reply sent to ${row.kind} ${row.entity_number}.`
-          : `Reply ${row.state.replaceAll("_", " ")}${row.last_error ? `: ${row.last_error}` : ""}.`,
-      );
-      invalidate();
-    },
-    onError: (error) => setNotice(writeErrorMessage(error)),
-  });
-  const rejectDraft = useMutation({
-    mutationFn: (rowId: string) => rejectChannelOutbox(projectId, rowId),
-    onSuccess: () => {
-      setNotice("Reply draft rejected.");
-      invalidate();
-    },
-    onError: (error) => setNotice(writeErrorMessage(error)),
-  });
   const rollback = useMutation({
     mutationFn: (confirm: boolean) => rollbackChannelIntake(projectId, confirm),
     onSuccess: (saved) => {
@@ -153,13 +126,29 @@ export function FactoryProjectChannels({
     },
   });
 
+  const checkHealth = useMutation({
+    mutationFn: (linkId: string) => checkGitLabChannelHealth(projectId, linkId),
+    onSuccess: (result) =>
+      setHealth((current) => ({ ...current, [result.binding_id]: result })),
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+  const repairChannel = useMutation({
+    mutationFn: (linkId: string) => repairGitLabChannel(projectId, linkId),
+    onSuccess: (result) => {
+      setHealth((current) => ({ ...current, [result.binding_id]: result }));
+      setNotice(
+        (result.steps ?? []).map((step) => `${step.name}: ${step.detail}`).join(" ") ||
+          "Channel repair checked.",
+      );
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+    },
+    onError: (error) => setNotice(writeErrorMessage(error)),
+  });
+
   const channels = links.data?.data ?? [];
   const selected = channels.find((link) => link.id === selectedChannel) ?? null;
   const visibleEvents = (events.data?.items ?? []).filter(
     (item) => !selected || !item.binding_id || item.binding_id === selected.id,
-  );
-  const visibleDrafts = (outbox.data?.items ?? []).filter(
-    (row) => row.state === "pending_draft" && (!selected || row.binding_id === selected.id),
   );
   const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
 
@@ -216,71 +205,65 @@ export function FactoryProjectChannels({
             </div>
           )}
           {(selected ? [selected] : channels).map((link) => (
-            <p key={link.id} className="text-muted-foreground text-sm">
-              {link.project_path ?? `Project ${link.gitlab_project_id}`} · {link.state} · bot{" "}
-              {link.service_account?.configured
-                ? link.service_account.token_state === "needs_repair"
-                  ? "needs repair"
-                  : `configured (${link.service_account.bot_username ?? "bot"})`
-                : "not configured"}{" "}
-              · webhook signed · last delivery{" "}
-              {link.last_delivery_at ? relativeTime(link.last_delivery_at * 1000) : "never"} ·
-              intake v{intake.data?.version ?? 0} · outbound {outbox.data?.mode ?? "draft"} ·{" "}
-              <a className="underline" href="?connections=gitlab">
-                Manage in Connections
-              </a>
-            </p>
+            <div key={link.id} className="flex flex-col gap-1">
+              <p className="text-muted-foreground text-sm">
+                {link.project_path ?? `Project ${link.gitlab_project_id}`} · {link.state} · bot{" "}
+                {link.service_account?.configured
+                  ? link.service_account.token_state === "needs_repair"
+                    ? "needs repair"
+                    : `configured (${link.service_account.bot_username ?? "bot"})`
+                  : "not configured"}{" "}
+                · webhook signed · last delivery{" "}
+                {link.last_delivery_at ? relativeTime(link.last_delivery_at * 1000) : "never"} ·
+                intake v{intake.data?.version ?? 0} ·{" "}
+                <a className="underline" href="?connections=gitlab">
+                  Manage in Connections
+                </a>
+                {canManage && (
+                  <>
+                    {" "}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={checkHealth.isPending}
+                      onClick={() => checkHealth.mutate(link.id)}
+                      aria-label={`Check channel health for ${link.project_path ?? link.gitlab_project_id}`}
+                    >
+                      Check
+                    </Button>{" "}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      loading={repairChannel.isPending}
+                      onClick={() => repairChannel.mutate(link.id)}
+                      aria-label={`Repair channel for ${link.project_path ?? link.gitlab_project_id}`}
+                    >
+                      Repair
+                    </Button>
+                  </>
+                )}
+              </p>
+              {health[link.id] && (
+                <ul aria-label="Channel health" className="text-sm">
+                  {health[link.id].checks.map((item) => (
+                    <li key={item.name}>
+                      {item.ok === true ? "✓" : item.ok === false ? "✗" : "?"} {item.name}:{" "}
+                      {item.detail}
+                    </li>
+                  ))}
+                  {(health[link.id].steps ?? []).map((step) => (
+                    <li key={`step-${step.name}`}>
+                      {step.ok === true ? "✓" : step.ok === false ? "✗" : "?"} repair {step.name}:{" "}
+                      {step.detail}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           ))}
         </section>
       )}
       {notice && !editorOpen && <p className="text-sm">{notice}</p>}
-      {outbox.data && (
-        <section aria-label="Outbound replies" className="flex flex-col gap-2">
-          <h3 className="text-sm font-semibold">Outbound replies · mode {outbox.data.mode}</h3>
-          {visibleDrafts.map((row) => (
-            <div key={row.id} className="flex flex-col gap-2 rounded-md border px-3 py-2">
-              <p className="text-muted-foreground text-xs">
-                Draft by {row.actor_role} → {row.kind} {row.entity_number}
-                {row.url ? (
-                  <>
-                    {" · "}
-                    <a className="underline" href={row.url} target="_blank" rel="noreferrer">
-                      open in GitLab
-                    </a>
-                  </>
-                ) : null}
-              </p>
-              <Textarea
-                aria-label={`Reply draft for ${row.kind} ${row.entity_number}`}
-                value={draftBodies[row.id] ?? row.body}
-                onChange={(event) =>
-                  setDraftBodies((current) => ({ ...current, [row.id]: event.target.value }))
-                }
-              />
-              <div className="flex gap-2">
-                <Button
-                  size="sm"
-                  onClick={() => approveDraft.mutate(row)}
-                  disabled={approveDraft.isPending}
-                >
-                  Approve and send
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => rejectDraft.mutate(row.id)}
-                  disabled={rejectDraft.isPending}
-                >
-                  Reject
-                </Button>
-              </div>
-            </div>
-          ))}
-          {visibleDrafts.length === 0 && (
-            <p className="text-muted-foreground text-sm">No reply drafts waiting.</p>
-          )}
-        </section>
-      )}
       {events.isPending ? (
         <Spinner />
       ) : events.isError ? (
@@ -313,19 +296,6 @@ export function FactoryProjectChannels({
                   </td>
                   <td className="py-1.5 pr-2">
                     {item.entity_key}
-                    {item.outbox?.note_url && item.outbox.state === "sent" ? (
-                      <>
-                        {" · "}
-                        <a
-                          className="underline"
-                          href={item.outbox.note_url}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          GitLab note
-                        </a>
-                      </>
-                    ) : null}
                   </td>
                   <td className="py-1.5 pr-2">
                     {item.decision.replaceAll("_", " ")}

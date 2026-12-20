@@ -3,7 +3,7 @@
 // Sources are extensible: GitLab now; Slack and a custom webhook mapper
 // are labelled later, not faked.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,12 +17,15 @@ import {
 import { Input } from "@/components/ui/input";
 import { getApiBasePath } from "@/lib/basePath";
 import { authenticatedFetch } from "@/lib/identity";
+import { FactoryGitLabOwnerBreadcrumb } from "./FactoryGitLabOwnerBreadcrumb";
 import {
+  checkGitLabChannelHealth,
   createGitLabBotToken,
   createGitLabWebhook,
   factoryKeys,
   getChannelIntake,
   linkGitLabProject,
+  gitlabOAuthSource,
   listGitLabOAuthApps,
   putChannelIntake,
   setGitLabServiceAccount,
@@ -32,7 +35,6 @@ import {
 } from "@/lib/factoryApi";
 
 export const DEFAULT_INTAKE_YAML = `version: 1
-outbound: draft
 intake:
   gitlab:
     pipeline_failed:
@@ -55,10 +57,12 @@ async function signedTestDelivery(
   secret: string,
 ): Promise<void> {
   const body = JSON.stringify({
+    // Inert marker: server drops synthetic tests before any rule acts.
+    channel_test: true,
     object_kind: "issue",
     user: { username: "channel-wizard" },
     project: { id: link.gitlab_project_id },
-    labels: [{ title: "factory" }],
+    labels: [],
     object_attributes: {
       iid: 1,
       action: "open",
@@ -111,7 +115,8 @@ export function FactoryNewChannelWizard({
 }) {
   const queryClient = useQueryClient();
   const [step, setStep] = useState(0);
-  const [instanceUrl, setInstanceUrl] = useState("https://gitlab.com");
+  const [instanceUrl, setInstanceUrl] = useState("");
+  const instanceTouched = useRef(false);
   const [gitlabProjectId, setGitlabProjectId] = useState("");
   const [projectPath, setProjectPath] = useState("");
   const [link, setLink] = useState<GitLabLink | null>(null);
@@ -119,6 +124,8 @@ export function FactoryNewChannelWizard({
   const [botToken, setBotToken] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [tested, setTested] = useState(false);
+  const [showPaste, setShowPaste] = useState(false);
+  const [oauthFailed, setOauthFailed] = useState(false);
 
   const apps = useQuery({
     queryKey: factoryKeys.gitlabOAuthApps(projectId),
@@ -132,9 +139,14 @@ export function FactoryNewChannelWizard({
     enabled: open,
     retry: false,
   });
-  const oauthReady = (apps.data?.data ?? []).some(
-    (app) => app.instance_url === instanceUrl.trim().replace(/\/$/, ""),
-  );
+  // Prefill the service owner's default instance; user override wins.
+  useEffect(() => {
+    const fallback = apps.data?.env.default_instance_url;
+    if (fallback && !instanceTouched.current) setInstanceUrl(fallback);
+  }, [apps.data?.env.default_instance_url]);
+  const oauthSource = gitlabOAuthSource(apps.data, instanceUrl);
+  const oauthReady = oauthSource !== "none";
+  const pasteVisible = !oauthReady || showPaste || oauthFailed;
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
@@ -159,7 +171,11 @@ export function FactoryNewChannelWizard({
   const connectOAuth = useMutation({
     mutationFn: () => startGitLabOAuth(projectId, link?.id ?? ""),
     onSuccess: (result) => window.location.assign(result.authorize_url),
-    onError: fail,
+    onError: (error) => {
+      // Stay on Connect with the paste fallback expanded.
+      setOauthFailed(true);
+      fail(error);
+    },
   });
   const createBot = useMutation({
     mutationFn: () =>
@@ -204,10 +220,24 @@ export function FactoryNewChannelWizard({
     mutationFn: async () => {
       if (!link?.webhook_secret) throw new Error("No signing secret in this session");
       await signedTestDelivery(projectId, link, link.webhook_secret);
+      // Synthetic delivery only proves receiver + signing; gate the
+      // success state on channel health (bot + real GitLab webhook).
+      return checkGitLabChannelHealth(projectId, link.id);
     },
-    onSuccess: () => {
-      setTested(true);
-      setNotice("Signed test delivery accepted ✓ — see it in the stream.");
+    onSuccess: (health) => {
+      if (health.ok) {
+        setTested(true);
+        setNotice(
+          "Signed synthetic test accepted and health checks pass. " +
+            "Send a test from GitLab (Settings → Webhooks → Test) to prove the real webhook.",
+        );
+      } else {
+        const failing = health.checks.filter((check) => check.ok === false);
+        setNotice(
+          "Synthetic test reached the receiver, but channel health fails: " +
+            failing.map((check) => `${check.name} — ${check.detail}`).join(" "),
+        );
+      }
       invalidate();
     },
     onError: fail,
@@ -251,7 +281,11 @@ export function FactoryNewChannelWizard({
               <span>Instance URL</span>
               <Input
                 value={instanceUrl}
-                onChange={(event) => setInstanceUrl(event.target.value)}
+                onChange={(event) => {
+                  instanceTouched.current = true;
+                  setInstanceUrl(event.target.value);
+                }}
+                placeholder="https://gitlab.com"
                 aria-label="Wizard instance URL"
               />
             </label>
@@ -282,68 +316,91 @@ export function FactoryNewChannelWizard({
               Linked {link.project_path ?? `project ${link.gitlab_project_id}`}. Connect the bot and
               signed webhook:
             </p>
-            <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
-              <p className="font-medium">Connect with GitLab OAuth</p>
-              <p className="text-muted-foreground text-xs">
-                {oauthReady
-                  ? "Authorize in GitLab; we mint the bot + webhook and discard your user token."
-                  : "No OAuth app configured for this instance yet — configure it in Connections, or paste a token below."}
-              </p>
-              <div>
-                <Button
-                  size="sm"
-                  disabled={!oauthReady}
-                  loading={connectOAuth.isPending}
-                  onClick={() => connectOAuth.mutate()}
-                >
-                  Connect with GitLab
-                </Button>
+            {oauthReady && (
+              <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+                <p className="font-medium">Connect with GitLab</p>
+                <p className="text-muted-foreground text-xs">
+                  Authorize in GitLab; we mint the bot + webhook and discard your user token.
+                  {oauthSource === "project"
+                    ? " Using this project's OAuth application."
+                    : ""}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    loading={connectOAuth.isPending}
+                    onClick={() => connectOAuth.mutate()}
+                  >
+                    Connect with GitLab
+                  </Button>
+                  {!pasteVisible && (
+                    <button
+                      type="button"
+                      className="text-muted-foreground text-xs underline"
+                      onClick={() => setShowPaste(true)}
+                    >
+                      Use a token instead
+                    </button>
+                  )}
+                </div>
+                {oauthFailed && (
+                  <p role="alert" className="text-destructive text-xs">
+                    OAuth connect failed — paste a token below instead; the repo link is kept.
+                  </p>
+                )}
               </div>
-            </div>
-            <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
-              <p className="font-medium">Paste maintainer token (one-time)</p>
-              <Input
-                type="password"
-                value={maintainerToken}
-                onChange={(event) => setMaintainerToken(event.target.value)}
-                placeholder="glpat-…"
-                autoComplete="off"
-                aria-label="Wizard maintainer token"
-              />
-              <div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!maintainerToken.trim()}
-                  loading={createBot.isPending}
-                  onClick={() => createBot.mutate()}
-                >
-                  Create bot token for me
-                </Button>
-              </div>
-            </div>
-            <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
-              <p className="font-medium">Paste bot token</p>
-              <Input
-                type="password"
-                value={botToken}
-                onChange={(event) => setBotToken(event.target.value)}
-                placeholder="glpat-…"
-                autoComplete="off"
-                aria-label="Wizard bot token"
-              />
-              <div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!botToken.trim()}
-                  loading={saveBot.isPending}
-                  onClick={() => saveBot.mutate()}
-                >
-                  Save bot token
-                </Button>
-              </div>
-            </div>
+            )}
+            {pasteVisible && (
+              <>
+                <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+                  <p className="font-medium">Paste maintainer token (one-time)</p>
+                  <Input
+                    type="password"
+                    value={maintainerToken}
+                    onChange={(event) => setMaintainerToken(event.target.value)}
+                    placeholder="glpat-…"
+                    autoComplete="off"
+                    aria-label="Wizard maintainer token"
+                  />
+                  <div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!maintainerToken.trim()}
+                      loading={createBot.isPending}
+                      onClick={() => createBot.mutate()}
+                    >
+                      Create bot token for me
+                    </Button>
+                  </div>
+                </div>
+                <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+                  <p className="font-medium">Paste bot token</p>
+                  <Input
+                    type="password"
+                    value={botToken}
+                    onChange={(event) => setBotToken(event.target.value)}
+                    placeholder="glpat-…"
+                    autoComplete="off"
+                    aria-label="Wizard bot token"
+                  />
+                  <div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!botToken.trim()}
+                      loading={saveBot.isPending}
+                      onClick={() => saveBot.mutate()}
+                    >
+                      Save bot token
+                    </Button>
+                  </div>
+                </div>
+              </>
+            )}
+            {oauthSource === "none" && apps.data && (
+              <FactoryGitLabOwnerBreadcrumb redirectUri={apps.data.env_redirect_uri} />
+            )}
           </div>
         )}
 
@@ -351,7 +408,7 @@ export function FactoryNewChannelWizard({
           <div className="flex flex-col gap-2 text-sm">
             <p>
               Observe-first defaults: factory-ci on red pipelines, ticket on factory-labelled
-              issues, draft replies. Nothing acts until you flip a rule live.
+              issues. Nothing acts until you flip a rule live.
             </p>
             <pre className="max-h-64 overflow-auto rounded-md border p-3 font-mono text-xs">
               {DEFAULT_INTAKE_YAML}
@@ -379,10 +436,17 @@ export function FactoryNewChannelWizard({
         {step === 4 && (
           <div className="flex flex-col gap-2 text-sm">
             {tested ? (
-              <p role="status">Test delivery in the stream ✓ Channel is live in observe mode.</p>
+              <p role="status">
+                Synthetic test in the stream (inert, no rule acted) and health checks pass.
+                Confirm with a real GitLab webhook test before relying on it.
+              </p>
             ) : link?.webhook_secret ? (
               <>
-                <p>Send a synthetic signed delivery through the real receiver.</p>
+                <p>
+                  Send an inert synthetic signed delivery through the receiver. It proves signing
+                  only — no rule acts, and it does not prove GitLab's webhook is configured;
+                  health checks run right after.
+                </p>
                 <div>
                   <Button
                     size="sm"

@@ -124,12 +124,13 @@ def assert_safe_instance_url(instance_url: str, *, allow_private: bool = False) 
     addresses = [str(literal)] if literal is not None else resolved_addresses(host)
     for raw in addresses:
         address = ipaddress.ip_address(raw)
-        if address in _METADATA_IPS or address.is_loopback or address.is_link_local:
+        if address in _METADATA_IPS:
             raise ValueError("That GitLab host resolves to a blocked address")
         if address.is_multicast or address.is_unspecified or address.is_reserved:
             raise ValueError("That GitLab host resolves to a blocked address")
-        if not address.is_global and not (allow_private and address.is_private):
-            raise ValueError("That GitLab host resolves to a private address")
+        if address.is_loopback or address.is_link_local or not address.is_global:
+            if not allow_private:
+                raise ValueError("That GitLab host resolves to a private address")
 
 
 def _call(
@@ -404,6 +405,38 @@ def create_webhook(
     )
 
 
+def update_webhook(
+    binding: dict[str, Any],
+    hook_id: int,
+    url: str,
+    secret: str,
+    *,
+    signing: bool = True,
+    bearer: bool = False,
+) -> ApiResult:
+    """Fix an existing webhook's URL, triggers and signing token in place."""
+    auth = (
+        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+    )
+    return _call(
+        "PUT",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
+        f"/hooks/{hook_id}",
+        binding["service_token"],
+        allow_private=bool(binding.get("allow_private_instance")),
+        bearer=bearer,
+        json={
+            "url": url,
+            **auth,
+            "issues_events": True,
+            "merge_requests_events": True,
+            "pipeline_events": True,
+            "note_events": True,
+            "enable_ssl_verification": True,
+        },
+    )
+
+
 def create_project_access_token(
     binding: dict[str, Any],
     maintainer_token: str,
@@ -439,6 +472,17 @@ def list_webhooks(binding: dict[str, Any], *, bearer: bool = False) -> ApiResult
         binding["service_token"],
         allow_private=bool(binding.get("allow_private_instance")),
         bearer=bearer,
+    )
+
+
+def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
+    """Protected branches, for the merge-gate prerequisite health item."""
+    return _call(
+        "GET",
+        f"{binding['instance_url']}/api/v4/projects/"
+        f"{binding['gitlab_project_id']}/protected_branches",
+        binding["service_token"],
+        allow_private=bool(binding.get("allow_private_instance")),
     )
 
 
