@@ -322,12 +322,14 @@ DOC_KINDS: dict[str, DocKind] = {
 
 
 def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
-    """Refuse *registry* on duplicate codes or a claim holder outside a project.
+    """Refuse *registry* on duplicate or reserved codes, or a claim holder outside a project.
 
-    :raises ValueError: Naming the first duplicate code or such claim.
+    :raises ValueError: Naming the first duplicate or reserved code, or such claim.
     """
     seen: dict[int, str] = {}
     for name, kind in registry.items():
+        if kind.code < FEATURE_CODE_MIN:
+            raise ValueError(f"kind code {kind.code} is reserved ({name!r} may not use it)")
         if kind.code in seen:
             raise ValueError(
                 f"kind code {kind.code} is shared by {seen[kind.code]!r} and {name!r}"
