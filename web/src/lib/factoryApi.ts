@@ -674,6 +674,11 @@ export interface GitLabLink {
   gitlab_project_id: number;
   project_path: string | null;
   state: "starting" | "active" | "needs_repair";
+  ingress?: "repo" | "subgroup";
+  subgroup_id?: string | null;
+  subgroup_path?: string | null;
+  repo_state?: string;
+  bot_scope?: "repo" | "subgroup";
   linked_at: number | null;
   last_delivery_at: number | null;
   linked_by?: string | null;
@@ -686,6 +691,7 @@ export interface GitLabLink {
     bot_username: string | null;
     expires_at: number | null;
     token_state: "ok" | "needs_repair" | null;
+    scope?: "repo" | "subgroup";
   };
   webhook_path?: string;
   triggers?: string[];
@@ -1230,6 +1236,101 @@ export function unlinkGitLabProject(
   });
 }
 
+export interface GitLabSubgroup {
+  id: string;
+  instance_url: string;
+  group_id: number;
+  group_path: string;
+  state: "disconnected" | "connecting" | "connected" | "needs_repair";
+  bot_username: string | null;
+  bot_scope?: "subgroup";
+  min_access_level: 30 | 40 | 50;
+  min_access_label: "Developer" | "Maintainer" | "Owner";
+  expires_at: number | null;
+  last_delivery_at: number | null;
+  webhook_configured: boolean;
+  detail?: string | null;
+}
+
+export interface GitLabSubgroups {
+  data: GitLabSubgroup[];
+  env: { default_instance_url: string | null };
+  is_admin?: boolean;
+  admin_breadcrumb?: string;
+}
+
+export function listGitLabSubgroupsAdmin(): Promise<GitLabSubgroups> {
+  return request("/v1/gitlab/subgroups");
+}
+
+export function connectGitLabSubgroup(change: {
+  instance_url: string;
+  group_id: number;
+  group_path: string;
+  min_access_level?: 30 | 40 | 50;
+  token: string;
+  webhook_secret?: string;
+  expires_at?: number;
+  allow_private_instance?: boolean;
+}): Promise<GitLabSubgroup> {
+  return send("/v1/gitlab/subgroups", "POST", change, true);
+}
+
+export function disconnectGitLabSubgroup(id: string): Promise<GitLabSubgroup> {
+  return request(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function updateGitLabSubgroup(
+  id: string,
+  minAccessLevel: 30 | 40 | 50,
+): Promise<GitLabSubgroup> {
+  return send(
+    `/v1/gitlab/subgroups/${encodeURIComponent(id)}`,
+    "PATCH",
+    { min_access_level: minAccessLevel },
+    true,
+  );
+}
+
+
+export function listProjectGitLabSubgroups(projectId: string): Promise<GitLabSubgroups> {
+  return request(projectPath(projectId, "/gitlab/subgroups"));
+}
+
+export interface MaintainerRepo {
+  gitlab_project_id: number;
+  project_path: string;
+  access_level: number;
+  selected: boolean;
+}
+
+export function listMaintainerRepos(
+  projectId: string,
+  subgroupId: string,
+  maintainerToken: string,
+): Promise<{ data: MaintainerRepo[]; empty_detail: string | null }> {
+  return send(
+    projectPath(projectId, `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/repos/list`),
+    "POST",
+    { maintainer_token: maintainerToken },
+    true,
+  );
+}
+
+export function selectSubgroupRepos(
+  projectId: string,
+  subgroupId: string,
+  maintainerToken: string,
+  gitlabProjectIds: number[],
+): Promise<{ data: GitLabLink[] }> {
+  return send(
+    projectPath(projectId, `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/repos`),
+    "POST",
+    { maintainer_token: maintainerToken, gitlab_project_ids: gitlabProjectIds },
+    true,
+  );
+}
+
 /** One channel event decision; live rules act, observe rules only record. */
 export interface ChannelEvent {
   source: string;
@@ -1269,6 +1370,7 @@ export interface ChannelEvent {
     entity_kind: string;
     entity_number: number | null;
     url: string;
+    external_ref?: string;
     title: string;
     status: string;
     failed_jobs: string[];
@@ -1291,6 +1393,7 @@ export interface ChannelIntake {
 export function listChannelEvents(
   projectId: string,
   decision: string | null = null,
+  bindingId: string | null = null,
 ): Promise<{
   items: ChannelEvent[];
   next_offset: number | null;
@@ -1298,7 +1401,10 @@ export function listChannelEvents(
   observe_only: boolean;
 }> {
   return request(
-    projectPath(projectId, `/factory/channels/events${query({ decision, limit: PAGE })}`),
+    projectPath(
+      projectId,
+      `/factory/channels/events${query({ decision, binding_id: bindingId, limit: PAGE })}`,
+    ),
   );
 }
 
@@ -2299,4 +2405,17 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   const response = await authenticatedFetch(url, { signal });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
+}
+
+export function recheckMaintainerRepos(
+  projectId: string,
+  subgroupId: string,
+  maintainerToken: string,
+): Promise<{ data: GitLabLink[] }> {
+  return send(
+    projectPath(projectId, `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/repos/recheck`),
+    "POST",
+    { maintainer_token: maintainerToken },
+    true,
+  );
 }

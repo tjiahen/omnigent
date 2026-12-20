@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import uuid
 from typing import Any
@@ -35,9 +36,6 @@ async def _save_intake(client: Any, project: str, yaml: str) -> None:
     assert response.status_code == 200, response.text
 
 
-LIVE_TICKET = (
-    "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
-)
 LIVE_LEAD = "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: lead\n"
 
 # Tests drain explicitly with an injected clock; no worker races, no sleeps.
@@ -182,25 +180,23 @@ async def test_only_the_owner_changes_links_and_second_claim_conflicts(
 
 
 @pytest.mark.asyncio
-async def test_webhook_creates_one_ticket_and_hard_rules_hold(
+async def test_webhook_pipes_to_lead_and_hard_rules_hold(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
-    await _save_intake(client, project, LIVE_TICKET)
+    await _save_intake(client, project, LIVE_LEAD)
     bad = await _deliver(client, project, binding, _issue(), secret="wrong")
     assert bad.status_code == 403
-
-    live_ticket = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
-    )
-    assert (
-        await client.put(
-            f"/v1/projects/{project}/factory/channels/intake",
-            json={"yaml": live_ticket, "confirm_multi_live": True},
-        )
-    ).status_code == 200
 
     delivery = uuid.uuid4().hex
     first = await _deliver(client, project, binding, _issue(), delivery=delivery)
@@ -229,9 +225,11 @@ async def test_webhook_creates_one_ticket_and_hard_rules_hold(
     listed = (await client.get(_links(project))).json()["data"]
     assert listed[0]["state"] == "active" and listed[0]["last_delivery_at"]
 
+    assert len(forwards) == 1
+    assert "external_ref: https://gitlab.example.com/group/project/-/issues/7" in forwards[0]
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
     items = tickets.items if hasattr(tickets, "items") else tickets
-    assert len(items) == 1
+    assert len(items) == 0
 
 
 @pytest.mark.asyncio
@@ -528,11 +526,19 @@ async def test_enrichment_failure_and_no_token_degrade(
     import httpx
 
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
-    await _save_intake(client, project, LIVE_TICKET)
+    await _save_intake(client, project, LIVE_LEAD)
 
-    # No token: ticket from the webhook payload alone.
+    # No token: Lead envelope from the webhook payload alone.
     await _deliver(client, project, binding, _issue())
     _drain(app, project)
 
@@ -543,11 +549,12 @@ async def test_enrichment_failure_and_no_token_degrade(
 
     _mock_gitlab(monkeypatch, handler)
     assert (await _set_token(client, project, binding)).status_code == 200
-    # GraphQL 500: ticket still created from the webhook payload alone.
+    # GraphQL 500: Lead still gets the envelope from the payload alone.
     await _deliver(client, project, binding, _issue(21))
     _drain(app, project)
+    assert len(forwards) == 2
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
-    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 2
+    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
 
 
 @pytest.mark.asyncio
@@ -1141,12 +1148,7 @@ async def test_env_oauth_app_precedence_and_fixed_callback(
     )
     assert saved.status_code == 200, saved.text
     listed = (await client.get(f"{base}/oauth-app")).json()
-    assert listed["env"] == {
-        "configured": True,
-        "instance_url": "https://gitlab.example.com",
-        "default_instance_url": "https://gitlab.example.com",
-    }
-    assert listed["env_redirect_uri"].endswith("/v1/gitlab/oauth/callback")
+    assert listed["env"] == {"default_instance_url": "https://gitlab.example.com"}
     assert "env-client-secret" not in str(listed)
     assert "env-client-id" not in str(listed)
 
@@ -1460,3 +1462,236 @@ async def test_channels_worker_env_off_starts_nothing(
     assert gitlab_link._channels_worker_enabled() is False
     monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER")
     assert gitlab_link._channels_worker_enabled() is True
+
+
+def test_onboarding_statechart_refuses_impossible_transitions() -> None:
+    from omnigent.factory.beta import channel_state
+
+    assert (
+        channel_state.subgroup_transition("disconnected", channel_state.SubgroupState.CONNECTING)
+        is channel_state.SubgroupState.CONNECTING
+    )
+    with pytest.raises(ValueError, match="disconnected -> connected"):
+        channel_state.subgroup_transition("disconnected", channel_state.SubgroupState.CONNECTED)
+    with pytest.raises(ValueError, match="unselected -> selected_live"):
+        channel_state.repo_transition("unselected", channel_state.RepoState.SELECTED_LIVE)
+    assert (
+        channel_state.repo_transition("disabled", channel_state.RepoState.SELECTED_OBSERVE)
+        is channel_state.RepoState.SELECTED_OBSERVE
+    )
+
+
+@pytest.mark.asyncio
+async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    # Non-admin cannot use admin subgroup setup; breadcrumb is available.
+    refused = await client.get("/v1/gitlab/subgroups")
+    assert refused.status_code == 403, refused.text
+    listed = await client.get(f"/v1/projects/{project}/gitlab/subgroups")
+    assert listed.status_code == 200 and "Settings" in listed.json()["admin_breadcrumb"]
+    app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
+
+    deleted_hooks: list[str] = []
+    group_hook_payloads: list[dict[str, Any]] = []
+    project_queries: list[str] = []
+    a_binding_id = ""
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path in ("/api/v4/groups/7", "/api/v4/groups/8"):
+            group_id = int(path.rsplit("/", 1)[1])
+            return httpx.Response(
+                200,
+                json={
+                    "id": group_id,
+                    "full_path": "innersource" if group_id == 7 else "other-root",
+                },
+            )
+        if path in ("/api/v4/groups/7/hooks", "/api/v4/groups/8/hooks"):
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            group_hook_payloads.append(json.loads(request.content))
+            return httpx.Response(201, json={"id": 99})
+        if path == "/api/v4/projects":
+            project_queries.append(str(request.url))
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 42,
+                        "path_with_namespace": "innersource/project",
+                        "permissions": {"project_access": {"access_level": 40}},
+                    },
+                    {
+                        "id": 43,
+                        "path_with_namespace": "innersource/other",
+                        "permissions": {"group_access": {"access_level": 50}},
+                    },
+                    {
+                        "id": 44,
+                        "path_with_namespace": "innersource/dev-only",
+                        "permissions": {"project_access": {"access_level": 30}},
+                    },
+                    {
+                        "id": 45,
+                        "path_with_namespace": "elsewhere/project",
+                        "permissions": {"project_access": {"access_level": 50}},
+                    },
+                ],
+            )
+        if path == "/api/v4/projects/43/hooks" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 5,
+                        "url": f"http://test/v1/projects/{project}/gitlab/webhooks/{a_binding_id}",
+                    }
+                ],
+            )
+        if path == "/api/v4/projects/43/hooks/5" and request.method == "DELETE":
+            deleted_hooks.append(path)
+            return httpx.Response(204)
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    for group_id, group_path, min_access in (
+        (7, "innersource", 30),
+        (8, "other-root", None),
+    ):
+        body = {
+            "instance_url": "https://gitlab.example.com",
+            "group_id": group_id,
+            "group_path": group_path,
+            "token": "group-secret-token",
+            "webhook_secret": "whsec_" + "A" * 43 + "=",
+        }
+        if min_access is not None:
+            body["min_access_level"] = min_access
+        connected = await client.post("/v1/gitlab/subgroups", json=body)
+        assert connected.status_code == 200, connected.text
+        assert connected.json()["state"] == "connected"
+        assert connected.json()["bot_scope"] == "subgroup"
+        assert connected.json()["min_access_level"] == (min_access or 40)
+        assert "group-secret-token" not in connected.text
+        assert body["webhook_secret"] not in connected.text
+    assert group_hook_payloads[0]["signing_token"] == "whsec_" + "A" * 43 + "="
+    oauth_start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 7,
+            "group_path": "innersource",
+        },
+    )
+    assert oauth_start.status_code in (404, 405)  # subgroup setup is paste-only
+    invalid_floor = await client.post(
+        "/v1/gitlab/subgroups",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 9,
+            "group_path": "bad-floor",
+            "token": "group-secret-token",
+            "min_access_level": 35,
+        },
+    )
+    assert invalid_floor.status_code == 422
+    subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    assert len(subgroups) == 2
+    subgroup = next(item for item in subgroups if item["group_path"] == "innersource")
+
+    repos = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert repos.status_code == 200, repos.text
+    assert [repo["gitlab_project_id"] for repo in repos.json()["data"]] == [42, 43, 44]
+    assert "min_access_level=30" in project_queries[-1]
+    assert "maintainer-secret" not in repos.text
+
+    selected = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [42]},
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["data"][0]["ingress"] == "subgroup"
+    assert selected.json()["data"][0]["repo_state"] == "selected_observe"
+    assert selected.json()["data"][0]["bot_scope"] == "subgroup"
+    assert selected.json()["data"][0]["service_account"]["scope"] == "subgroup"
+    assert selected.json()["data"][0]["service_account"]["configured"] is True
+    stored_binding = app.state.factory.beta.get_doc(
+        project, gitlab_link.BINDING_KIND, selected.json()["data"][0]["id"]
+    )
+    assert stored_binding is not None
+    assert stored_binding.payload["service_token"] is None  # one bot, on subgroup only
+
+    # Existing per-repo channel switches only after its webhook is disabled.
+    a_binding = (
+        await _link(
+            client,
+            project,
+            gitlab_project_id=43,
+            project_path="innersource/other",
+        )
+    ).json()
+    a_binding_id = a_binding["id"]
+    assert (await _set_token(client, project, a_binding)).status_code == 200
+    switched = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [43]},
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["data"][0]["ingress"] == "subgroup"
+    assert deleted_hooks == ["/api/v4/projects/43/hooks/5"]
+
+    raised = await client.patch(
+        f"/v1/gitlab/subgroups/{subgroup['id']}", json={"min_access_level": 50}
+    )
+    assert raised.status_code == 200 and raised.json()["min_access_label"] == "Owner"
+    owner_repos = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert [repo["gitlab_project_id"] for repo in owner_repos.json()["data"]] == [43]
+    assert "min_access_level=50" in project_queries[-1]
+
+    store = app.state.factory.beta
+    subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    delivery = await client.post(
+        f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
+        json=_issue(),
+        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+    )
+    assert delivery.status_code == 200 and delivery.json()["status"] == "accepted"
+    unselected = _issue()
+    unselected["project"] = {"id": 999}
+    ignored = await client.post(
+        f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
+        json=unselected,
+        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+    )
+    assert ignored.json()["status"] == "ignored_unselected"
+
+    # Expired subgroup token is needs-repair and picker refuses selection.
+    gitlab_link._save_subgroup(
+        store,
+        subgroup["id"],
+        {**subgroup_payload, "service_token_expires_at": 1},
+    )
+    repaired = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    assert next(item for item in repaired if item["id"] == subgroup["id"])["state"] == (
+        "needs_repair"
+    )
+    refused_select = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert refused_select.status_code == 400

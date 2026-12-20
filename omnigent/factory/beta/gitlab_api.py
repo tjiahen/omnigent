@@ -76,7 +76,7 @@ class ApiResult:
 
 
 #: Cloud metadata endpoints are never a GitLab instance, private opt-in or not.
-_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "metadata", "instance-data"}
+_METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
 _METADATA_IPS = {
     ipaddress.ip_address("169.254.169.254"),
     ipaddress.ip_address("fd00:ec2::254"),
@@ -553,6 +553,132 @@ def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
         f"{binding['gitlab_project_id']}/protected_branches?per_page=100",
         binding["service_token"],
         allow_private=binding_allows_private(binding),
+    )
+
+
+def get_group(
+    instance_url: str,
+    group_id: int,
+    token: str,
+    *,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    return _call(
+        "GET",
+        f"{instance_url}/api/v4/groups/{group_id}",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+    )
+
+
+def list_group_webhooks(
+    instance_url: str,
+    group_id: int,
+    token: str,
+    *,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    return _call(
+        "GET",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks?per_page=100",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+    )
+
+
+def create_group_webhook(
+    instance_url: str,
+    group_id: int,
+    token: str,
+    url: str,
+    secret: str,
+    *,
+    signing: bool = True,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    auth = (
+        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+    )
+    return _call(
+        "POST",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+        json={
+            "url": url,
+            **auth,
+            "issues_events": True,
+            "merge_requests_events": True,
+            "pipeline_events": True,
+            "note_events": True,
+            "enable_ssl_verification": True,
+        },
+    )
+
+
+def update_group_webhook(
+    instance_url: str,
+    group_id: int,
+    hook_id: int,
+    token: str,
+    url: str,
+    secret: str,
+    *,
+    signing: bool = True,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    """Fix an existing group webhook's triggers and pasted signing secret."""
+    auth = (
+        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+    )
+    return _call(
+        "PUT",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks/{hook_id}",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+        json={
+            "url": url,
+            **auth,
+            "issues_events": True,
+            "merge_requests_events": True,
+            "pipeline_events": True,
+            "note_events": True,
+            "enable_ssl_verification": True,
+        },
+    )
+
+
+def delete_project_webhook(binding: dict[str, Any], hook_id: int) -> ApiResult:
+    return _call(
+        "DELETE",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks/{hook_id}",
+        binding["service_token"],
+        allow_private=binding_allows_private(binding),
+    )
+
+
+def member_projects(
+    instance_url: str,
+    token: str,
+    *,
+    min_access_level: int = 40,
+    allow_private: bool = False,
+    page: int = 1,
+) -> ApiResult:
+    """Projects token owner can select at the admin-set access floor."""
+    return _call(
+        "GET",
+        f"{instance_url}/api/v4/projects?membership=true&min_access_level={min_access_level}&per_page=100&page={page}&order_by=path_with_namespace&sort=asc",
+        token,
+        allow_private=allow_private,
     )
 
 

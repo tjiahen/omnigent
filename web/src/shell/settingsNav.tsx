@@ -282,8 +282,8 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
   // `/v1/me` (mode-agnostic) so the group appears for admins under OIDC too,
   // not just accounts deploys. Non-admins never see it.
   const isAdmin = useIsAdmin();
-  const integrationsEnabled =
-    info !== "loading" && (info.enabled_connections ?? []).some((provider) => provider !== "mcp");
+  // GitLab subgroup admin setup lives here even without sandbox providers.
+  const integrationsEnabled = info !== "loading";
   const mcpEnabled = info !== "loading" && (info.enabled_connections ?? []).includes("mcp");
   return settingsNavGroups(
     hasAuthSession,

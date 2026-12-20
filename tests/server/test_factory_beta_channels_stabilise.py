@@ -23,15 +23,6 @@ def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
 
 
-@pytest.fixture(autouse=True)
-def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Example hosts resolve public; SSRF checks fail closed on real DNS."""
-    monkeypatch.setattr(
-        "socket.getaddrinfo",
-        lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
-    )
-
-
 def _forwards(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []

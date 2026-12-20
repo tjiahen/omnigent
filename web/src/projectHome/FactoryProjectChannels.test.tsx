@@ -11,6 +11,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     items: [
       {
         source: "gitlab",
+        binding_id: "binding-1",
         external_id: "delivery-1",
         entity_key: "gitlab:pipeline:9",
         type: "pipeline_failed",
@@ -58,6 +59,21 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
           bot_username: "factory-bot",
           expires_at: null,
           token_state: "ok",
+        },
+      },
+      {
+        id: "binding-2",
+        instance_url: "https://gitlab.example.com",
+        gitlab_project_id: 43,
+        project_path: "group/other",
+        state: "starting",
+        linked_at: 1797000000,
+        last_delivery_at: null,
+        service_account: {
+          configured: false,
+          bot_username: null,
+          expires_at: null,
+          token_state: null,
         },
       },
     ],
@@ -124,6 +140,52 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     last_delivery_at: null,
     webhook_secret: "whsec_dGVzdA==",
   })),
+  listProjectGitLabSubgroups: vi.fn(async () => ({
+    data: [
+      {
+        id: "subgroup-1",
+        instance_url: "https://gitlab.example.com",
+        group_id: 7,
+        group_path: "innersource",
+        state: "connected",
+        bot_username: "factory-bot",
+        bot_scope: "subgroup",
+        min_access_level: 30,
+        min_access_label: "Developer",
+        expires_at: null,
+        last_delivery_at: null,
+        webhook_configured: true,
+      },
+    ],
+    env: { default_instance_url: null },
+    is_admin: false,
+    admin_breadcrumb: "Ask an Omnigent admin to connect the GitLab subgroup.",
+  })),
+  listMaintainerRepos: vi.fn(async () => ({
+    data: [
+      {
+        gitlab_project_id: 44,
+        project_path: "innersource/new-repo",
+        access_level: 40,
+        selected: false,
+      },
+    ],
+    empty_detail: null,
+  })),
+  selectSubgroupRepos: vi.fn(async () => ({
+    data: [
+      {
+        id: "binding-3",
+        instance_url: "https://gitlab.example.com",
+        gitlab_project_id: 44,
+        project_path: "innersource/new-repo",
+        state: "starting",
+        ingress: "subgroup",
+        linked_at: null,
+        last_delivery_at: null,
+      },
+    ],
+  })),
   testChannelIntake: vi.fn(async () => ({
     tested: 1,
     would_route: 1,
@@ -139,16 +201,36 @@ afterEach(() => {
 });
 
 describe("FactoryProjectChannels", () => {
-  it("shows one channel with section rail and readable stream", async () => {
+  it("shows channel switcher, section rail and readable stream", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
         <FactoryProjectChannels projectId="project-1" active canManage />
       </QueryClientProvider>,
     );
-    // Repo header, no selector, no New channel while linked.
-    expect(await screen.findByText("group/project")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "+ New channel" })).not.toBeTruthy();
+    // Top switcher (repo + status) and New channel stay available with
+    // multiple GitLab channels linked.
+    const switcher = await screen.findByLabelText("Switch channel");
+    expect(switcher.textContent).toContain("group/project");
+    expect(switcher.textContent).toContain("active");
+    expect(screen.getByRole("button", { name: "+ New channel" })).toBeTruthy();
+    expect(await screen.findByText("Add repos")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connected subgroup" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Instance-level factory setup" })).toBeTruthy();
+    expect(screen.getByLabelText("Connected subgroup")).toHaveValue("subgroup-1");
+    fireEvent.change(screen.getByLabelText("Developer token for subgroup repos"), {
+      target: { value: "maintainer-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "List my Developer repos" }));
+    expect(await screen.findByText("innersource/new-repo")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Select innersource/new-repo"));
+    fireEvent.click(screen.getByRole("button", { name: "Select repos (observe)" }));
+    expect(await screen.findByText(/Selected 1 repo channel/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Instance-level factory setup" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select repo on this instance" }));
+    expect(await screen.findByText("New channel")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
     expect(screen.queryByText(/Slack/)).not.toBeTruthy();
     // Readable stream: plain event, pipeline id + MR, would-wake decision.
     expect(await screen.findByText("Pipeline failed")).toBeTruthy();

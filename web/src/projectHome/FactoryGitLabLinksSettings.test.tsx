@@ -55,11 +55,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
       },
     ],
     redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
-    env: {
-      configured: false,
-      instance_url: null,
-      default_instance_url: "https://gitlab.example.com",
-    },
+    env: { configured: false, instance_url: null, default_instance_url: "https://gitlab.example.com" },
     env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
   })),
   setGitLabOAuthApp: vi.fn(async () => ({
@@ -168,9 +164,7 @@ describe("FactoryGitLabLinksSettings", () => {
     expect(breadcrumb).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET/)).not.toBeInTheDocument();
     // Paste fallback collapsed behind the toggle in project-app state.
-    expect(
-      screen.queryByLabelText("Service account token for group/project"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Service account token for group/project")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Use a token instead" }));
     expect(screen.getByLabelText("Service account token for group/project")).toBeInTheDocument();
   });
@@ -179,11 +173,7 @@ describe("FactoryGitLabLinksSettings", () => {
     vi.mocked(factoryApi.listGitLabOAuthApps).mockResolvedValue({
       data: [],
       redirect_uri: "https://omnigent.example.com/v1/projects/project-1/gitlab/oauth/callback",
-      env: {
-        configured: true,
-        instance_url: "https://gitlab.example.com",
-        default_instance_url: "https://gitlab.example.com",
-      },
+      env: { configured: true, instance_url: "https://gitlab.example.com", default_instance_url: "https://gitlab.example.com" },
       env_redirect_uri: "https://omnigent.example.com/v1/gitlab/oauth/callback",
     });
     renderSettings();

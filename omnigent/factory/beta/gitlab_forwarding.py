@@ -566,81 +566,6 @@ def _finish_ticket_mapping(
         )
 
 
-def _channels_ticket(
-    factory: FactoryRuntime,
-    project: Project,
-    binding: dict[str, Any],
-    event: dict[str, Any],
-    summaries: list[dict[str, Any]],
-) -> str:
-    """Deterministic ticket create-or-comment for a live ``do: ticket`` rule."""
-    store = factory.beta
-    mapped = _mapped_ticket(store, project.id, binding, event)
-    if mapped is not None:
-        ticket_id = mapped["ticket_id"]
-        digest = "; ".join(
-            f"{item['type']} !{item['entity_number']}"
-            + (f" ({item['url']})" if item.get("url") else "")
-            for item in summaries
-        )
-        appended = factory.tickets.append_event(
-            project.id,
-            ticket_id,
-            kind="comment",
-            payload={
-                "text": defuse_tags(f"GitLab channel event: {digest}", WRAPPER_TAGS),
-                "source": {"gitlab": True, "channels": True},
-            },
-            actor=EventActor(user_id=project.user_id),
-        )
-        if appended is not None:
-            factory.ticket_events_written(appended)
-            return ticket_id
-        # Mapped ticket is gone: recreate and remap instead of failing.
-    kind = "merge_request" if event["entity_kind"] in ("pipeline", "mr") else event["entity_kind"]
-    key = _ticket_key(binding, kind, event["entity_number"])
-    # A stale mapping (ticket deleted) is replaced, not claimed over.
-    if mapped is not None and hasattr(store, "delete_doc"):
-        store.delete_doc(project.id, TICKET_KIND, key)
-    token = _claim_ticket_mapping(
-        store,
-        project.id,
-        key,
-        kind=kind,
-        entity_number=event["entity_number"],
-        url=event["url"],
-        force=mapped is not None,
-    )
-    if token is None:
-        winner = _mapped_ticket(store, project.id, binding, event)
-        if winner is not None and winner.get("ticket_id"):
-            return str(winner["ticket_id"])
-        raise OmnigentError("Ticket creation in progress", code=ErrorCode.CONFLICT)
-    try:
-        ticket_id = _create_ticket(factory, project, binding, event)
-    except Exception:
-        if hasattr(store, "delete_doc"):
-            store.delete_doc(project.id, TICKET_KIND, key)
-        raise
-    _finish_ticket_mapping(
-        store,
-        project.id,
-        key,
-        token,
-        {
-            "ticket_id": ticket_id,
-            "kind": kind,
-            "entity_number": event["entity_number"],
-            "url": event["url"],
-            "binding_id": binding.get("_id"),
-            "instance_url": binding.get("instance_url"),
-            "gitlab_project_id": binding.get("gitlab_project_id"),
-            "confidential": bool(event.get("confidential")),
-        },
-    )
-    return ticket_id
-
-
 RETRYABLE_REASONS = frozenset(
     {"lead_not_started", "runner_offline", "delivery_unavailable", "delivery_refused"}
 )
@@ -668,14 +593,6 @@ def _act(
     try:
         if action == "ignore":
             return {"decision": "routed", "reason": "rule_ignore", "action": action}
-        if action == "ticket":
-            ticket_id = _channels_ticket(factory, project, binding, event, summaries)
-            return {
-                "decision": "routed",
-                "reason": "mode_live",
-                "action": action,
-                "ticket_id": ticket_id,
-            }
         enrichment_note = None
         if event.get("entity_kind") in ("pipeline", "mr"):
             enrichment, token_rejected = gitlab_api.enrich(binding, event)
@@ -719,46 +636,11 @@ def _escalate(
     cap: int,
     attempts: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Attempt cap reached: human-visible escalation, no further Lead wake.
-
-    Stream row carries the evidence; a mapped ticket gets one deterministic
-    comment per cap episode (reset by pipeline success).
-    """
+    """Attempt cap reached: stream escalation, no further Lead wake."""
+    del binding, event  # Stream evidence only; no ticket create/comment.
     evidence = {"cap": cap, "attempts": attempts, "needs_you": True}
-    store = factory.beta
-    # Comment first, mark after: marking first made the check below
-    # always true, so the comment never posted. A crash between the
-    # two may re-comment once; never commenting is worse.
-    if not channels.escalated_since_success(store, project.id, rule_name, entity_key):
-        mapped = _mapped_ticket(store, project.id, binding, event)
-        if mapped is not None:
-            lines = [
-                f"Channels rule {rule_name} hit its attempt cap ({cap}) for "
-                f"{entity_key}; no further Lead wakes until pipeline success.",
-                "Attempts:",
-            ]
-            for attempt in attempts:
-                lines.append(
-                    f"- run {attempt.get('run_id')} at {attempt.get('commit')}: "
-                    f"failed jobs {', '.join(attempt.get('failed_jobs') or []) or 'unknown'}"
-                )
-            appended = factory.tickets.append_event(
-                project.id,
-                mapped["ticket_id"],
-                kind="comment",
-                payload={
-                    "text": defuse_tags("\n".join(lines), WRAPPER_TAGS),
-                    "source": {"gitlab": True, "channels": "escalation"},
-                },
-                actor=EventActor(user_id=project.user_id),
-                latest_update="Needs you: attempt cap",
-            )
-            if appended is not None:
-                factory.ticket_events_written(appended)
-                evidence["ticket_id"] = mapped["ticket_id"]
-    channels.mark_escalated(store, project.id, rule_name, entity_key)
+    channels.mark_escalated(factory.beta, project.id, rule_name, entity_key)
     return {"decision": "escalated", "reason": "attempt_cap", "escalation": evidence}
-
 
 def _revoked(binding: dict[str, Any]) -> bool:
     """Bot token explicitly removed: pending live actions must not act."""

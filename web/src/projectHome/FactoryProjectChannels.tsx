@@ -1,6 +1,6 @@
-// Channels: one linked repo per Factory project (v0). Left rail sections
-// for that channel — Stream, Intake rules, Health, Setup. Observe rules
-// only record what would happen; live rules act once.
+// Channels: multiple GitLab repos per Factory project. Top switcher picks
+// the channel; left rail sections show Stream, Intake rules, Health, Setup
+// for it. Observe records only; live rules pipe the envelope to Lead.
 
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -13,6 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -28,9 +29,11 @@ import {
   writeErrorMessage,
   type ChannelEvent,
   type GitLabChannelHealth,
+  type GitLabLink,
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
+import { FactorySubgroupPicker } from "./FactorySubgroupPicker";
 
 const SECTIONS = ["Stream", "Intake rules", "Health", "Setup"] as const;
 type Section = (typeof SECTIONS)[number];
@@ -88,14 +91,13 @@ const REASON_LABEL: Record<string, string> = {
 };
 
 function decisionLabel(item: ChannelEvent): string {
-  const ticket = item.action === "ticket";
   switch (item.decision) {
     case "would_route":
-      return ticket ? "Would create ticket" : "Would wake Lead";
+      return "Would wake Lead";
     case "would_batch":
       return "Would batch";
     case "routed":
-      return ticket ? "Created ticket" : item.action === "ignore" ? "Ignored" : "Woke Lead";
+      return item.action === "ignore" ? "Ignored" : "Woke Lead";
     case "batched":
       return "Batched";
     case "pending":
@@ -153,6 +155,20 @@ const MAPPER_PRESET: [string, string][] = [
   ["Comment added", "note_created · actor, entity number"],
 ];
 
+function channelLabel(channel: GitLabLink): string {
+  return channel.project_path ?? `Project ${channel.gitlab_project_id}`;
+}
+
+function channelStatus(channel: GitLabLink): string {
+  if (channel.service_account?.token_state === "needs_repair") return "needs repair";
+  return channel.state;
+}
+
+function channelDot(channel: GitLabLink): string {
+  if (channel.service_account?.token_state === "needs_repair") return "bg-amber-500";
+  return channel.service_account?.configured ? "bg-emerald-500" : "bg-muted-foreground/40";
+}
+
 export function FactoryProjectChannels({
   projectId,
   active,
@@ -171,13 +187,10 @@ export function FactoryProjectChannels({
   const [confirmSave, setConfirmSave] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [health, setHealth] = useState<Record<string, GitLabChannelHealth>>({});
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("channel"),
+  );
 
-  const events = useQuery({
-    queryKey: factoryKeys.channels(projectId),
-    queryFn: () => listChannelEvents(projectId, null),
-    enabled: active,
-    refetchInterval: active ? 5_000 : false,
-  });
   const links = useQuery({
     queryKey: factoryKeys.gitlabLinks(projectId),
     queryFn: () => listGitLabLinks(projectId),
@@ -188,6 +201,15 @@ export function FactoryProjectChannels({
     queryKey: [...factoryKeys.channels(projectId), "intake"],
     queryFn: () => getChannelIntake(projectId),
     enabled: active,
+  });
+
+  const channelList = links.data?.data ?? [];
+  const channel = channelList.find((item) => item.id === selectedId) ?? channelList[0] ?? null;
+  const events = useQuery({
+    queryKey: [...factoryKeys.channels(projectId), channel?.id ?? "none"],
+    queryFn: () => listChannelEvents(projectId, null, channel?.id ?? null),
+    enabled: active && channel !== null,
+    refetchInterval: active ? 5_000 : false,
   });
 
   useEffect(() => {
@@ -250,10 +272,7 @@ export function FactoryProjectChannels({
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
 
-  const channel = links.data?.data?.[0] ?? null;
-  const repoName = channel
-    ? (channel.project_path ?? `Project ${channel.gitlab_project_id}`)
-    : null;
+  const repoName = channel ? channelLabel(channel) : null;
   const visibleEvents = (events.data?.items ?? []).filter((item) => inFilter(item, filter));
   const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
   const botNeedsRepair = channel?.service_account?.token_state === "needs_repair";
@@ -284,12 +303,57 @@ export function FactoryProjectChannels({
           </h2>
           <p className="text-muted-foreground mt-0.5 max-w-2xl text-sm">
             {channel
-              ? "Observe rules only record what would happen. Flip a rule live in Intake rules when the stream looks right."
-              : "Link one GitLab repo. Events land here first in observe mode — nothing acts until you flip a rule live."}
+              ? "Observe rules only record what would happen. Live rules pipe the event envelope to Lead, who decides whether to create a ticket."
+              : "Link a GitLab repo. Events land here first in observe mode — nothing acts until you flip a rule live."}
           </p>
         </div>
+        {channel && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Select value={channel.id} onValueChange={setSelectedId}>
+              <SelectTrigger aria-label="Switch channel" className="w-64 max-w-[80vw]">
+                <span className="flex min-w-0 items-center gap-2">
+                  <span
+                    aria-hidden
+                    className={`size-2 shrink-0 rounded-full ${channelDot(channel)}`}
+                  />
+                  <span className="truncate">{repoName}</span>
+                  <span className="text-muted-foreground shrink-0 text-xs">
+                    {channelStatus(channel)}
+                  </span>
+                </span>
+              </SelectTrigger>
+              <SelectContent position="popper">
+                {channelList.map((item) => (
+                  <SelectItem key={item.id} value={item.id} title={channelLabel(item)}>
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        aria-hidden
+                        className={`size-2 shrink-0 rounded-full ${channelDot(item)}`}
+                      />
+                      <span className="max-w-56 truncate">{channelLabel(item)}</span>
+                      <span className="text-muted-foreground text-xs">{channelStatus(item)}</span>
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {canManage && (
+              <Button size="sm" onClick={() => setWizardOpen(true)}>
+                + New channel
+              </Button>
+            )}
+          </div>
+        )}
       </div>
       {oauthMessage && <p className="mt-2 text-sm">{oauthMessage}</p>}
+      {canManage && (
+        <FactorySubgroupPicker
+          projectId={projectId}
+          active={active}
+          onCreated={setSelectedId}
+          onInstanceSetup={() => setWizardOpen(true)}
+        />
+      )}
       {notice && !editorOpen && <p className="mt-2 text-sm">{notice}</p>}
 
       {!channel && !links.isPending ? (
@@ -456,7 +520,9 @@ export function FactoryProjectChannels({
               <div className="flex flex-col gap-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="text-muted-foreground flex-1 text-sm">
-                    Rules decide what each event does. Observe records only; live acts once.
+                    Rules are shared across this project&apos;s GitLab channels. Observe records
+                    only; live pipes the envelope (with external_ref) to Lead, who decides whether
+                    to create a ticket.
                     {intake.data ? ` Intake v${intake.data.version}.` : ""}
                   </p>
                   <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
@@ -566,8 +632,8 @@ export function FactoryProjectChannels({
                   <a className="underline" href="?connections=gitlab">
                     Manage in Connections
                   </a>{" "}
-                  — tokens, webhook and unlink live there. One channel per Factory project: unlink
-                  this repo there to replace it with a different one.
+                  — tokens, webhook and unlink live there. Multiple GitLab channels are allowed; use
+                  the switcher above to pick one.
                 </p>
                 <div>
                   <h3 className="font-medium">Event mapping (GitLab preset)</h3>
@@ -604,6 +670,7 @@ export function FactoryProjectChannels({
         projectId={projectId}
         open={wizardOpen}
         onOpenChange={setWizardOpen}
+        onCreated={setSelectedId}
       />
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
         <DialogContent className="max-w-2xl">
@@ -615,7 +682,7 @@ export function FactoryProjectChannels({
               in project settings
               {intake.data ? ` · v${intake.data.version}` : ""}. mode: live acts on the next
               delivery; add batch: 5m or batch: {"{ window: 5m, max: 20 }"} to digest events per
-              rule and entity.
+              rule and entity. Live rules pipe to Lead only — do: ticket is not supported.
             </DialogDescription>
           </DialogHeader>
           <Textarea
