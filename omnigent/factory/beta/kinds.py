@@ -210,8 +210,11 @@ RESERVED_QUEUE_CODES = frozenset({100})
 #: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
-#: Feature document kinds by name. A later change brings back the Inbox's attention
-#: list, so its code, 109, stays reserved. Never give it to another kind.
+#: Feature kind codes no other kind may take. A later change brings back the Inbox's
+#: attention list under 109 and removes it from this set.
+RESERVED_DOC_CODES = frozenset({109})
+
+#: Feature document kinds by name.
 DOC_KINDS: dict[str, DocKind] = {
     # KPI revisions: the project's, and each identity's.
     "kpi_rev": DocKind(code=100, cap=1_000, key=key_format(REVISION)),
@@ -328,7 +331,7 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
     """
     seen: dict[int, str] = {}
     for name, kind in registry.items():
-        if kind.code < FEATURE_CODE_MIN:
+        if kind.code < FEATURE_CODE_MIN or kind.code in RESERVED_DOC_CODES:
             raise ValueError(f"kind code {kind.code} is reserved ({name!r} may not use it)")
         if kind.code in seen:
             raise ValueError(

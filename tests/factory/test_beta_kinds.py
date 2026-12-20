@@ -77,8 +77,8 @@ def test_duplicate_kind_codes_are_refused() -> None:
     }
     with pytest.raises(ValueError, match="kind code 950 is shared by 'first' and 'second'"):
         kinds.check_doc_kinds(registry)
-    # Codes below the feature minimum are the store's own.
-    for code in (99, 0):
+    # 109 is reserved and codes below the feature minimum are the store's own.
+    for code in (109, 99, 0):
         with pytest.raises(ValueError, match=f"kind code {code} is reserved"):
             kinds.check_doc_kinds({"only": DocKind(code=code, cap=1, key=key)})
 
