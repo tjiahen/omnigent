@@ -1,5 +1,5 @@
-// Pick eligible repos: connected subgroup, or instance-level per-repo setup.
-import { useState } from "react";
+// Pick eligible repos: connected subgroup, or single-repo fallback.
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -42,6 +42,7 @@ export function FactorySubgroupPicker({
   const connected = (subgroups.data?.data ?? []).filter((item) => item.state === "connected");
   const selectedSubgroup = connected.find((item) => item.id === subgroupId) ?? connected[0];
   const accessLabel = selectedSubgroup?.min_access_label ?? "Maintainer";
+  const listedFor = useRef("");
 
   const list = useMutation({
     mutationFn: () => listMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token),
@@ -59,6 +60,20 @@ export function FactorySubgroupPicker({
     },
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
+  useEffect(() => {
+    const subgroupId = selectedSubgroup?.id;
+    const entered = token.trim();
+    if (source !== "subgroup" || !subgroupId || entered.length < 8) return;
+    const key = `${subgroupId}:${entered}`;
+    if (listedFor.current === key) return;
+    const timer = setTimeout(() => {
+      listedFor.current = key;
+      list.mutate();
+    }, 600);
+    return () => clearTimeout(timer);
+    // list identity changes each render; key guards repeat calls.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [source, selectedSubgroup?.id, token]);
   const recheck = useMutation({
     mutationFn: () => recheckMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token),
     onSuccess: (result) => {
@@ -88,15 +103,15 @@ export function FactorySubgroupPicker({
 
   const breadcrumb =
     subgroups.data?.admin_breadcrumb ??
-    "Ask an Omnigent admin to connect the GitLab subgroup in Settings → Connections → GitLab subgroups.";
+    "Ask an Omnigent admin to connect the GitLab subgroup in Settings → Administration → GitLab subgroups.";
 
   return (
     <div className="border-border mt-4 flex flex-col gap-3 rounded-lg border p-4 text-sm">
       <div>
         <p className="font-medium">Add repos</p>
         <p className="text-muted-foreground mt-0.5">
-          Choose a connected subgroup (admin setup, one bot per subgroup) or instance-level factory
-          setup for one repo. Channels start in observe mode.
+          Pick repos from a connected subgroup, or add one repo directly. Channels start in
+          observe mode.
         </p>
         <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label="Repo source">
           <Button
@@ -105,7 +120,7 @@ export function FactorySubgroupPicker({
             aria-pressed={source === "subgroup"}
             onClick={() => setSource("subgroup")}
           >
-            Connected subgroup
+            Connected subgroup (recommended)
           </Button>
           <Button
             size="sm"
@@ -113,7 +128,7 @@ export function FactorySubgroupPicker({
             aria-pressed={source === "instance"}
             onClick={() => setSource("instance")}
           >
-            Instance-level factory setup
+            Single repo fallback
           </Button>
         </div>
       </div>
@@ -121,12 +136,11 @@ export function FactorySubgroupPicker({
       {source === "instance" ? (
         <div className="flex flex-col items-start gap-2">
           <p className="text-muted-foreground">
-            Use the deployment GitLab instance setup for a single repo — for repos outside a
-            connected subgroup, or a subgroup an admin has not connected yet. Then select the repo
-            in the wizard.
+            Add one repo directly — for repos outside a connected subgroup, or a subgroup an
+            admin has not connected yet.
           </p>
           <Button size="sm" onClick={() => onInstanceSetup?.()}>
-            Select repo on this instance
+            Add single repo
           </Button>
         </div>
       ) : connected.length === 0 ? (
@@ -165,12 +179,15 @@ export function FactorySubgroupPicker({
             >
               {connected.map((subgroup) => (
                 <option key={subgroup.id} value={subgroup.id}>
-                  {subgroup.group_path} · connected · {subgroup.min_access_label ?? "Maintainer"}+ ·
-                  bot {subgroup.bot_username ?? "subgroup"}
+                  {subgroup.group_path} · {subgroup.min_access_label ?? "Maintainer"}+
                 </option>
               ))}
             </select>
           </label>
+          <p className="text-muted-foreground">
+            Setup detail: one bot ({selectedSubgroup?.bot_username ?? "subgroup bot"}) is shared
+            by this subgroup. Enter your token and your repos load automatically.
+          </p>
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex min-w-64 flex-1 flex-col gap-1">
               Your {accessLabel} token (checked once, not stored)
@@ -183,14 +200,6 @@ export function FactorySubgroupPicker({
             </label>
             <Button
               size="sm"
-              variant="outline"
-              disabled={!token || list.isPending}
-              onClick={() => list.mutate()}
-            >
-              List my {accessLabel} repos
-            </Button>
-            <Button
-              size="sm"
               variant="ghost"
               disabled={!token || recheck.isPending}
               onClick={() => recheck.mutate()}
@@ -198,6 +207,8 @@ export function FactorySubgroupPicker({
               Recheck access
             </Button>
           </div>
+          {list.isPending && <p role="status">Loading your {accessLabel} repos…</p>}
+          {list.isError && <p role="alert">{writeErrorMessage(list.error)}</p>}
           {emptyDetail && <p>{emptyDetail}</p>}
           {repos.length > 0 && (
             <>

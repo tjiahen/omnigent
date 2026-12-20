@@ -559,7 +559,7 @@ def _require_repo_bot(binding: dict[str, Any]) -> None:
     if binding.get("ingress") == "subgroup":
         raise _invalid(
             "This channel uses the one bot for its subgroup; an admin manages "
-            "it in Settings → Connections → GitLab subgroups"
+            "it in Settings → Administration → GitLab subgroups"
         )
 
 
@@ -1250,7 +1250,7 @@ def _require_admin(request: Request, auth_provider: Any) -> str | None:
     if not _is_admin(request, user_id):
         raise OmnigentError(
             "Only an Omnigent admin can connect a GitLab subgroup. "
-            "Ask an admin to connect it in Settings → Connections.",
+            "Ask an admin to connect it in Settings → Administration → GitLab subgroups.",
             code=ErrorCode.FORBIDDEN,
         )
     return user_id
@@ -2280,8 +2280,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             "env": _env_oauth_status(),
             "admin_breadcrumb": (
                 "Ask an Omnigent admin to connect the GitLab subgroup in "
-                "Settings → Connections → GitLab subgroups. Then pick repos "
-                "at the admin-set access level here. Instance-level per-repo "
+                "Settings → Administration → GitLab subgroups. Then pick repos "
+                "at the admin-set access level here. Single-repo fallback "
                 "setup still works without it."
             ),
         }

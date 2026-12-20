@@ -16,7 +16,7 @@ import { getCurrentIsAdmin } from "@/lib/identity";
 export function GitLabSubgroupsSettings() {
   const [data, setData] = useState<GitLabSubgroups | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [instanceUrl, setInstanceUrl] = useState("");
+  const [instanceUrl, setInstanceUrl] = useState("https://gitlab.com");
   const [groupId, setGroupId] = useState("");
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
@@ -30,7 +30,7 @@ export function GitLabSubgroupsSettings() {
     try {
       const result = await listGitLabSubgroupsAdmin();
       setData(result);
-      if (!instanceUrl && result.env.default_instance_url) {
+      if (instanceUrl === "https://gitlab.com" && result.env.default_instance_url) {
         setInstanceUrl(result.env.default_instance_url);
       }
     } catch (error) {
@@ -48,8 +48,8 @@ export function GitLabSubgroupsSettings() {
         <p className="font-medium">GitLab subgroups</p>
         <p className="text-muted-foreground mt-1">
           Only an Omnigent admin can connect a subgroup. Ask an admin to connect it here; then
-          factory users pick repos at the admin-set access level in Channels. Instance-level
-          per-repo setup still works.
+          factory users pick repos at the admin-set access level in Channels. Single-repo
+          fallback still works.
         </p>
       </div>
     );
@@ -164,7 +164,7 @@ export function GitLabSubgroupsSettings() {
             aria-label="Subgroup instance URL"
             value={instanceUrl}
             onChange={(event) => setInstanceUrl(event.target.value)}
-            placeholder="https://gitlab.example.com"
+            placeholder="https://gitlab.com"
           />
         </label>
         <label className="flex flex-col gap-1">
@@ -204,7 +204,7 @@ export function GitLabSubgroupsSettings() {
             checked={allowPrivate}
             onCheckedChange={(checked) => setAllowPrivate(checked === true)}
           />
-          Private/self-hosted instance
+          Private/self-hosted instance (allow private address)
         </label>
       </div>
       <div className="flex flex-wrap items-end gap-2">

@@ -215,19 +215,18 @@ describe("FactoryProjectChannels", () => {
     expect(switcher.textContent).toContain("active");
     expect(screen.getByRole("button", { name: "+ New channel" })).toBeTruthy();
     expect(await screen.findByText("Add repos")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Connected subgroup" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Instance-level factory setup" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connected subgroup (recommended)" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Single repo fallback" })).toBeTruthy();
     expect(screen.getByLabelText("Connected subgroup")).toHaveValue("subgroup-1");
     fireEvent.change(screen.getByLabelText("Developer token for subgroup repos"), {
       target: { value: "maintainer-secret" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "List my Developer repos" }));
     expect(await screen.findByText("innersource/new-repo")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("Select innersource/new-repo"));
     fireEvent.click(screen.getByRole("button", { name: "Select repos (observe)" }));
     expect(await screen.findByText(/Selected 1 repo channel/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Instance-level factory setup" }));
-    fireEvent.click(screen.getByRole("button", { name: "Select repo on this instance" }));
+    fireEvent.click(screen.getByRole("button", { name: "Single repo fallback" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add single repo" }));
     expect(await screen.findByText("New channel")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
