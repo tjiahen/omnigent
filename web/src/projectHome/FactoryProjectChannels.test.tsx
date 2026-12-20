@@ -246,12 +246,17 @@ describe("FactoryProjectChannels", () => {
     // Tracer MVP: no Health/Setup sections.
     expect(screen.queryByRole("button", { name: "Health" })).not.toBeTruthy();
     expect(screen.queryByRole("button", { name: "Setup" })).not.toBeTruthy();
-    // Intake rules section + editor.
+    // One Intake rules section: list + inline editor, no popup/header duplicate.
+    expect(screen.queryByRole("button", { name: "Edit intake" })).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Intake rules" }));
     fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));
     expect(await screen.findByLabelText("Intake YAML")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Test vs last 100" }));
     await waitFor(() => expect(screen.getByText(/would route 1/)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Intake YAML")).not.toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit intake" })).toBeTruthy();
   });
 
   it("empty state offers New channel wizard, GitLab only", async () => {

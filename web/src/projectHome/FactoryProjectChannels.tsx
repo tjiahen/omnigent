@@ -5,14 +5,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
@@ -170,7 +162,7 @@ export function FactoryProjectChannels({
   const queryClient = useQueryClient();
   const [section, setSection] = useState<Section>("Stream");
   const [filter, setFilter] = useState<Filter>("All");
-  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingIntake, setEditingIntake] = useState(false);
   const [yaml, setYaml] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
@@ -202,14 +194,14 @@ export function FactoryProjectChannels({
 
   const editorSeeded = useRef(false);
   useEffect(() => {
-    if (!editorOpen) {
+    if (!editingIntake) {
       editorSeeded.current = false;
       setConfirmYaml(null);
     } else if (!editorSeeded.current && intake.data) {
       editorSeeded.current = true;
       setYaml(intake.data.yaml);
     }
-  }, [editorOpen, intake.data]);
+  }, [editingIntake, intake.data]);
 
   const invalidate = () =>
     void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
@@ -219,7 +211,7 @@ export function FactoryProjectChannels({
     onSuccess: (saved) => {
       setNotice(`Saved intake v${saved.version}. Live rules act on the next delivery.`);
       setConfirmYaml(null);
-      setEditorOpen(false);
+      setEditingIntake(false);
       invalidate();
     },
     onError: (error, vars) => {
@@ -319,7 +311,7 @@ export function FactoryProjectChannels({
           onInstanceSetup={() => setWizardOpen(true)}
         />
       )}
-      {notice && !editorOpen && <p className="mt-2 text-sm">{notice}</p>}
+      {notice && !editingIntake && <p className="mt-2 text-sm">{notice}</p>}
 
       {!channel && !links.isPending ? (
         <div className="border-border mt-4 flex flex-col items-start gap-3 rounded-lg border border-dashed p-6">
@@ -483,30 +475,93 @@ export function FactoryProjectChannels({
 
             {section === "Intake rules" && (
               <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-muted-foreground flex-1 text-sm">
-                    Rules are shared across this project&apos;s GitLab channels. Observe records
-                    only; live pipes the envelope (with external_ref) to Lead, who decides whether
-                    to create a ticket.
-                    {intake.data ? ` Intake v${intake.data.version}.` : ""}
-                  </p>
-                  <Button size="sm" variant="outline" disabled={!canManage} onClick={() => setEditorOpen(true)}>
-                    Edit intake
-                  </Button>
-                </div>
-                {intake.isError ? (
-                  <p className="text-sm">
-                    {writeErrorMessage(intake.error)} Open Edit intake and save valid YAML to
-                    repair.
-                  </p>
+                <p className="text-muted-foreground text-sm">
+                  Rules are shared across this project&apos;s GitLab channels. Observe records only;
+                  live pipes the envelope (with external_ref) to Lead, who decides whether to create
+                  a ticket.
+                  {intake.data ? ` Intake v${intake.data.version}.` : ""}
+                </p>
+                {editingIntake ? (
+                  <>
+                    <p className="text-muted-foreground text-sm">
+                      Common case is two lines (pipeline_failed: do: …); name, mode, when and batch
+                      are optional knobs. Event context is attached automatically, no templating in
+                      do:. Saved in project settings
+                      {intake.data ? ` · v${intake.data.version}` : ""}. mode: live acts on the next
+                      delivery; add batch: 5m or batch: {"{ window: 5m, max: 20 }"} to digest events
+                      per rule and entity. Live rules pipe to Lead only — do: ticket is not
+                      supported.
+                    </p>
+                    <Textarea
+                      aria-label="Intake YAML"
+                      className="min-h-72 font-mono text-xs"
+                      value={yaml}
+                      onChange={(event) => {
+                        setYaml(event.target.value);
+                        setConfirmYaml(null);
+                      }}
+                    />
+                    <p className="text-muted-foreground text-xs">
+                      Webhook triggers: merge request, issue, note, pipeline · secret in
+                      Connections.
+                    </p>
+                    {notice && <p className="text-sm">{notice}</p>}
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => test.mutate()}
+                        disabled={test.isPending}
+                      >
+                        Test vs last 100
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => setEditingIntake(false)}>
+                        Cancel
+                      </Button>
+                      {confirmYaml === yaml ? (
+                        <Button
+                          size="sm"
+                          onClick={() => save.mutate({ yaml, confirm: true })}
+                          disabled={save.isPending}
+                        >
+                          Confirm: flip live anyway
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          onClick={() => save.mutate({ yaml, confirm: false })}
+                          disabled={save.isPending}
+                        >
+                          Save
+                        </Button>
+                      )}
+                    </div>
+                  </>
                 ) : (
-                  <pre className="border-border bg-muted/40 overflow-x-auto rounded-lg border p-3 font-mono text-xs">
-                    {intake.data?.yaml ?? "Loading…"}
-                  </pre>
+                  <>
+                    {intake.isError ? (
+                      <p className="text-sm">
+                        {writeErrorMessage(intake.error)} Edit below and save valid YAML to repair.
+                      </p>
+                    ) : (
+                      <pre className="border-border bg-muted/40 overflow-x-auto rounded-lg border p-3 font-mono text-xs">
+                        {intake.data?.yaml ?? "Loading…"}
+                      </pre>
+                    )}
+                    <div>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!canManage}
+                        onClick={() => setEditingIntake(true)}
+                      >
+                        Edit intake
+                      </Button>
+                    </div>
+                  </>
                 )}
               </div>
             )}
-
           </div>
         </div>
       )}
@@ -517,51 +572,6 @@ export function FactoryProjectChannels({
         onOpenChange={setWizardOpen}
         onCreated={setSelectedId}
       />
-      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Edit intake</DialogTitle>
-            <DialogDescription>
-              Common case is two lines (pipeline_failed: do: …); name, mode, when and batch are
-              optional knobs. Event context is attached automatically, no templating in do:. Saved
-              in project settings
-              {intake.data ? ` · v${intake.data.version}` : ""}. mode: live acts on the next
-              delivery; add batch: 5m or batch: {"{ window: 5m, max: 20 }"} to digest events per
-              rule and entity. Live rules pipe to Lead only — do: ticket is not supported.
-            </DialogDescription>
-          </DialogHeader>
-          <Textarea
-            aria-label="Intake YAML"
-            className="min-h-72 font-mono text-xs"
-            value={yaml}
-            onChange={(event) => {
-              setYaml(event.target.value);
-              setConfirmYaml(null);
-            }}
-          />
-          <p className="text-muted-foreground text-xs">
-            Webhook triggers: merge request, issue, note, pipeline · secret in Connections.
-          </p>
-          {notice && <p className="text-sm">{notice}</p>}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => test.mutate()} disabled={test.isPending}>
-              Test vs last 100
-            </Button>
-            <Button variant="outline" onClick={() => setEditorOpen(false)}>
-              Cancel
-            </Button>
-            {confirmYaml === yaml ? (
-              <Button onClick={() => save.mutate({ yaml, confirm: true })} disabled={save.isPending}>
-                Confirm: flip live anyway
-              </Button>
-            ) : (
-              <Button onClick={() => save.mutate({ yaml, confirm: false })} disabled={save.isPending}>
-                Save
-              </Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
