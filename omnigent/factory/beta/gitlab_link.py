@@ -24,6 +24,7 @@ import logging
 import socket
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
@@ -58,6 +59,7 @@ WORKER_AUTOSTART: bool = True
 WORKER_TICK_SECONDS = 2.0
 WORKER_MAX_PROJECTS = 4
 _worker_task: asyncio.Task[None] | None = None
+_worker_enabled: Callable[[], bool] | None = None
 
 BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
 LINK_LOOKUP_LIMIT = 100
@@ -116,12 +118,35 @@ _INTERNAL_NETWORKS = tuple(
 )
 
 
-def _is_internal_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "metadata"})
+_METADATA_NETWORKS = (
+    ipaddress.ip_network("169.254.169.254/32"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+
+
+def _unwrap_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     mapped = getattr(address, "ipv4_mapped", None)
-    if mapped is not None:
-        address = mapped
+    return mapped if mapped is not None else address
+
+
+def _is_metadata_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    unwrapped = _unwrap_ip(address)
     return any(
-        address in network for network in _INTERNAL_NETWORKS if network.version == address.version
+        unwrapped in network
+        for network in _METADATA_NETWORKS
+        if network.version == unwrapped.version
+    )
+
+
+def _is_internal_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    unwrapped = _unwrap_ip(address)
+    return any(
+        unwrapped in network
+        for network in _INTERNAL_NETWORKS
+        if network.version == unwrapped.version
     )
 
 
@@ -162,38 +187,55 @@ def _numeric_ipv4(host: str) -> ipaddress.IPv4Address | None:
     return ipaddress.IPv4Address(number)
 
 
-def _host_is_private(host: str) -> bool:
-    """True for localhost variants, internal IPs, and names resolving internal."""
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    numeric = _numeric_ipv4(host)
+def resolve_host(host: str) -> list[str]:
+    """Resolve *host* to IP strings. Separated so offline tests can stub DNS."""
+    answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    return [str(answer[4][0]) for answer in answers if answer[4]]
+
+
+def _classify_host(host: str) -> tuple[bool, bool]:
+    """Return ``(is_metadata, is_private)``; fail closed if DNS cannot resolve."""
+    bare = host.rstrip(".").lower()
+    if bare in _METADATA_HOSTS:
+        return True, True
+    if bare == "localhost" or bare.endswith(".localhost"):
+        return False, True
+    numeric = _numeric_ipv4(bare)
     if numeric is not None:
-        return _is_internal_ip(numeric)
+        return _is_metadata_ip(numeric), _is_internal_ip(numeric)
     try:
-        return _is_internal_ip(ipaddress.ip_address(host))
+        ip = ipaddress.ip_address(bare)
     except ValueError:
         pass
+    else:
+        return _is_metadata_ip(ip), _is_internal_ip(ip)
     try:
-        answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        resolved = resolve_host(bare)
     except (OSError, UnicodeError):
-        return False  # Unresolvable now; the API call itself will fail.
-    for answer in answers:
-        sockaddr = answer[4]
+        raise _invalid("The GitLab instance host could not be resolved") from None
+    if not resolved:
+        raise _invalid("The GitLab instance host could not be resolved")
+    private = False
+    for ip_str in resolved:
         with contextlib.suppress(ValueError):
-            if _is_internal_ip(ipaddress.ip_address(str(sockaddr[0]))):
-                return True
-    return False
+            ip = ipaddress.ip_address(ip_str)
+            if _is_metadata_ip(ip):
+                return True, True
+            if _is_internal_ip(ip):
+                private = True
+    return False, private
 
 
 def _cleaned(body: GitLabLinkBody) -> str:
     """The canonical instance URL as stored, refusing unsafe targets.
 
     Host is lowercased, trailing dot stripped, IDNA-encoded, numeric IP
-    encodings canonicalised, and names resolving to internal addresses
-    refused unless the owner explicitly allows a private instance.
+    encodings canonicalised, cloud metadata endpoints refused
+    unconditionally, and private targets refused unless the owner
+    explicitly allows a private instance.
 
-    :raises OmnigentError: ``INVALID_INPUT`` for a non-HTTPS or private target
-        the owner did not explicitly allow.
+    :raises OmnigentError: ``INVALID_INPUT`` for a non-HTTPS, metadata,
+        unresolvable, or private target the owner did not explicitly allow.
     """
     raw = body.instance_url.strip()
     if any(ord(char) < 32 or char == "\\" for char in raw):
@@ -221,7 +263,10 @@ def _cleaned(body: GitLabLinkBody) -> str:
                 raise _invalid(
                     "Give the GitLab instance URL, like https://gitlab.example.com"
                 ) from None
-    private = host.endswith(".local") or _host_is_private(host)
+    is_metadata, is_private = _classify_host(host)
+    if is_metadata:
+        raise _invalid("Cloud metadata addresses cannot be linked as GitLab instances")
+    private = host.endswith(".local") or is_private
     if private and not body.allow_private_instance:
         raise _invalid(
             "That instance looks private; allow a private instance explicitly to link it"
@@ -354,6 +399,7 @@ def _claim_link(
         "instance_url": instance_url,
         "gitlab_project_id": body.gitlab_project_id,
         "project_path": (body.project_path or "").strip() or None,
+        "allow_private_instance": bool(body.allow_private_instance),
         "secret": secret,
         "state": "starting",
         "linked_by": actor,
@@ -401,24 +447,33 @@ def _update(
     return _binding(store, project_id, binding_id)
 
 
-def ensure_worker(factory: FactoryRuntime) -> None:
+def ensure_worker(
+    factory: FactoryRuntime, *, enabled: Callable[[], bool] | None = None
+) -> asyncio.Task[None] | None:
     """Start the in-process intake worker once; it drains registered projects.
 
-    The existing Factory beta gate is checked before any query: while
-    Factory may not be enabled or beta storage is not ready, no boot scan
-    runs and no loop starts; a later verified webhook (itself gated)
-    starts it. Each tick re-checks the gate, and each project drain
-    re-checks that the project is still active, so turning Factory off
-    stops the work. Boot scan re-registers projects with durable channel
-    work, so pending rows drain after a restart without waiting for the
-    next webhook. Bounded concurrency across projects; per-project order
-    is preserved in ``drain_project``.
+    Both *enabled* and the existing Factory beta gate are checked before
+    any query: while Factory may not be enabled or beta storage is not
+    ready, no boot scan runs and no loop starts; a later verified webhook
+    (itself gated) starts it. Each tick re-checks the gate and exits the
+    loop when it closes, so turning Factory off stops the work. Boot scan
+    re-registers projects with durable channel work, so pending rows drain
+    after a restart without waiting for the next webhook. Bounded
+    concurrency across projects; per-project order is preserved in
+    ``drain_project``.
     """
-    global _worker_task
-    if not WORKER_AUTOSTART or (_worker_task is not None and not _worker_task.done()):
-        return
+    global _worker_task, _worker_enabled
+    if enabled is not None:
+        _worker_enabled = enabled
+    gate = enabled if enabled is not None else _worker_enabled
+    if not WORKER_AUTOSTART:
+        return None
+    if _worker_task is not None and not _worker_task.done():
+        return _worker_task
+    if gate is not None and not gate():
+        return None
     if not factory.may_be_enabled() or not factory.beta_ready():
-        return
+        return None
     try:
         found = channels.boot_scan(factory.beta)
         if found:
@@ -426,6 +481,14 @@ def ensure_worker(factory: FactoryRuntime) -> None:
     except Exception:
         _logger.warning("Channels boot scan failed", exc_info=True)
     loop = asyncio.get_running_loop()
+
+    def is_open() -> bool:
+        return (
+            WORKER_AUTOSTART
+            and (gate is None or gate())
+            and factory.may_be_enabled()
+            and factory.beta_ready()
+        )
 
     async def run() -> None:
         semaphore = asyncio.Semaphore(WORKER_MAX_PROJECTS)
@@ -451,14 +514,24 @@ def ensure_worker(factory: FactoryRuntime) -> None:
                 except Exception:
                     _logger.warning("Channels worker drain failed", exc_info=True)
 
-        while True:
-            if factory.may_be_enabled() and factory.beta_ready():
-                await asyncio.gather(
-                    *(drain_one(project_id) for project_id in channels.registered_projects())
-                )
+        while is_open():
+            await asyncio.gather(
+                *(drain_one(project_id) for project_id in channels.registered_projects())
+            )
             await asyncio.sleep(WORKER_TICK_SECONDS)
 
     _worker_task = loop.create_task(run())
+    return _worker_task
+
+
+async def stop_worker() -> None:
+    """Cancel the in-process intake worker on shutdown."""
+    global _worker_task
+    task, _worker_task = _worker_task, None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
@@ -566,9 +639,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise _invalid("The delivery is not a GitLab event")
             project_field = payload.get("project")
             gitlab_project = project_field.get("id") if isinstance(project_field, dict) else None
-            if gitlab_project is not None and (
-                type(gitlab_project) is not int or gitlab_project != binding["gitlab_project_id"]
-            ):
+            if type(gitlab_project) is not int or gitlab_project != binding["gitlab_project_id"]:
                 raise OmnigentError(
                     "The delivery is for another GitLab project",
                     code=ErrorCode.FORBIDDEN,

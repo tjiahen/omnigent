@@ -640,8 +640,10 @@ def drain_project(store: Any, project_id: str, *, still_linked: Any = None) -> i
         if still_linked is not None:
             try:
                 linked = bool(still_linked(claimed.get("binding_id") or ""))
-            except Exception:  # noqa: BLE001 - link gone; row must not retry forever.
-                linked = False
+            except Exception:
+                # Transient lookup error: leave row processing so stale reclaim retries it.
+                _logger.warning("Couldn't verify GitLab link for queued event", exc_info=True)
+                continue
             if not linked:
                 finish_event(
                     store,
@@ -730,7 +732,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         def load() -> dict[str, Any]:
-            register_project(caller.project.id)
             events = _all_events(request.app.state.factory.beta, caller.project.id)
             dropped = sum(1 for item in events if item.get("decision") == "dropped")
             filtered = [
