@@ -45,6 +45,19 @@ const DECISIONS = [
   "coalesced",
 ] as const;
 
+const DECISION_TONE: Record<string, string> = {
+  routed: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  would_route: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  would_batch: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  batched: "bg-violet-500/10 text-violet-700 dark:text-violet-300",
+  pending: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  retrying: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  action_failed: "bg-destructive/10 text-destructive",
+  escalated: "bg-destructive/10 text-destructive",
+  dropped: "bg-muted text-muted-foreground",
+  coalesced: "bg-muted text-muted-foreground",
+};
+
 export function FactoryProjectChannels({
   projectId,
   active,
@@ -70,6 +83,7 @@ export function FactoryProjectChannels({
     queryKey: [...factoryKeys.channels(projectId), decision],
     queryFn: () => listChannelEvents(projectId, decision === "all" ? null : decision),
     enabled: active,
+    refetchInterval: active ? 5_000 : false,
   });
   const links = useQuery({
     queryKey: factoryKeys.gitlabLinks(projectId),
@@ -154,31 +168,44 @@ export function FactoryProjectChannels({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-base font-semibold">Channels</h2>
-        <span className="text-muted-foreground text-sm">
-          Saved intake is authoritative: observe is a true shadow (no legacy tickets), live rules
-          act once. Unsaved projects keep legacy forwarding.
-        </span>
-        <span className="flex-1" />
+      <div className="flex flex-wrap items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-semibold">Channels</h2>
+          <p className="text-muted-foreground mt-0.5 max-w-2xl text-sm">
+            {"Observe is a true shadow — no legacy tickets; live rules act once. Unsaved projects keep legacy forwarding."}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
+            Edit intake
+          </Button>
+          {canManage && (
+            <Button size="sm" onClick={() => setWizardOpen(true)}>
+              + New channel
+            </Button>
+          )}
+        </div>
+      </div>
+      <div
+        role="group"
+        aria-label="Filter by decision"
+        className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1"
+      >
         {DECISIONS.map((value) => (
-          <Button
+          <button
             key={value}
-            size="sm"
-            variant={decision === value ? "default" : "outline"}
+            type="button"
+            aria-pressed={decision === value}
             onClick={() => setDecision(value)}
+            className={
+              decision === value
+                ? "bg-foreground text-background shrink-0 rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap"
+                : "border-border text-muted-foreground hover:text-foreground hover:border-foreground/30 shrink-0 rounded-full border px-3 py-1 text-xs whitespace-nowrap transition-colors"
+            }
           >
-            {value === "all" ? "All" : value.replace("_", " ")}
-          </Button>
+            {value === "all" ? "All" : value.replaceAll("_", " ")}
+          </button>
         ))}
-        {canManage && (
-          <Button size="sm" onClick={() => setWizardOpen(true)}>
-            + New channel
-          </Button>
-        )}
-        <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
-          Edit intake
-        </Button>
       </div>
       {oauthMessage && <p className="text-sm">{oauthMessage}</p>}
       {channels.length > 0 && (
@@ -205,9 +232,50 @@ export function FactoryProjectChannels({
             </div>
           )}
           {(selected ? [selected] : channels).map((link) => (
-            <div key={link.id} className="flex flex-col gap-1">
+            <div key={link.id} className="border-border flex flex-col gap-2 rounded-lg border p-3">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span
+                  aria-hidden
+                  className={`size-2 shrink-0 rounded-full ${
+                    link.service_account?.token_state === "needs_repair"
+                      ? "bg-amber-500"
+                      : link.service_account?.configured
+                        ? "bg-emerald-500"
+                        : "bg-muted-foreground/40"
+                  }`}
+                />
+                <span className="font-medium">
+                  {link.project_path ?? `Project ${link.gitlab_project_id}`}
+                </span>
+                <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs">
+                  {link.state}
+                </span>
+                <span className="flex-1" />
+                {canManage && (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      loading={checkHealth.isPending}
+                      onClick={() => checkHealth.mutate(link.id)}
+                      aria-label={`Check channel health for ${link.project_path ?? link.gitlab_project_id}`}
+                    >
+                      Check
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      loading={repairChannel.isPending}
+                      onClick={() => repairChannel.mutate(link.id)}
+                      aria-label={`Repair channel for ${link.project_path ?? link.gitlab_project_id}`}
+                    >
+                      Repair
+                    </Button>
+                  </>
+                )}
+              </div>
               <p className="text-muted-foreground text-sm">
-                {link.project_path ?? `Project ${link.gitlab_project_id}`} · {link.state} · bot{" "}
+                bot{" "}
                 {link.service_account?.configured
                   ? link.service_account.token_state === "needs_repair"
                     ? "needs repair"
@@ -219,29 +287,6 @@ export function FactoryProjectChannels({
                 <a className="underline" href="?connections=gitlab">
                   Manage in Connections
                 </a>
-                {canManage && (
-                  <>
-                    {" "}
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      loading={checkHealth.isPending}
-                      onClick={() => checkHealth.mutate(link.id)}
-                      aria-label={`Check channel health for ${link.project_path ?? link.gitlab_project_id}`}
-                    >
-                      Check
-                    </Button>{" "}
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      loading={repairChannel.isPending}
-                      onClick={() => repairChannel.mutate(link.id)}
-                      aria-label={`Repair channel for ${link.project_path ?? link.gitlab_project_id}`}
-                    >
-                      Repair
-                    </Button>
-                  </>
-                )}
               </p>
               {health[link.id] && (
                 <ul aria-label="Channel health" className="text-sm">
@@ -273,7 +318,7 @@ export function FactoryProjectChannels({
           <p className="text-muted-foreground text-sm">
             Dropped noise: {events.data.dropped_count}
           </p>
-          <table className="w-full text-left text-sm">
+          <div className="overflow-x-auto"><table className="w-full min-w-[42rem] text-left text-sm">
             <thead>
               <tr className="text-muted-foreground">
                 <th className="py-1 pr-2 font-medium">Time</th>
@@ -294,13 +339,21 @@ export function FactoryProjectChannels({
                   <td className="py-1.5 pr-2">
                     {item.source} · {item.type}
                   </td>
-                  <td className="py-1.5 pr-2">
+                  <td className="max-w-56 truncate py-1.5 pr-2" title={item.entity_key}>
                     {item.entity_key}
                   </td>
-                  <td className="py-1.5 pr-2">
-                    {item.decision.replaceAll("_", " ")}
-                    {item.action ? ` · ${item.action.replaceAll("_", " ")}` : ""}
-                    {item.batch_id ? ` · batch ${item.batch_id.slice(0, 8)}` : ""}
+                  <td className="py-1.5 pr-2 whitespace-nowrap">
+                    <span
+                      className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${DECISION_TONE[item.decision] ?? "bg-muted text-muted-foreground"}`}
+                    >
+                      {item.decision.replaceAll("_", " ")}
+                    </span>
+                    {item.action ? (
+                      <span className="text-muted-foreground"> · {item.action.replaceAll("_", " ")}</span>
+                    ) : null}
+                    {item.batch_id ? (
+                      <span className="text-muted-foreground"> · batch {item.batch_id.slice(0, 8)}</span>
+                    ) : null}
                   </td>
                   <td className="py-1.5 pr-2">
                     {item.reason}
@@ -326,7 +379,7 @@ export function FactoryProjectChannels({
                 </tr>
               )}
             </tbody>
-          </table>
+          </table></div>
         </>
       )}
 

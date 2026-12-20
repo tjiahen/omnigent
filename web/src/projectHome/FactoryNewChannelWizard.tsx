@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -119,6 +120,7 @@ export function FactoryNewChannelWizard({
   const instanceTouched = useRef(false);
   const [gitlabProjectId, setGitlabProjectId] = useState("");
   const [projectPath, setProjectPath] = useState("");
+  const [allowPrivate, setAllowPrivate] = useState(false);
   const [link, setLink] = useState<GitLabLink | null>(null);
   const [maintainerToken, setMaintainerToken] = useState("");
   const [botToken, setBotToken] = useState("");
@@ -159,6 +161,7 @@ export function FactoryNewChannelWizard({
         instance_url: instanceUrl.trim(),
         gitlab_project_id: Number(gitlabProjectId),
         ...(projectPath.trim() ? { project_path: projectPath.trim() } : {}),
+        ...(allowPrivate ? { allow_private_instance: true } : {}),
       }),
     onSuccess: (created) => {
       setLink(created);
@@ -184,7 +187,7 @@ export function FactoryNewChannelWizard({
       }),
     onSuccess: (result) => {
       setMaintainerToken("");
-      setLink(result);
+      setLink((prev) => ({ ...result, webhook_secret: result.webhook_secret ?? prev?.webhook_secret }));
       setNotice(
         `Bot token created; webhook ${result.webhook_created_by}. Your maintainer token was not stored.`,
       );
@@ -202,7 +205,7 @@ export function FactoryNewChannelWizard({
     },
     onSuccess: (saved) => {
       setBotToken("");
-      setLink(saved);
+      setLink((prev) => ({ ...saved, webhook_secret: saved.webhook_secret ?? prev?.webhook_secret }));
       setNotice("Bot token saved; webhook creation attempted.");
       invalidate();
     },
@@ -256,19 +259,56 @@ export function FactoryNewChannelWizard({
           <DialogDescription>
             Step {step + 1} of {STEPS.length}: {STEPS[step]}
           </DialogDescription>
+          <ol aria-label="Wizard steps" className="mt-2 flex items-center gap-1">
+            {STEPS.map((label, index) => (
+              <li key={label} className="flex min-w-0 flex-1 items-center gap-1">
+                <span
+                  aria-current={index === step ? "step" : undefined}
+                  title={label}
+                  className={`h-1 flex-1 rounded-full ${index <= step ? "bg-foreground" : "bg-muted"}`}
+                />
+              </li>
+            ))}
+          </ol>
+          <p className="text-muted-foreground mt-1 hidden justify-between text-[11px] sm:flex">
+            {STEPS.map((label, index) => (
+              <span key={label} className={index === step ? "text-foreground font-medium" : ""}>
+                {label}
+              </span>
+            ))}
+          </p>
         </DialogHeader>
 
         {step === 0 && (
           <div className="flex flex-col gap-2 text-sm">
-            <Button variant="outline" onClick={() => setStep(1)}>
-              GitLab — merge requests, work items, pipelines
-            </Button>
-            <Button variant="outline" disabled>
-              Slack — later
-            </Button>
-            <Button variant="outline" disabled>
-              Custom webhook mapper — later
-            </Button>
+            <button
+              type="button"
+              aria-label="GitLab — merge requests, work items, pipelines"
+              onClick={() => setStep(1)}
+              className="border-border hover:border-foreground/40 flex items-center gap-3 rounded-lg border p-3 text-left transition-colors"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block font-medium">GitLab</span>
+                <span className="text-muted-foreground block text-xs">
+                  Merge requests, work items, pipelines
+                </span>
+              </span>
+              <span aria-hidden className="text-muted-foreground">→</span>
+            </button>
+            {["Slack", "Custom webhook mapper"].map((label) => (
+              <button
+                key={label}
+                type="button"
+                disabled
+                aria-label={`${label} — later`}
+                className="border-border flex items-center gap-3 rounded-lg border p-3 text-left opacity-60"
+              >
+                <span className="min-w-0 flex-1 font-medium">{label}</span>
+                <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs">
+                  Later
+                </span>
+              </button>
+            ))}
             <p className="text-muted-foreground text-xs">
               Custom sources will map arbitrary webhooks into the same intake rules; not built yet.
             </p>
@@ -306,6 +346,14 @@ export function FactoryNewChannelWizard({
                 placeholder="group/project"
                 aria-label="Wizard repo path"
               />
+            </label>
+            <label className="flex items-center gap-2 sm:col-span-2">
+              <Checkbox
+                checked={allowPrivate}
+                onCheckedChange={(checked) => setAllowPrivate(checked === true)}
+                aria-label="Wizard allow private instance"
+              />
+              <span>Allow a private or self-hosted instance on a local network</span>
             </label>
           </div>
         )}
