@@ -888,6 +888,7 @@ async def test_env_oauth_app_precedence_and_fixed_callback(
     assert listed["env"] == {
         "configured": True,
         "instance_url": "https://gitlab.example.com",
+        "default_instance_url": "https://gitlab.example.com",
     }
     assert listed["env_redirect_uri"].endswith("/v1/gitlab/oauth/callback")
     assert "env-client-secret" not in str(listed)
@@ -958,11 +959,14 @@ async def test_channel_health_and_repair_webhook(
     binding = (await _link(client, project)).json()
     hooks: list[dict[str, Any]] = []
     created: list[dict[str, Any]] = []
+    protected: list[dict[str, Any]] = []
 
     def handler(request: Any) -> Any:
         path = request.url.path
         if path == "/api/v4/user":
             return httpx.Response(200, json={"username": "factory-bot"})
+        if path.endswith("/protected_branches"):
+            return httpx.Response(200, json=protected)
         if path.endswith("/hooks") and request.method == "GET":
             return httpx.Response(200, json=hooks)
         if path.endswith("/hooks") and request.method == "POST":
@@ -992,6 +996,10 @@ async def test_channel_health_and_repair_webhook(
     assert broken["ok"] is False
     assert checks["bot_token"]["ok"] is True
     assert checks["webhook"]["ok"] is False
+    # Merge gate unknown (no protected branches) is informational, not a failure.
+    assert checks["merge_gate"]["ok"] is None
+    assert "merge-gate prerequisite" in checks["merge_gate"]["detail"]
+    assert "no merge transition" in checks["merge_gate"]["detail"]
     assert "glpat-test-token" not in str(broken)
 
     repaired = (await client.post(f"{health_url}/repair")).json()
@@ -1002,6 +1010,15 @@ async def test_channel_health_and_repair_webhook(
     after = {item["name"]: item for item in repaired["checks"]}
     assert after["webhook"]["ok"] is True
     assert after["webhook_signing"]["ok"] is True
+    # Unknown merge gate alone does not fail health.
+    assert after["merge_gate"]["ok"] is None
+    assert repaired["ok"] is True
+
+    protected.append({"name": "main"})
+    checked = (await client.post(health_url)).json()
+    gate = {item["name"]: item for item in checked["checks"]}["merge_gate"]
+    assert gate["ok"] is True
+    assert "main" in gate["detail"]
 
     again = (await client.post(f"{health_url}/repair")).json()
     assert again["steps"][0]["action"] == "none"

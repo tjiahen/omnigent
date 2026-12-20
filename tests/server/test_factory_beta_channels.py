@@ -81,10 +81,10 @@ def test_gate_decisions() -> None:
         "      when: \"issue.labels[0] == 'factory'\"\n"
     )
     no_labels = {**issue, "labels": []}
-    assert channels.decide(rules, _context(no_labels), None)["reason"] in (
-        "cel_false",
-        "cel_error",
-    )
+    outcome = channels.decide(rules, _context(no_labels), None)
+    # Fail closed: a CEL error drops, never routes (mutant M4 survivor).
+    assert outcome["decision"] == "dropped"
+    assert outcome["reason"] == "cel_error"
 
 
 @pytest.mark.asyncio

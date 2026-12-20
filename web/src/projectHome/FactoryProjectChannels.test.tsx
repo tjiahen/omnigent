@@ -34,39 +34,6 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     observe_only: false,
   })),
   putChannelIntake: vi.fn(async () => ({ yaml: "", version: 1, observe_only: false })),
-  listChannelOutbox: vi.fn(async () => ({
-    mode: "draft",
-    items: [
-      {
-        id: "row-1",
-        ticket_id: "ticket-1",
-        binding_id: "binding-1",
-        kind: "issue",
-        entity_number: 7,
-        url: "https://gitlab.example.com/group/project/-/issues/7",
-        body: "Thanks, looking into it.",
-        original_body: "Thanks, looking into it.",
-        edited: false,
-        actor_role: "lead",
-        state: "pending_draft",
-        mode: "draft",
-        attempts: 0,
-        next_retry_at: null,
-        last_error: null,
-        approved_by: null,
-        note_url: null,
-        created_at: 1797000000,
-      },
-    ],
-  })),
-  approveChannelOutbox: vi.fn(async () => ({
-    id: "row-1",
-    kind: "issue",
-    entity_number: 7,
-    state: "sent",
-    last_error: null,
-  })),
-  rejectChannelOutbox: vi.fn(async () => ({ id: "row-1", state: "rejected" })),
   listGitLabLinks: vi.fn(async () => ({
     data: [
       {
@@ -100,6 +67,12 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     checks: [
       { name: "bot_token", ok: true, detail: "Bot factory-bot valid." },
       { name: "webhook", ok: false, detail: "No webhook points at this channel receiver." },
+      {
+        name: "merge_gate",
+        ok: null,
+        detail:
+          "Merge-gate prerequisite unknown. Protected branch + human approval in GitLab is the merge-gate prerequisite. Channels has no merge transition.",
+      },
     ],
     bot_username: "factory-bot",
     bot_expiry_days: null,
@@ -158,13 +131,10 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByText("factory-ci")).toBeTruthy();
     expect(screen.getByText(/live rules act once/)).toBeTruthy();
     expect(screen.getByText(/Dropped noise: 3/)).toBeTruthy();
-    expect(await screen.findByText(/Outbound replies · mode draft/)).toBeTruthy();
-    expect(screen.getByLabelText("Reply draft for issue 7")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Approve and send" }));
-    await waitFor(() => expect(screen.getByText(/Reply sent to issue 7/)).toBeTruthy());
     expect(await screen.findByText(/bot configured \(factory-bot\)/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Check channel health/ }));
     expect(await screen.findByText(/✗ webhook: No webhook/)).toBeTruthy();
+    expect(screen.getByText(/\? merge_gate: Merge-gate prerequisite unknown/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Repair channel/ }));
     expect(await screen.findByText(/repair webhook: Webhook created/)).toBeTruthy();
     expect(screen.getByText("Manage in Connections")).toBeTruthy();
@@ -211,6 +181,8 @@ describe("FactoryProjectChannels", () => {
     expect(screen.getAllByText(/factory-ci/).length).toBeGreaterThan(1);
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByRole("button", { name: "Send signed test delivery" })).toBeTruthy();
+    expect(screen.getByText(/inert synthetic signed delivery/)).toBeTruthy();
+    expect(screen.queryByText(/Channel is live/)).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
     fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));
     expect(await screen.findByLabelText("Intake YAML")).toBeTruthy();

@@ -19,7 +19,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import channel_outbox, channels, gitlab_api
+from omnigent.factory.beta import channels, gitlab_api
 from omnigent.factory.beta.slack_forwarding import project_router
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
@@ -207,6 +207,7 @@ def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
         "commit": attrs.get("sha") or (payload.get("commit") or {}).get("id") or "",
         "project_ref": (payload.get("project") or {}).get("path_with_namespace") or "",
         "run_id": attrs.get("id") if raw_kind == "pipeline" else None,
+        "synthetic_test": bool(payload.get("channel_test")),
         "failed_jobs": [],
     }
     if raw_kind == "note":
@@ -238,7 +239,12 @@ def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
     if entity_kind == "unmapped":
         event["type"] = "unmapped_event"
     elif entity_kind == "pipeline":
-        event["type"] = "pipeline_failed" if event["status"] == "failed" else "pipeline_succeeded"
+        # Only a real success clears red / resets the attempt cap;
+        # pending/running/canceled/skipped are state updates.
+        event["type"] = {
+            "failed": "pipeline_failed",
+            "success": "pipeline_succeeded",
+        }.get(event["status"], "pipeline_updated")
     elif entity_kind == "issue":
         event["type"] = {
             "opened": "issue_opened",
@@ -500,7 +506,7 @@ def _finish_ticket_mapping(
     ):
         store.put_doc(project_id, TICKET_KIND, key, {**mapping, "v": 1})
     if mapping.get("ticket_id"):
-        # Reverse index so channel_reply resolves ticket -> bound destination
+        # Reverse index: ticket -> bound GitLab destination
         # with one read instead of scanning mappings.
         store.put_doc(
             project_id,
@@ -817,7 +823,9 @@ def _channels_stage(
             and event.get("entity_kind") == "mr"
             and event.get("action") in ("opened", "reopened")
         )
-        suppress = channels.intake_configured(project) and not tracking_only
+        suppress = (
+            channels.intake_configured(project) or bool(event.get("synthetic_test"))
+        ) and not tracking_only
         channels.update_event(
             store, project.id, claim["key"], channels_done=True, suppress_legacy=suppress
         )
@@ -854,14 +862,15 @@ def _channels_stage(
     if rule.batch_window is not None and not payload.get("batch_id"):
         batch = channels.join_batch(store, project, binding_id, rule, event, claim)
         if batch is None:
-            channels.finish_event(
+            # A flush held the batch past the join wait: known not acted,
+            # so retry into the next batch instead of dropping acked work.
+            channels.schedule_retry(
                 store,
                 project.id,
                 claim["key"],
-                decision="action_failed",
-                reason="batch_join_failed",
-                channels_done=True,
-                legacy_done=True,
+                payload,
+                "batch_join_retry",
+                expect_token=claim["payload"].get("claim_token"),
             )
             return True
         channels.update_event(
@@ -1241,13 +1250,6 @@ def drain_project(
             )
             continue
         _flush_batch(factory, project, binding, claimed_batch, lead_deliver)
-    channel_outbox.drain_due(
-        store,
-        project,
-        on_token_rejected=lambda binding_id: _mark_token_needs_repair(
-            store, project.id, binding_id
-        ),
-    )
     return processed
 
 

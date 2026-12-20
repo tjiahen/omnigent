@@ -390,6 +390,16 @@ def list_webhooks(binding: dict[str, Any], *, bearer: bool = False) -> ApiResult
     )
 
 
+def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
+    """Protected branches, for the merge-gate prerequisite health item."""
+    return _call(
+        "GET",
+        f"{binding['instance_url']}/api/v4/projects/"
+        f"{binding['gitlab_project_id']}/protected_branches",
+        binding["service_token"],
+    )
+
+
 def exchange_oauth_code(
     instance_url: str,
     *,

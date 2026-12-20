@@ -19,6 +19,7 @@ import { getApiBasePath } from "@/lib/basePath";
 import { authenticatedFetch } from "@/lib/identity";
 import { FactoryGitLabOwnerBreadcrumb } from "./FactoryGitLabOwnerBreadcrumb";
 import {
+  checkGitLabChannelHealth,
   createGitLabBotToken,
   createGitLabWebhook,
   factoryKeys,
@@ -34,7 +35,6 @@ import {
 } from "@/lib/factoryApi";
 
 export const DEFAULT_INTAKE_YAML = `version: 1
-outbound: draft
 intake:
   gitlab:
     pipeline_failed:
@@ -57,10 +57,12 @@ async function signedTestDelivery(
   secret: string,
 ): Promise<void> {
   const body = JSON.stringify({
+    // Inert marker: server drops synthetic tests before any rule acts.
+    channel_test: true,
     object_kind: "issue",
     user: { username: "channel-wizard" },
     project: { id: link.gitlab_project_id },
-    labels: [{ title: "factory" }],
+    labels: [],
     object_attributes: {
       iid: 1,
       action: "open",
@@ -218,10 +220,24 @@ export function FactoryNewChannelWizard({
     mutationFn: async () => {
       if (!link?.webhook_secret) throw new Error("No signing secret in this session");
       await signedTestDelivery(projectId, link, link.webhook_secret);
+      // Synthetic delivery only proves receiver + signing; gate the
+      // success state on channel health (bot + real GitLab webhook).
+      return checkGitLabChannelHealth(projectId, link.id);
     },
-    onSuccess: () => {
-      setTested(true);
-      setNotice("Signed test delivery accepted ✓ — see it in the stream.");
+    onSuccess: (health) => {
+      if (health.ok) {
+        setTested(true);
+        setNotice(
+          "Signed synthetic test accepted and health checks pass. " +
+            "Send a test from GitLab (Settings → Webhooks → Test) to prove the real webhook.",
+        );
+      } else {
+        const failing = health.checks.filter((check) => check.ok === false);
+        setNotice(
+          "Synthetic test reached the receiver, but channel health fails: " +
+            failing.map((check) => `${check.name} — ${check.detail}`).join(" "),
+        );
+      }
       invalidate();
     },
     onError: fail,
@@ -392,7 +408,7 @@ export function FactoryNewChannelWizard({
           <div className="flex flex-col gap-2 text-sm">
             <p>
               Observe-first defaults: factory-ci on red pipelines, ticket on factory-labelled
-              issues, draft replies. Nothing acts until you flip a rule live.
+              issues. Nothing acts until you flip a rule live.
             </p>
             <pre className="max-h-64 overflow-auto rounded-md border p-3 font-mono text-xs">
               {DEFAULT_INTAKE_YAML}
@@ -420,10 +436,17 @@ export function FactoryNewChannelWizard({
         {step === 4 && (
           <div className="flex flex-col gap-2 text-sm">
             {tested ? (
-              <p role="status">Test delivery in the stream ✓ Channel is live in observe mode.</p>
+              <p role="status">
+                Synthetic test in the stream (inert, no rule acted) and health checks pass.
+                Confirm with a real GitLab webhook test before relying on it.
+              </p>
             ) : link?.webhook_secret ? (
               <>
-                <p>Send a synthetic signed delivery through the real receiver.</p>
+                <p>
+                  Send an inert synthetic signed delivery through the receiver. It proves signing
+                  only — no rule acts, and it does not prove GitLab's webhook is configured;
+                  health checks run right after.
+                </p>
                 <div>
                   <Button
                     size="sm"

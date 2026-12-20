@@ -140,6 +140,8 @@ class _FakeStore:
         return SimpleNamespace(payload=dict(payload), key=key) if payload else None
 
     def get_docs(self, project_id: str, kind: str, keys: Any) -> dict[str, Any]:
+        if len(list(keys)) > 100:
+            raise ValueError("At most 100 document keys may be read together")
         return {
             key: doc for key in keys if (doc := self.get_doc(project_id, kind, key)) is not None
         }
@@ -360,3 +362,297 @@ async def test_observe_shadow_and_kill_switch(make: Any, monkeypatch: pytest.Mon
     stream = (await client.get(base + "/events")).json()
     red = [item for item in stream["items"] if item["type"] == "pipeline_failed"]
     assert red and red[0]["reason"] == "suppressed_by_mode"
+
+
+# --- Poteto/statechart blockers ---
+
+
+def test_due_queue_chunks_past_page_max(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _FakeStore()
+    monkeypatch.setattr(channels, "now_seconds", lambda: 1_800_000_000)
+    store.put_doc("p1", channels.INDEX_KIND, f"m:{channels._hash('backfill-v1')}", {"v": 1})
+    for index in range(150):
+        key = channels._hash(f"due-{index}")
+        payload = {
+            "v": 1,
+            "state": "pending",
+            "next_retry_at": 1_800_000_000,
+            "created_at": index,
+            "seq": index,
+            "external_id": f"e{index}",
+        }
+        store.put_doc("p1", channels.EVENT_KIND, key, payload)
+        channels._sync_event_index(store, "p1", key, payload)
+    due = channels.due_events(store, "p1")
+    assert len(due) == 150
+
+
+def test_pipeline_non_success_never_resets_attempt_cap() -> None:
+    for status, expected in (
+        ("failed", "pipeline_failed"),
+        ("success", "pipeline_succeeded"),
+        ("pending", "pipeline_updated"),
+        ("running", "pipeline_updated"),
+        ("canceled", "pipeline_updated"),
+        ("skipped", "pipeline_updated"),
+    ):
+        event = gitlab_forwarding.normalize_gitlab_event(_pipeline(9, status=status))
+        assert event["type"] == expected, status
+    store = _FakeStore()
+    store.put_doc("p1", channels.INDEX_KIND, f"m:{channels._hash('backfill-v1')}", {"v": 1})
+    entity = "binding:gitlab:pipeline:9"
+    channels.record_attempt(store, "p1", "factory-ci", entity, {"at": 1, "run_id": 1})
+    from types import SimpleNamespace
+
+    project = SimpleNamespace(id="p1", config={})
+    for status in ("pending", "canceled"):
+        event = gitlab_forwarding.normalize_gitlab_event(_pipeline(9, status=status))
+        key = channels._hash(f"claim-{status}")
+        claim = {
+            "key": key,
+            "entity_key": entity,
+            "payload": {"external_id": status, "entity_key": entity},
+        }
+        store.put_doc("p1", channels.EVENT_KIND, key, {"v": 1, "state": "processing"})
+        channels.decide_and_record(store, project, {}, event, claim)
+        assert len(channels.attempt_history(store, "p1", "factory-ci", entity)) == 1
+    event = gitlab_forwarding.normalize_gitlab_event(_pipeline(9, status="success"))
+    key = channels._hash("claim-success")
+    store.put_doc("p1", channels.EVENT_KIND, key, {"v": 1, "state": "processing"})
+    channels.decide_and_record(
+        store,
+        project,
+        {},
+        event,
+        {"key": key, "entity_key": entity, "payload": {"external_id": "s", "entity_key": entity}},
+    )
+    assert channels.attempt_history(store, "p1", "factory-ci", entity) == []
+
+
+def test_batch_join_callback_replay_is_not_false_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    store = _FakeStore()
+    monkeypatch.setattr(channels, "now_seconds", lambda: 1_800_000_000)
+    monkeypatch.setattr(channels.time, "sleep", lambda seconds: None)
+    rule = channels.Rule(
+        event_type="pipeline_failed",
+        name="factory-ci",
+        mode="live",
+        when=None,
+        do="Fix",
+        batch_window=300,
+    )
+    project = SimpleNamespace(id="p1", config={})
+    event = gitlab_forwarding.normalize_gitlab_event(_pipeline(9))
+    first_claim = {
+        "key": "event-1",
+        "entity_key": "e9",
+        "version": 1,
+        "payload": {"type": "pipeline_failed"},
+    }
+    store.put_doc("p1", channels.EVENT_KIND, "event-1", {"v": 1, "state": "processing"})
+    batch = channels.join_batch(store, project, "b1", rule, event, first_claim)
+    assert batch is not None
+    assert [item["event_key"] for item in batch["events"]] == ["event-1"]
+
+    # Store replays the append callback: first against pending (captured),
+    # then the batch flips to flushing and the callback returns None.
+    real_update = store.update_doc
+    replayed = {"done": False}
+
+    def replay(project_id: str, kind: str, key: str, change: Any) -> bool:
+        if kind == channels.BATCH_KIND and not replayed["done"]:
+            replayed["done"] = True
+            current = dict(store.docs[(kind, key)])
+            assert change(dict(current)) is not None  # captured here
+            store.docs[(kind, key)] = {**current, "state": "flushing", "flushed_at": 1_800_000_000}
+            assert change(dict(store.docs[(kind, key)])) is None
+            return False
+        return real_update(project_id, kind, key, change)
+
+    monkeypatch.setattr(store, "update_doc", replay)
+    store.put_doc("p1", channels.EVENT_KIND, "event-2", {"v": 1, "state": "processing"})
+    second_claim = {
+        "key": "event-2",
+        "entity_key": "e9",
+        "version": 1,
+        "payload": {"type": "pipeline_failed"},
+    }
+    assert channels.join_batch(store, project, "b1", rule, event, second_claim) is None
+    row = store.get_doc("p1", channels.EVENT_KIND, "event-2")
+    assert not row.payload.get("batch_id")  # not stamped as batched
+
+
+@pytest.mark.asyncio
+async def test_join_during_flush_retries_into_next_batch(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
+    monkeypatch.setattr(channels.time, "sleep", lambda seconds: None)
+    clock = [1_800_000_000]
+    monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/factory/channels"
+    live_batch = (
+        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
+        "      name: factory-ci\n      mode: live\n      batch: 5m\n"
+        '      when: "mr.tracked && !mr.draft"\n      do: Fix it.\n'
+    )
+    assert (
+        await client.put(base + "/intake", json={"yaml": live_batch, "confirm_multi_live": True})
+    ).status_code == 200
+    mr = {
+        "object_kind": "merge_request",
+        "user": {"username": "factory-bot"},
+        "project": {"id": 42},
+        "object_attributes": {
+            "iid": 9,
+            "action": "open",
+            "title": "Fix",
+            "description": "",
+            "url": "https://gitlab.example.com/group/project/-/merge_requests/9",
+            "target_branch": "main",
+            "draft": False,
+        },
+    }
+    await _deliver(client, project, binding, mr)
+    first = _pipeline(9)
+    first["object_attributes"]["id"] = 1
+    await _deliver(client, project, binding, first)
+    _drain(app, project)  # first event joins pending batch
+    store = app.state.factory.beta
+    batches = store.list_docs(project, channels.BATCH_KIND, limit=10).items
+    assert len(batches) == 1
+    batch_key = batches[0].key
+    # Flush in progress (not stale) while second event arrives.
+    store.update_doc(
+        project,
+        channels.BATCH_KIND,
+        batch_key,
+        lambda payload: {**payload, "state": "flushing", "flushed_at": clock[0]},
+    )
+    second = _pipeline(9)
+    second["object_attributes"]["id"] = 2
+    second["object_attributes"]["sha"] = "b" * 40
+    await _deliver(client, project, binding, second)
+    _drain(app, project)
+    stream = (await client.get(base + "/events")).json()["items"]
+    second_rows = [
+        i for i in stream if i["type"] == "pipeline_failed" and i["decision"] == "retrying"
+    ]
+    assert second_rows and second_rows[0]["reason"] == "batch_join_retry"
+    assert forwards == []
+    # Flush finishes; retry joins a fresh batch and acts exactly once.
+    store.delete_doc(project, channels.BATCH_KIND, batch_key)
+    clock[0] += 31
+    _drain(app, project)
+    clock[0] += 301
+    _drain(app, project)
+    assert len(forwards) == 1
+
+
+def test_ssrf_instance_url_canonicalisation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.factory.beta import gitlab_link
+
+    def cleaned(url: str, allow: bool = False) -> str:
+        return gitlab_link._cleaned(
+            gitlab_link.GitLabLinkBody(
+                instance_url=url, gitlab_project_id=1, allow_private_instance=allow
+            )
+        )
+
+    for url in (
+        "https://2130706433",
+        "https://0x7f000001",
+        "https://0177.0.0.1",
+        "https://127.1",
+        "https://localhost.",
+        "https://foo.localhost",
+        "https://[::ffff:127.0.0.1]",
+        "https://10.0.0.5",
+    ):
+        with pytest.raises(Exception, match="private"):
+            cleaned(url)
+    assert cleaned("https://2130706433", allow=True) == "https://127.0.0.1"
+    assert cleaned("https://GITLAB.Example.COM.:443/") == "https://gitlab.example.com"
+    # Name resolving to an internal address is refused.
+    monkeypatch.setattr(
+        gitlab_link.socket,
+        "getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("10.1.2.3", 443))],
+    )
+    with pytest.raises(Exception, match="private"):
+        cleaned("https://sneaky.example.com")
+    assert cleaned("https://sneaky.example.com", allow=True) == "https://sneaky.example.com"
+
+
+def test_env_oauth_app_requires_instance_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.factory.beta import gitlab_link
+
+    monkeypatch.setenv("OMNIGENT_GITLAB_OAUTH_CLIENT_ID", "env-id")
+    monkeypatch.setenv("OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET", "env-secret")
+    monkeypatch.delenv("OMNIGENT_GITLAB_INSTANCE", raising=False)
+    assert gitlab_link._env_oauth_app() is None
+    assert gitlab_link._env_oauth_app("https://gitlab.example.com") is None
+    assert gitlab_link._env_oauth_status()["configured"] is False
+    monkeypatch.setenv("OMNIGENT_GITLAB_INSTANCE", "https://gitlab.example.com")
+    assert gitlab_link._env_oauth_app("https://gitlab.example.com") is not None
+    assert gitlab_link._env_oauth_app("https://other.example.com") is None
+
+
+async def test_synthetic_test_delivery_is_inert(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/factory/channels"
+    live = channels.DEFAULT_YAML.replace("mode: observe", "mode: live")
+    assert (
+        await client.put(base + "/intake", json={"yaml": live, "confirm_multi_live": True})
+    ).status_code == 200
+    payload = _issue(1)
+    payload["channel_test"] = True
+    payload["labels"] = [{"title": "factory"}]
+    await _deliver(client, project, binding, payload)
+    _drain(app, project)
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert items == []
+    stream = (await client.get(base + "/events")).json()["items"]
+    assert stream[0]["decision"] == "dropped" and stream[0]["reason"] == "synthetic_test"
+
+
+def test_stream_index_newest_first_past_1000() -> None:
+    store = _FakeStore()
+    store.put_doc("p1", channels.INDEX_KIND, f"m:{channels._hash('stream-v2')}", {"v": 1})
+    for index in range(1005):
+        key = channels._hash(f"stream-{index}")
+        payload = {
+            "v": 1,
+            "created_at": index,
+            "seq": index,
+            "external_id": f"e{index}",
+            "decision": "escalated" if index == 1004 else "routed",
+        }
+        store.put_doc("p1", channels.EVENT_KIND, key, payload)
+        channels._sync_stream_index(store, "p1", key, payload)
+    events = channels._all_events(store, "p1")
+    assert len(events) == 1000
+    assert events[0]["external_id"] == "e1004" and events[0]["decision"] == "escalated"
+    assert [item["external_id"] for item in events[:100]] == [
+        f"e{index}" for index in range(1004, 904, -1)
+    ]
+    assert events[-1]["external_id"] == "e5"

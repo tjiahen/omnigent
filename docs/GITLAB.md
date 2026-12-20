@@ -168,7 +168,9 @@ application, so project users only click **Connect with GitLab**:
    project token and the signed webhook, and the user's OAuth token is
    discarded.
 
-Precedence is env app, then a per-project app saved in Connections,
+All three variables are required: the instance pins the app so the
+client secret is only ever sent to that GitLab; without it the env
+app is ignored (fail closed). Precedence is env app, then a per-project app saved in Connections,
 then token paste. Without the env app the server logs one startup
 warning and the wizard shows a collapsible note for the service owner;
 paste setup keeps working. Channel health and Repair in the Channels

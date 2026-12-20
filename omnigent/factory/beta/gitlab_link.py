@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import time
 import uuid
 from typing import Any
@@ -127,28 +128,145 @@ def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
 
 
+_INTERNAL_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+)
+
+
+def _is_internal_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return any(
+        address in network for network in _INTERNAL_NETWORKS if network.version == address.version
+    )
+
+
+def _numeric_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Parse inet_aton-style numeric hosts (2130706433, 0x7f000001, 0177.0.0.1)."""
+    parts = host.split(".")
+    if len(parts) > 4:
+        return None
+    values: list[int] = []
+    for part in parts:
+        if not part:
+            return None
+        try:
+            if part.lower().startswith("0x"):
+                value = int(part, 16)
+            elif len(part) > 1 and part.startswith("0") and part.isdigit():
+                value = int(part, 8)
+            elif part.isdigit():
+                value = int(part, 10)
+            else:
+                return None
+        except ValueError:
+            return None
+        values.append(value)
+    if len(values) == 1:
+        number = values[0]
+        if number > 0xFFFFFFFF:
+            return None
+        return ipaddress.IPv4Address(number)
+    if any(value > 255 for value in values[:-1]):
+        return None
+    last_max = 256 ** (5 - len(values)) - 1
+    if values[-1] > last_max:
+        return None
+    number = values[-1]
+    for index, value in enumerate(values[:-1]):
+        number += value << (8 * (3 - index))
+    return ipaddress.IPv4Address(number)
+
+
+def _host_is_private(host: str) -> bool:
+    """True for localhost variants, internal IPs, and names resolving internal."""
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    numeric = _numeric_ipv4(host)
+    if numeric is not None:
+        return _is_internal_ip(numeric)
+    with contextlib.suppress(ValueError):
+        return _is_internal_ip(ipaddress.ip_address(host))
+    try:
+        answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return False  # Unresolvable now; the API call itself will fail.
+    for answer in answers:
+        sockaddr = answer[4]
+        with contextlib.suppress(ValueError):
+            if _is_internal_ip(ipaddress.ip_address(str(sockaddr[0]))):
+                return True
+    return False
+
+
 def _cleaned(body: GitLabLinkBody) -> str:
-    """The instance URL as stored, refusing unsafe targets.
+    """The canonical instance URL as stored, refusing unsafe targets.
+
+    Host is lowercased, trailing dot stripped, IDNA-encoded, numeric IP
+    encodings canonicalised, and names resolving to internal addresses
+    refused unless the owner explicitly allows a private instance.
 
     :raises OmnigentError: ``INVALID_INPUT`` for a non-HTTPS or private target
         the owner did not explicitly allow.
     """
-    parsed = urlparse(body.instance_url.strip())
+    raw = body.instance_url.strip()
+    if any(ord(char) < 32 or char == "\\" for char in raw):
+        raise _invalid("Give the GitLab instance URL, like https://gitlab.example.com")
+    parsed = urlparse(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise _invalid("Give the GitLab instance URL, like https://gitlab.example.com") from None
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise _invalid("Give the GitLab instance URL, like https://gitlab.example.com")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise _invalid("The instance URL must not carry credentials, a query or a fragment")
-    host = parsed.hostname
-    private = host in ("localhost",) or host.endswith(".local")
-    with contextlib.suppress(ValueError):
-        private = private or not ipaddress.ip_address(host).is_global
+    host = parsed.hostname.rstrip(".").lower()
+    numeric = _numeric_ipv4(host)
+    if numeric is not None:
+        host = str(numeric)
+    else:
+        with contextlib.suppress(ValueError):
+            host = str(ipaddress.ip_address(host))
+        if ":" not in host:
+            try:
+                host = host.encode("idna").decode("ascii")
+            except UnicodeError:
+                raise _invalid(
+                    "Give the GitLab instance URL, like https://gitlab.example.com"
+                ) from None
+    private = host.endswith(".local") or _host_is_private(host)
     if private and not body.allow_private_instance:
         raise _invalid(
             "That instance looks private; allow a private instance explicitly to link it"
         )
     if parsed.scheme != "https" and not private:
         raise _invalid("The instance URL must use https")
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and not (
+        (parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)
+    ):
+        netloc = f"{netloc}:{port}"
+    path = parsed.path.rstrip("/")
+    if ".." in path.split("/"):
+        raise _invalid("Give the GitLab instance URL, like https://gitlab.example.com")
+    return f"{parsed.scheme}://{netloc}{path}"
 
 
 def _link_json(binding_id: str, payload: dict[str, Any], *, owner: bool) -> dict[str, Any]:
@@ -436,15 +554,18 @@ _env_oauth_warned = False
 def _env_oauth_app(instance_url: str | None = None) -> dict[str, Any] | None:
     """The env-configured OAuth app, when it applies to *instance_url*.
 
-    Needs both client id and secret; ``OMNIGENT_GITLAB_INSTANCE`` pins it to
-    one GitLab instance, unset means it applies to any linked instance.
+    Needs client id, secret, and ``OMNIGENT_GITLAB_INSTANCE`` pinning it to
+    one GitLab instance; without the pin the secret could be posted to any
+    linked instance, so the env app fails closed.
     """
     client_id = os.environ.get(ENV_GITLAB_OAUTH_CLIENT_ID, "").strip()
     client_secret = os.environ.get(ENV_GITLAB_OAUTH_CLIENT_SECRET, "").strip()
     if not client_id or not client_secret:
         return None
     env_instance = os.environ.get(ENV_GITLAB_INSTANCE, "").strip().rstrip("/") or None
-    if instance_url is not None and env_instance and env_instance != instance_url.rstrip("/"):
+    if env_instance is None:
+        return None
+    if instance_url is not None and env_instance != instance_url.rstrip("/"):
         return None
     return {
         "v": 1,
@@ -492,6 +613,17 @@ def warn_if_env_oauth_unset() -> None:
     if _env_oauth_warned or _env_oauth_app() is not None:
         return
     _env_oauth_warned = True
+    if os.environ.get(ENV_GITLAB_OAUTH_CLIENT_ID, "").strip() and not os.environ.get(
+        ENV_GITLAB_INSTANCE, ""
+    ).strip():
+        _logger.warning(
+            "GitLab channel OAuth env app ignored: %s must pin the app to one "
+            "instance, otherwise the client secret could be sent to any linked "
+            "instance. Set %s to enable one-click Connect.",
+            ENV_GITLAB_INSTANCE,
+            ENV_GITLAB_INSTANCE,
+        )
+        return
     _logger.warning(
         "GitLab channel OAuth app not configured; channel setup falls back to "
         "token paste. Set %s, %s and %s (register the app in GitLab with "
@@ -731,6 +863,49 @@ async def _channel_health(
             check("webhook", False, "GitLab refused the bot token listing webhooks.")
         else:
             check("webhook", None, "GitLab did not answer the webhook list; retry.")
+
+    # Merge gate is a GitLab-side prerequisite, not a Channels transition:
+    # informational only, unknown never fails health on its own.
+    merge_gate_guidance = (
+        "Protected branch + human approval in GitLab is the merge-gate "
+        "prerequisite. Channels has no merge transition; the bot "
+        "(Developer + api) could merge if exposed elsewhere, so keep "
+        "GitLab approval rules on."
+    )
+    if not bot_ok:
+        check(
+            "merge_gate",
+            None,
+            "Merge gate not checked until the bot token works. " + merge_gate_guidance,
+        )
+    else:
+        protected = await asyncio.to_thread(gitlab_api.list_protected_branches, binding)
+        if protected.ok and isinstance(protected.data, list) and protected.data:
+            names = [
+                str(item["name"])
+                for item in protected.data
+                if isinstance(item, dict) and item.get("name")
+            ]
+            shown = ", ".join(names[:5]) or f"{len(protected.data)} branch(es)"
+            check(
+                "merge_gate",
+                True,
+                f"Protected branch(es) in GitLab: {shown}. " + merge_gate_guidance,
+            )
+        elif protected.ok and isinstance(protected.data, list):
+            check(
+                "merge_gate",
+                None,
+                "No protected branches returned by GitLab; merge-gate "
+                "prerequisite not confirmed. " + merge_gate_guidance,
+            )
+        else:
+            check(
+                "merge_gate",
+                None,
+                "GitLab did not answer the protected-branch check; "
+                "merge-gate prerequisite unknown. " + merge_gate_guidance,
+            )
 
     last = binding.get("last_delivery_at")
     failures = await asyncio.to_thread(
