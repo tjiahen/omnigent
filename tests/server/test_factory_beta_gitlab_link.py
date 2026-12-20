@@ -1279,3 +1279,184 @@ async def test_channels_worker_env_off_starts_nothing(
     assert gitlab_link._channels_worker_enabled() is False
     monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER")
     assert gitlab_link._channels_worker_enabled() is True
+
+
+def test_onboarding_statechart_refuses_impossible_transitions() -> None:
+    from omnigent.factory.beta import channel_state
+
+    assert (
+        channel_state.subgroup_transition("disconnected", channel_state.SubgroupState.CONNECTING)
+        is channel_state.SubgroupState.CONNECTING
+    )
+    with pytest.raises(ValueError, match="disconnected -> connected"):
+        channel_state.subgroup_transition("disconnected", channel_state.SubgroupState.CONNECTED)
+    with pytest.raises(ValueError, match="unselected -> selected_live"):
+        channel_state.repo_transition("unselected", channel_state.RepoState.SELECTED_LIVE)
+    assert (
+        channel_state.repo_transition("disabled", channel_state.RepoState.SELECTED_OBSERVE)
+        is channel_state.RepoState.SELECTED_OBSERVE
+    )
+
+
+@pytest.mark.asyncio
+async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from types import SimpleNamespace
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    # Non-admin cannot use admin subgroup setup; breadcrumb is available.
+    refused = await client.get("/v1/gitlab/subgroups")
+    assert refused.status_code == 403, refused.text
+    listed = await client.get(f"/v1/projects/{project}/gitlab/subgroups")
+    assert listed.status_code == 200 and "Settings" in listed.json()["admin_breadcrumb"]
+    app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
+
+    deleted_hooks: list[str] = []
+    a_binding_id = ""
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path in ("/api/v4/groups/7", "/api/v4/groups/8"):
+            group_id = int(path.rsplit("/", 1)[1])
+            return httpx.Response(
+                200,
+                json={
+                    "id": group_id,
+                    "full_path": "innersource" if group_id == 7 else "other-root",
+                },
+            )
+        if path in ("/api/v4/groups/7/hooks", "/api/v4/groups/8/hooks"):
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            return httpx.Response(201, json={"id": 99})
+        if path == "/api/v4/projects":
+            assert "min_access_level=40" in str(request.url)
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 42,
+                        "path_with_namespace": "innersource/project",
+                        "permissions": {"project_access": {"access_level": 40}},
+                    },
+                    {
+                        "id": 43,
+                        "path_with_namespace": "innersource/other",
+                        "permissions": {"group_access": {"access_level": 50}},
+                    },
+                    {
+                        "id": 44,
+                        "path_with_namespace": "innersource/dev-only",
+                        "permissions": {"project_access": {"access_level": 30}},
+                    },
+                    {
+                        "id": 45,
+                        "path_with_namespace": "elsewhere/project",
+                        "permissions": {"project_access": {"access_level": 50}},
+                    },
+                ],
+            )
+        if path == "/api/v4/projects/43/hooks" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 5,
+                        "url": f"http://test/v1/projects/{project}/gitlab/webhooks/{a_binding_id}",
+                    }
+                ],
+            )
+        if path == "/api/v4/projects/43/hooks/5" and request.method == "DELETE":
+            deleted_hooks.append(path)
+            return httpx.Response(204)
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    for group_id, group_path in ((7, "innersource"), (8, "other-root")):
+        connected = await client.post(
+            "/v1/gitlab/subgroups",
+            json={
+                "instance_url": "https://gitlab.example.com",
+                "group_id": group_id,
+                "group_path": group_path,
+                "token": "group-secret-token",
+            },
+        )
+        assert connected.status_code == 200, connected.text
+        assert connected.json()["state"] == "connected"
+        assert "group-secret-token" not in connected.text
+    subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    assert len(subgroups) == 2
+    subgroup = next(item for item in subgroups if item["group_path"] == "innersource")
+
+    repos = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert repos.status_code == 200, repos.text
+    assert [repo["gitlab_project_id"] for repo in repos.json()["data"]] == [42, 43]
+    assert "maintainer-secret" not in repos.text
+
+    selected = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [42]},
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["data"][0]["ingress"] == "subgroup"
+    assert selected.json()["data"][0]["repo_state"] == "selected_observe"
+
+    # Existing per-repo channel switches only after its webhook is disabled.
+    a_binding = (
+        await _link(
+            client,
+            project,
+            gitlab_project_id=43,
+            project_path="innersource/other",
+        )
+    ).json()
+    a_binding_id = a_binding["id"]
+    assert (await _set_token(client, project, a_binding)).status_code == 200
+    switched = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [43]},
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["data"][0]["ingress"] == "subgroup"
+    assert deleted_hooks == ["/api/v4/projects/43/hooks/5"]
+
+    store = app.state.factory.beta
+    subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    delivery = await client.post(
+        f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
+        json=_issue(),
+        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+    )
+    assert delivery.status_code == 200 and delivery.json()["status"] == "accepted"
+    unselected = _issue()
+    unselected["project"] = {"id": 999}
+    ignored = await client.post(
+        f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
+        json=unselected,
+        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+    )
+    assert ignored.json()["status"] == "ignored_unselected"
+
+    # Expired subgroup token is needs-repair and picker refuses selection.
+    gitlab_link._save_subgroup(
+        store,
+        subgroup["id"],
+        {**subgroup_payload, "service_token_expires_at": 1},
+    )
+    repaired = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    assert next(item for item in repaired if item["id"] == subgroup["id"])["state"] == (
+        "needs_repair"
+    )
+    refused_select = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert refused_select.status_code == 400

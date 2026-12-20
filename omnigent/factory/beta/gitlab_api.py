@@ -522,6 +522,118 @@ def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
     )
 
 
+def get_group(
+    instance_url: str,
+    group_id: int,
+    token: str,
+    *,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    return _call(
+        "GET",
+        f"{instance_url}/api/v4/groups/{group_id}",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+    )
+
+
+def create_group_access_token(
+    instance_url: str,
+    group_id: int,
+    user_token: str,
+    expires_at: str,
+    *,
+    bearer: bool = True,
+    allow_private: bool = False,
+) -> ApiResult:
+    """Mint subgroup bot (Developer, api) with subgroup owner's one-time credential."""
+    return _call(
+        "POST",
+        f"{instance_url}/api/v4/groups/{group_id}/access_tokens",
+        user_token,
+        bearer=bearer,
+        allow_private=allow_private,
+        json={
+            "name": "factory-bot",
+            "scopes": ["api"],
+            "access_level": 30,
+            "expires_at": expires_at,
+        },
+    )
+
+
+def list_group_webhooks(
+    instance_url: str,
+    group_id: int,
+    token: str,
+    *,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    return _call(
+        "GET",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks?per_page=100",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+    )
+
+
+def create_group_webhook(
+    instance_url: str,
+    group_id: int,
+    token: str,
+    url: str,
+    secret: str,
+    *,
+    signing: bool = True,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    auth = (
+        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+    )
+    return _call(
+        "POST",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+        json={
+            "url": url,
+            **auth,
+            "issues_events": True,
+            "merge_requests_events": True,
+            "pipeline_events": True,
+            "note_events": True,
+            "enable_ssl_verification": True,
+        },
+    )
+
+
+def delete_project_webhook(binding: dict[str, Any], hook_id: int) -> ApiResult:
+    return _call(
+        "DELETE",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks/{hook_id}",
+        binding["service_token"],
+        allow_private=binding_allows_private(binding),
+    )
+
+
+def maintainer_projects(
+    instance_url: str, token: str, *, allow_private: bool = False, page: int = 1
+) -> ApiResult:
+    """Projects token owner maintains (access >=40); token never stored by caller."""
+    return _call(
+        "GET",
+        f"{instance_url}/api/v4/projects?membership=true&min_access_level=40&per_page=100&page={page}&order_by=path_with_namespace&sort=asc",
+        token,
+        allow_private=allow_private,
+    )
+
+
 def exchange_oauth_code(
     instance_url: str,
     *,

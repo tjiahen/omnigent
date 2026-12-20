@@ -219,3 +219,27 @@ batched, routed and escalated rows never evict, and business claims
 survive so dedupe holds. A project evicting steadily is receiving more
 than its 30-day dedupe/observe window holds: check for a noisy webhook
 before raising caps.
+
+## Factory subgroup onboarding (A + C)
+
+Admin setup and factory selection are separate:
+
+1. Service owner sets the env OAuth app above, or leaves it unset for
+   token paste.
+2. Omnigent admin opens **Settings → Sandbox Integrations → Connections
+   → GitLab subgroups** and connects each root subgroup once, with OAuth
+   or a group/service token. Omnigent installs a signed group webhook
+   and service-account bot. Multiple subgroups can be connected.
+3. Factory owner opens **Channels**, picks a connected subgroup, enters
+   a Maintainer token once (checked, never stored), and selects repos
+   from the Maintainer-only list. Channels start in observe mode.
+4. Per-repo setup (A) still works for repos outside a connected
+   subgroup. One repo has one active ingress: selecting a repo through
+   a subgroup (C) disables its per-repo webhook first, and deliveries
+   to the wrong ingress are ignored.
+
+Non-admins cannot connect subgroups; Channels shows a copyable admin
+request. Expired subgroup tokens and missing group webhooks show
+`needs_repair` and block selection until an admin reconnects. Use
+**Recheck access** in the picker after Maintainer access changes:
+revoked repos are disabled and their deliveries ignored.

@@ -13,12 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -38,6 +33,7 @@ import {
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
+import { FactorySubgroupPicker } from "./FactorySubgroupPicker";
 
 const SECTIONS = ["Stream", "Intake rules", "Health", "Setup"] as const;
 type Section = (typeof SECTIONS)[number];
@@ -191,8 +187,8 @@ export function FactoryProjectChannels({
   const [confirmSave, setConfirmSave] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [health, setHealth] = useState<Record<string, GitLabChannelHealth>>({});
-  const [selectedId, setSelectedId] = useState<string | null>(
-    () => new URLSearchParams(window.location.search).get("channel"),
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("channel"),
   );
 
   const links = useQuery({
@@ -316,7 +312,10 @@ export function FactoryProjectChannels({
             <Select value={channel.id} onValueChange={setSelectedId}>
               <SelectTrigger aria-label="Switch channel" className="w-64 max-w-[80vw]">
                 <span className="flex min-w-0 items-center gap-2">
-                  <span aria-hidden className={`size-2 shrink-0 rounded-full ${channelDot(channel)}`} />
+                  <span
+                    aria-hidden
+                    className={`size-2 shrink-0 rounded-full ${channelDot(channel)}`}
+                  />
                   <span className="truncate">{repoName}</span>
                   <span className="text-muted-foreground shrink-0 text-xs">
                     {channelStatus(channel)}
@@ -327,7 +326,10 @@ export function FactoryProjectChannels({
                 {channelList.map((item) => (
                   <SelectItem key={item.id} value={item.id} title={channelLabel(item)}>
                     <span className="flex min-w-0 items-center gap-2">
-                      <span aria-hidden className={`size-2 shrink-0 rounded-full ${channelDot(item)}`} />
+                      <span
+                        aria-hidden
+                        className={`size-2 shrink-0 rounded-full ${channelDot(item)}`}
+                      />
                       <span className="max-w-56 truncate">{channelLabel(item)}</span>
                       <span className="text-muted-foreground text-xs">{channelStatus(item)}</span>
                     </span>
@@ -344,6 +346,9 @@ export function FactoryProjectChannels({
         )}
       </div>
       {oauthMessage && <p className="mt-2 text-sm">{oauthMessage}</p>}
+      {canManage && (
+        <FactorySubgroupPicker projectId={projectId} active={active} onCreated={setSelectedId} />
+      )}
       {notice && !editorOpen && <p className="mt-2 text-sm">{notice}</p>}
 
       {!channel && !links.isPending ? (
@@ -511,8 +516,8 @@ export function FactoryProjectChannels({
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="text-muted-foreground flex-1 text-sm">
                     Rules are shared across this project&apos;s GitLab channels. Observe records
-                    only; live pipes the envelope (with external_ref) to Lead, who decides
-                    whether to create a ticket.
+                    only; live pipes the envelope (with external_ref) to Lead, who decides whether
+                    to create a ticket.
                     {intake.data ? ` Intake v${intake.data.version}.` : ""}
                   </p>
                   <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
@@ -622,8 +627,8 @@ export function FactoryProjectChannels({
                   <a className="underline" href="?connections=gitlab">
                     Manage in Connections
                   </a>{" "}
-                  — tokens, webhook and unlink live there. Multiple GitLab channels are allowed;
-                  use the switcher above to pick one.
+                  — tokens, webhook and unlink live there. Multiple GitLab channels are allowed; use
+                  the switcher above to pick one.
                 </p>
                 <div>
                   <h3 className="font-medium">Event mapping (GitLab preset)</h3>
