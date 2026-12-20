@@ -335,7 +335,10 @@ class _MockGitLab:
                     if username is None:
                         return self._reply(401, {"message": "401 Unauthorized"})
                     return self._reply(200, {"id": 7, "username": username})
-                if path in ("/api/v4/groups/100", "/api/v4/groups/innersource") and self.command == "GET":
+                if self.command == "GET" and path in (
+                    "/api/v4/groups/100",
+                    "/api/v4/groups/innersource",
+                ):
                     return self._reply(200, {"id": 100, "full_path": "innersource"})
                 if path == "/api/v4/groups/100/hooks" and self.command == "GET":
                     return self._reply(200, outer.hooks)

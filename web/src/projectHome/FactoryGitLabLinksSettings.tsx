@@ -32,6 +32,7 @@ const STATE_LABELS = {
   starting: "Starting",
   active: "Active",
   needs_repair: "Needs repair",
+  disabled: "Disabled",
 } as const;
 
 /** Mount GitLab-link requests only while Factory is available to this project reader. */

@@ -290,14 +290,17 @@ def _link_json(binding_id: str, payload: dict[str, Any], *, owner: bool) -> dict
     }
     if owner:
         token_state = payload.get("token_state")
-        if payload.get("service_token") and gitlab_api.token_expired(payload):
+        # Raw stored docs are reference-only: count the ref, not just a
+        # resolved token value (the links list reads docs unresolved).
+        configured = gitlab_secrets.secret_configured(payload, "service_token")
+        if configured and gitlab_api.token_expired(payload):
             token_state = "needs_repair"
             result["state"] = "needs_repair"
         result.update(
             linked_by=payload.get("linked_by"),
             bot_username=payload.get("bot_username"),
             service_account={
-                "configured": bool(payload.get("service_token")),
+                "configured": configured,
                 "bot_username": payload.get("bot_username"),
                 "expires_at": payload.get("service_token_expires_at"),
                 "token_state": token_state,
@@ -325,6 +328,7 @@ def _with_subgroup_bot(
             **payload,
             "bot_scope": "subgroup",
             "service_token": None,
+            "service_token_ref": None,
             "service_token_expires_at": None,
             "token_state": "removed",
         }
@@ -338,6 +342,7 @@ def _with_subgroup_bot(
         "bot_scope": "subgroup",
         "bot_username": subgroup.get("bot_username"),
         "service_token": subgroup.get("service_token") if connected else None,
+        "service_token_ref": subgroup.get("service_token_ref") if connected else None,
         "service_token_expires_at": subgroup.get("service_token_expires_at"),
         "token_state": (
             "needs_repair"
@@ -469,20 +474,32 @@ def _claim_link(
         "webhook_removed": None,
         "webhook_removal_reason": None,
     }
-    stored = gitlab_secrets.protect(
-        store, payload, scope=f"repo:{project_id}", doc_id=binding_id, user_id=actor
+    # Credential rows commit before the claim transaction; roll them
+    # back if the claim fails so no orphan/rotated secret is left.
+    protected = gitlab_secrets.protect_with_rollback(
+        store,
+        payload,
+        scope=f"repo:{project_id}",
+        doc_id=binding_id,
+        user_id=actor,
+        previous=previous or None,
     )
     try:
         claimed = store.put_with_claim(
-            project_id, BINDING_KIND, binding_id, stored, claim_kind=CLAIM_KIND
+            project_id, BINDING_KIND, binding_id, protected.payload, claim_kind=CLAIM_KIND
         )
     except BetaClaimTakenError as error:
+        protected.rollback()
         existing = _link_for(store, project_id, key)
         if existing is not None and existing.get("state") != "disabled":
             return existing
         message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
         raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
+    except Exception:
+        protected.rollback()
+        raise
     if claimed is None:
+        protected.rollback()
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     record(
         store,
@@ -555,23 +572,27 @@ def _update(
     """
     raw = _raw_binding(store, project_id, binding_id)
     if actor is None:
-        protected = gitlab_secrets.protect(
+        write = gitlab_secrets.protect_with_rollback(
             store,
             metadata,
             scope=f"repo:{project_id}",
             doc_id=binding_id,
             user_id=raw.get("linked_by"),
+            previous=raw,
         )
+        protected = write.payload
     else:
         full = {**raw, **metadata, "linked_by": actor}
         full.pop("_secret_unavailable", None)
-        protected = gitlab_secrets.protect(
+        write = gitlab_secrets.protect_with_rollback(
             store,
             full,
             scope=f"repo:{project_id}",
             doc_id=binding_id,
             user_id=actor,
+            previous=raw,
         )
+        protected = write.payload
         # A secret whose row is missing cannot move; keep its ref (it
         # names the old owner explicitly) instead of clearing it.
         for field in gitlab_secrets.SECRET_FIELDS:
@@ -580,9 +601,15 @@ def _update(
         protected = {
             key: value for key, value in protected.items() if key not in ("v", "claim_key")
         }
-    if not store.update_claim_metadata(
-        project_id, BINDING_KIND, binding_id, protected, claim_kind=CLAIM_KIND
-    ):
+    try:
+        updated = store.update_claim_metadata(
+            project_id, BINDING_KIND, binding_id, protected, claim_kind=CLAIM_KIND
+        )
+    except Exception:
+        write.rollback()
+        raise
+    if not updated:
+        write.rollback()
         raise OmnigentError("The GitLab link changed; retry", code=ErrorCode.CONFLICT)
     if actor is not None:
         gitlab_secrets.delete_stale_refs(store, raw, protected)
@@ -609,13 +636,15 @@ def _reclaim_update(
     if actor is not None:
         full["linked_by"] = actor
     full.pop("_secret_unavailable", None)
-    protected = gitlab_secrets.protect(
+    write = gitlab_secrets.protect_with_rollback(
         store,
         full,
         scope=f"repo:{project_id}",
         doc_id=binding_id,
         user_id=owner,
+        previous=raw,
     )
+    protected = write.payload
     for field in gitlab_secrets.SECRET_FIELDS:
         if field not in metadata and not raw.get(field) and raw.get(f"{field}_ref"):
             protected[f"{field}_ref"] = raw[f"{field}_ref"]
@@ -628,11 +657,16 @@ def _reclaim_update(
             claim_kind=CLAIM_KIND,
         )
     except BetaClaimTakenError:
+        write.rollback()
         raise OmnigentError(
             "That repo is already claimed by another Factory project",
             code=ErrorCode.CONFLICT,
         ) from None
+    except Exception:
+        write.rollback()
+        raise
     if claimed is None:
+        write.rollback()
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     gitlab_secrets.delete_stale_refs(store, raw, protected)
     return _binding(store, project_id, binding_id)
@@ -2333,12 +2367,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         def change() -> dict[str, Any]:
             _require_repo_bot(_binding(store, caller.project.id, binding_id))
+            # Only the service token goes: the webhook signing secret
+            # stays, so inbound deliveries keep verifying.
             payload = _update(
                 store,
                 caller.project.id,
                 binding_id,
                 {
-                    "secret": None,
                     "service_token": None,
                     "service_token_expires_at": None,
                     # Explicit removal revokes pending live actions at act

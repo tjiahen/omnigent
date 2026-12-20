@@ -160,6 +160,9 @@ class DocKind:
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
+    :param secret_refs: Payloads reference credential-store rows; a project
+        delete or TTL purge reports deleted docs to the store's
+        ``on_secret_docs_deleted`` hook so those rows go too.
     """
 
     code: int
@@ -171,6 +174,7 @@ class DocKind:
     ttl_days: int | None = None
     held_by: HeldBy | None = None
     project_total_cap: int = PROJECT_DOC_CAP
+    secret_refs: bool = False
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -322,7 +326,9 @@ DOC_KINDS: dict[str, DocKind] = {
     # Code 121 was briefly shared with mandate_outcome in an unreleased
     # prototype; bindings written then are unreadable as bindings and must
     # be re-linked. Never reuse 121 for a binding again.
-    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID), project_total_cap=40_000),
+    "gitlab_binding": DocKind(
+        code=128, cap=50, key=key_format(ID), project_total_cap=40_000, secret_refs=True
+    ),
     # Hash of instance URL + GitLab project id, so each GitLab project is linked
     # to one Factory project in the workspace. The URL itself is in the payload.
     "gitlab_project": DocKind(
@@ -398,7 +404,12 @@ DOC_KINDS: dict[str, DocKind] = {
     # Admin-connected GitLab subgroup (workspace scope): group webhook +
     # service-account bot shared by selected repo channels. Reference-only payload.
     "gitlab_subgroup": DocKind(
-        code=134, cap=50, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=3650
+        code=134,
+        cap=50,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=3650,
+        secret_refs=True,
     ),
     # Codes 123 (legacy delivery dedupe), 125 (outbound ledger), 130
     # (channel outbox), 131-132 (per-project OAuth app/state) and 135
@@ -408,11 +419,21 @@ DOC_KINDS: dict[str, DocKind] = {
     # (workspace scope): encrypted read_api/read_user OAuth access token so
     # Add repo auto-loads eligible repos without a maintainer-token paste.
     "gitlab_subgroup_proof": DocKind(
-        code=136, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=1
+        code=136,
+        cap=10_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=1,
+        secret_refs=True,
     ),
     # Pending subgroup/identity OAuth setup (workspace scope), single-use.
     "gitlab_workspace_oauth_state": DocKind(
-        code=137, cap=1_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=1
+        code=137,
+        cap=1_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=1,
+        secret_refs=True,
     ),
 }
 

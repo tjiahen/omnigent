@@ -2057,11 +2057,15 @@ class FactoryRuntime:
         """The beta store, opened on first use, behind :meth:`beta_open`."""
 
         def build() -> SqlAlchemyBetaFactoryStore:
+            from omnigent.factory.beta import gitlab_secrets
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
             return SqlAlchemyBetaFactoryStore(
                 self._storage_location,
                 gate=self.beta_open,
+                # Project delete / TTL purge also purge the GitLab
+                # credential rows the deleted docs referenced.
+                on_secret_docs_deleted=gitlab_secrets.purge_deleted_docs,
             )
 
         return self._store("beta", build)

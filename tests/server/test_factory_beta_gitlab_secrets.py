@@ -11,8 +11,18 @@ from omnigent.factory.beta import gitlab_link, gitlab_secrets
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
 
-def _store(db_uri: str) -> SqlAlchemyBetaFactoryStore:
-    return SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
+def _store(db_uri: str, **kwargs: Any) -> SqlAlchemyBetaFactoryStore:
+    # Mirror the runtime wiring: deleted secret docs purge their rows.
+    return SqlAlchemyBetaFactoryStore(
+        db_uri,
+        gate=lambda _project: True,
+        on_secret_docs_deleted=gitlab_secrets.purge_deleted_docs,
+        **kwargs,
+    )
+
+
+def _credential_rows(store: SqlAlchemyBetaFactoryStore) -> list[Any]:
+    return gitlab_secrets._credentials(store).list_all(provider=gitlab_secrets.PROVIDER)
 
 
 def _legacy_binding(store: SqlAlchemyBetaFactoryStore, project: str = "b" * 32) -> str:
@@ -250,3 +260,114 @@ def test_subgroup_save_transfers_and_purge_clears_every_secret(db_uri: str) -> N
     for field in gitlab_secrets.SECRET_FIELDS:
         assert stored.payload.get(field) is None
         assert stored.payload.get(f"{field}_ref") is None
+
+
+def test_list_links_counts_service_token_ref_as_configured(db_uri: str) -> None:
+    """GET links reads raw reference-only docs; configured follows the ref."""
+    store = _store(db_uri)
+    binding_id = _legacy_binding(store)
+    gitlab_link._raw_binding(store, "b" * 32, binding_id)  # migrate to refs
+    listed = gitlab_link.list_links(store, "b" * 32, owner=True).items
+    assert listed[0]["service_account"]["configured"] is True
+    # An expired ref-backed token still surfaces as needs_repair.
+    gitlab_link._update(
+        store, "b" * 32, binding_id, {"service_token_expires_at": 1}, actor="alice@example.com"
+    )
+    listed = gitlab_link.list_links(store, "b" * 32, owner=True).items
+    assert listed[0]["service_account"]["configured"] is True
+    assert listed[0]["service_account"]["token_state"] == "needs_repair"
+    assert listed[0]["state"] == "needs_repair"
+
+
+def test_delete_project_purges_binding_credential_rows(db_uri: str) -> None:
+    store = _store(db_uri)
+    binding_id = _legacy_binding(store)
+    gitlab_link._raw_binding(store, "b" * 32, binding_id)  # migrate to refs
+    assert len(_credential_rows(store)) == 2
+    while store.delete_project("b" * 32):
+        pass
+    assert store.get_doc("b" * 32, gitlab_link.BINDING_KIND, binding_id) is None
+    assert _credential_rows(store) == []
+
+
+def test_ttl_purge_purges_expired_proof_credential_rows(db_uri: str) -> None:
+    now = [1_800_000_000.0]
+    store = _store(db_uri, clock=lambda: now[0])
+    proof_id = "e" * 32
+    store.put_doc(
+        gitlab_link.WORKSPACE_SCOPE,
+        gitlab_link.SUBGROUP_PROOF_KIND,
+        proof_id,
+        gitlab_secrets.protect(
+            store,
+            {"v": 1, "access_token": "glpat-proof", "username": "alice"},
+            scope="proof",
+            doc_id=proof_id,
+            user_id="alice@example.com",
+        ),
+    )
+    assert len(_credential_rows(store)) == 1
+    now[0] += 3 * 86_400  # past the proof kind's 1-day TTL
+    assert store.purge_steps()[0]().deleted >= 1
+    assert (
+        store.get_doc(gitlab_link.WORKSPACE_SCOPE, gitlab_link.SUBGROUP_PROOF_KIND, proof_id)
+        is None
+    )
+    assert _credential_rows(store) == []
+
+
+def test_failed_claim_rolls_back_credential_rows(db_uri: str) -> None:
+    """protect commits before put_with_claim; a taken claim leaves no orphan."""
+    from types import SimpleNamespace
+
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    store = _store(db_uri)
+    # The holder project must exist, else its claim is taken over.
+    SqlAlchemyProjectStore(db_uri).create("b" * 32, "Holder", "alice@example.com")
+    body = gitlab_link.GitLabLinkBody(
+        instance_url="https://gitlab.example.com", gitlab_project_id=42
+    )
+    factory = SimpleNamespace(project=lambda *_a, **_k: None)
+    gitlab_link._claim_link(
+        store,
+        "b" * 32,
+        body,
+        "https://gitlab.example.com",
+        actor="alice@example.com",
+        factory=factory,  # type: ignore[arg-type]
+    )
+    assert len(_credential_rows(store)) == 1  # the winner's signing secret
+    with pytest.raises(OmnigentError, match="linked to another project"):
+        gitlab_link._claim_link(
+            store,
+            "c" * 32,
+            body,
+            "https://gitlab.example.com",
+            actor="bob@example.com",
+            factory=factory,  # type: ignore[arg-type]
+        )
+    rows = _credential_rows(store)
+    assert len(rows) == 1
+    assert rows[0].account_id.startswith(f"repo:{'b' * 32}:")
+
+
+def test_failed_update_restores_overwritten_and_cleared_secrets(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(db_uri)
+    binding_id = _legacy_binding(store)
+    gitlab_link._raw_binding(store, "b" * 32, binding_id)  # migrate to refs
+    monkeypatch.setattr(store, "update_claim_metadata", lambda *_a, **_k: False)
+    with pytest.raises(OmnigentError, match="changed; retry"):
+        gitlab_link._update(
+            store,
+            "b" * 32,
+            binding_id,
+            {"service_token": None, "secret": "whsec-rotated"},
+            actor="alice@example.com",
+        )
+    monkeypatch.undo()
+    binding = gitlab_link._raw_binding(store, "b" * 32, binding_id)
+    assert binding["service_token"] == "glpat-legacy-bot"  # clear undone
+    assert binding["secret"] == "whsec-legacy-signing"  # overwrite undone

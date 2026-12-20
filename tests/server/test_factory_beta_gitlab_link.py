@@ -707,6 +707,39 @@ async def test_service_account_validation_and_webhook_signing(
 
 
 @pytest.mark.asyncio
+async def test_remove_service_account_keeps_webhook_secret(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DELETE service-account clears only the token; webhooks keep verifying."""
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    def handler(request: Any) -> Any:
+        if request.url.path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    saved = await _set_token(client, project, binding)
+    assert saved.status_code == 200, saved.text
+    # The list reads reference-only docs; the ref counts as configured.
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["service_account"]["configured"] is True
+
+    removed = await client.delete(f"{_links(project)}/{binding['id']}/service-account")
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["service_account"]["configured"] is False
+    assert removed.json()["service_account"]["token_state"] == "removed"
+
+    store = app.state.factory.beta
+    stored = gitlab_link._binding(store, project, binding["id"])
+    assert stored["service_token"] is None
+    assert stored["secret"] == binding["webhook_secret"]
+
+
+@pytest.mark.asyncio
 async def test_create_bot_token_flow_and_fallback(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -14,16 +14,21 @@ moves into the credential store and the doc is rewritten reference-only.
 
 from __future__ import annotations
 
+import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.credential_store.secret_cipher import SecretCipher, build_secret_cipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 if TYPE_CHECKING:
-    from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+    from omnigent.factory.beta.store import DeletedSecretDoc, SqlAlchemyBetaFactoryStore
+
+_logger = logging.getLogger(__name__)
 
 #: Namespaced so a future per-user GitLab connection (provider
 #: ``"gitlab"``) never lists or vends Factory channel secrets.
@@ -133,6 +138,107 @@ def protect(
             result[field] = None
             result[f"{field}_ref"] = None
     return result
+
+
+def secret_configured(payload: dict[str, Any], field: str) -> bool:
+    """Whether *field* holds a value or a credential-store reference.
+
+    Stored docs are reference-only, so display paths that read raw docs
+    (the links list) must count the ref, not just a resolved value.
+    """
+    ref = payload.get(f"{field}_ref")
+    return bool(payload.get(field)) or (isinstance(ref, dict) and bool(ref.get("account_id")))
+
+
+@dataclass
+class ProtectedWrite:
+    """A :func:`protect` result whose credential writes can be undone.
+
+    ``protect`` commits to the connections table before the doc write
+    (``put_with_claim`` and friends) runs in its own transaction. If that
+    write fails, :meth:`rollback` restores the rows as they were: newly
+    written rows go, overwritten or cleared rows come back.
+    """
+
+    payload: dict[str, Any]
+    _undo: Callable[[], None]
+
+    def rollback(self) -> None:
+        self._undo()
+
+
+def protect_with_rollback(
+    store: SqlAlchemyBetaFactoryStore,
+    payload: dict[str, Any],
+    *,
+    scope: str,
+    doc_id: str,
+    user_id: str | None,
+    previous: dict[str, Any] | None = None,
+) -> ProtectedWrite:
+    """Like :func:`protect`, snapshotting touched rows for rollback.
+
+    *previous* is the doc being rewritten, when there is one; its refs
+    name rows protect may overwrite, clear or supersede (owner transfer).
+    """
+    owner = user_id or "local"
+    # (user_id, provider, account_id) -> (value, metadata) before protect.
+    snapshot: dict[tuple[str, str, str], tuple[str | None, dict[str, Any]]] = {}
+    if _cipher() is not None:
+        identities: set[tuple[str, str, str]] = set()
+        for field in SECRET_FIELDS:
+            if field not in payload:
+                continue
+            account = _account(scope, doc_id, field)
+            identities.add((owner, PROVIDER, account))
+            if not payload[field]:
+                # Clearing also deletes the legacy-provider row.
+                identities.add((owner, "gitlab", account))
+            ref = (previous or {}).get(f"{field}_ref")
+            if isinstance(ref, dict) and ref.get("account_id"):
+                identities.add(
+                    (
+                        str(ref.get("user_id") or owner),
+                        str(ref.get("provider") or PROVIDER),
+                        str(ref["account_id"]),
+                    )
+                )
+        credentials = _credentials(store)
+        for identity in identities:
+            row = credentials.get(
+                identity[0], identity[1], account_id=identity[2], with_secret=True
+            )
+            value = (row.secret or {}).get("value") if row is not None else None
+            snapshot[identity] = (str(value) if value else None, row.metadata if row else {})
+
+    def rollback() -> None:
+        if not snapshot:
+            return
+        credentials = _credentials(store)
+        for (row_owner, provider, account), (value, metadata) in snapshot.items():
+            try:
+                if value:
+                    credentials.upsert(
+                        row_owner,
+                        provider,
+                        secret={"value": value},
+                        metadata=metadata,
+                        account_id=account,
+                    )
+                else:
+                    credentials.delete(row_owner, provider, account_id=account)
+            except Exception:
+                # Best effort: the doc write already failed; don't mask it.
+                _logger.warning(
+                    "Could not roll back GitLab credential row %s", account, exc_info=True
+                )
+
+    try:
+        protected = protect(store, payload, scope=scope, doc_id=doc_id, user_id=user_id)
+    except Exception:
+        rollback()
+        raise
+    return ProtectedWrite(protected, rollback)
 
 
 def resolve(
@@ -268,6 +374,42 @@ def purge(
         result[f"{field}_ref"] = None
     result.pop("_secret_unavailable", None)
     return result
+
+
+#: Secret-doc kind -> (account scope, payload field naming the owner).
+#: The scope only rebuilds a fallback account id; refs name their rows.
+_DELETED_DOC_SCOPES = {
+    "gitlab_binding": ("repo:{project_id}", "linked_by"),
+    "gitlab_subgroup": ("subgroup", "connected_by"),
+    "gitlab_subgroup_proof": ("proof", "user_id"),
+    "gitlab_workspace_oauth_state": ("workspace-oauth-state", "user_id"),
+}
+
+
+def purge_deleted_docs(
+    store: SqlAlchemyBetaFactoryStore, docs: Iterable[DeletedSecretDoc]
+) -> None:
+    """Delete credential rows of docs a project delete / TTL purge removed.
+
+    Wired as the beta store's ``on_secret_docs_deleted`` hook; it runs
+    after the doc delete commits. Best effort per doc: a failure leaves
+    an encrypted orphan row, never a doc pointing at a deleted secret.
+    """
+    for doc in docs:
+        scope_template, owner_field = _DELETED_DOC_SCOPES.get(doc.kind, ("", "user_id"))
+        try:
+            with workspace_scope(doc.workspace_id):
+                delete_refs(
+                    store,
+                    doc.payload,
+                    scope=scope_template.format(project_id=doc.project_id),
+                    doc_id=doc.key,
+                    user_id=doc.payload.get(owner_field),
+                )
+        except Exception:
+            _logger.warning(
+                "Could not purge GitLab secrets of deleted %s doc", doc.kind, exc_info=True
+            )
 
 
 def env_cipher_hint() -> str:
