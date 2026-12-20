@@ -62,12 +62,13 @@ class LabelChange:
 
 @dataclass(frozen=True)
 class DeliveryClaim:
-    """Complete a pinned receipt atomically with its destination input."""
+    """Validate a pinned receipt and optionally complete it with its destination input."""
 
     conversation_id: str
     label_key: str
     expected: str
     completed: str
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -1420,6 +1421,13 @@ class ConversationStore(ABC):
         """
         ...
 
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
+    ) -> bool:
+        """Server-only receipt evidence for a Factory input that no longer has an item."""
+        del conversation_id, item_id, candidate
+        return False
+
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         """The exclusive transcript position after an observed item, or None if absent."""
         del conversation_id, item_id
@@ -1528,8 +1536,8 @@ class ConversationStore(ABC):
         :param startup_failure_claim: Append a failure note only if this launch
             is still failed under the conversation lock. An empty string identifies
             a claimless launch. Return no items if recovery has superseded it.
-        :param delivery_claim: When provided, conditionally complete this receipt in
-            the same transaction as the input save. A lost claim raises CONFLICT
+        :param delivery_claim: Validate this receipt in the input save transaction,
+            completing it only when complete is True. A lost claim raises CONFLICT
             without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
