@@ -936,13 +936,14 @@ def test_channel_onboarding_admin_subgroup_to_live(
         expect(page.get_by_text("Would wake Lead").first).to_be_visible()
         expect(page.get_by_text("factory-ci").first).to_be_visible()
         page.get_by_text("Pipeline failed").first.scroll_into_view_if_needed()
-        page.wait_for_timeout(_BEAT_MS)
+        page.wait_for_timeout(_BEAT_MS * 3)
 
-        # 4. Intake rules: test, flip pipeline_failed live, save.
+        # 4. Intake rules: inline editor (no popup), test, flip live, save.
         page.get_by_role("button", name="Intake rules").click()
         page.get_by_role("button", name="Edit intake").click()
         editor = page.get_by_label("Intake YAML")
         expect(editor).to_be_visible(timeout=30_000)
+        assert page.get_by_role("dialog").count() == 0
         yaml_text = editor.input_value()
         assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
         page.wait_for_timeout(_BEAT_MS)
