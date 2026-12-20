@@ -210,7 +210,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
     page.wait_for_timeout(_BEAT_MS)
 
-    page.get_by_role("button", name="Test vs last 100").click()
+    page.get_by_role("button", name="Verify").click()
     expect(page.get_by_text("would route", exact=False).last).to_be_visible(timeout=30_000)
     page.wait_for_timeout(_BEAT_MS)
 
@@ -218,6 +218,8 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     # for it, so save goes straight through without the confirm step.
     editor.fill(yaml_text.replace("mode: observe", "mode: live", 1))
     page.wait_for_timeout(_BEAT_MS)
+    page.get_by_role("button", name="Verify").click()
+    expect(page.get_by_text("Verified vs last", exact=False).last).to_be_visible(timeout=30_000)
     page.get_by_role("button", name="Save", exact=True).click()
     expect(page.get_by_text("intake v1", exact=False).first).to_be_visible(timeout=30_000)
     page.wait_for_timeout(_BEAT_MS)
@@ -654,10 +656,9 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
             timeout=60_000
         )
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Add channel").click()
-        expect(page.get_by_role("dialog", name="Add channel")).to_be_visible(timeout=30_000)
-        page.get_by_role("button", name="Single repo fallback").click()
-        page.get_by_role("button", name="Add single repo").click()
+        page.get_by_role("button", name="Add repo").click()
+        expect(page.get_by_role("dialog", name="Add repo")).to_be_visible(timeout=30_000)
+        page.get_by_role("button", name="Connect a single repo →").click()
         expect(page.get_by_role("dialog", name="New channel")).to_be_visible(timeout=30_000)
         expect(page.get_by_text("Slack", exact=False)).to_have_count(0)
         page.get_by_role("button", name="GitLab — merge requests, work items, pipelines").click()
@@ -793,10 +794,14 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         yaml_text = editor.input_value()
         assert "mode: observe" in yaml_text
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Test vs last 100").click()
+        page.get_by_role("button", name="Verify").click()
         expect(page.get_by_text("would route", exact=False).last).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         editor.fill(yaml_text.replace("mode: observe", "mode: live", 1))
+        page.get_by_role("button", name="Verify").click()
+        expect(page.get_by_text("Verified vs last", exact=False).last).to_be_visible(
+            timeout=30_000
+        )
         page.get_by_role("button", name="Save", exact=True).click()
         expect(page.get_by_text("intake v2", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
@@ -841,7 +846,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.set_default_timeout(30_000)
         page.goto(f"{base_url}/settings/admin-channels", wait_until="domcontentloaded")
         expect(page.get_by_role("heading", name="Channels")).to_be_visible(timeout=60_000)
-        heading = page.get_by_text("GitLab subgroups (admin)")
+        heading = page.get_by_text("GitLab subgroups", exact=True).first
         expect(heading).to_be_visible(timeout=60_000)
         heading.scroll_into_view_if_needed()
         page.wait_for_timeout(_BEAT_MS)
@@ -858,10 +863,10 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.get_by_label("Subgroup webhook signing secret").fill(signing_token)
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="Connect subgroup").click()
-        expect(page.get_by_text("Connected innersource", exact=False).first).to_be_visible(
+        expect(page.get_by_text("Connected · innersource", exact=False).first).to_be_visible(
             timeout=30_000
         )
-        expect(page.get_by_text("one subgroup bot factory-bot", exact=False).first).to_be_visible()
+        expect(page.get_by_text("Bot factory-bot", exact=False).first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         hooks = gitlab.captured("POST", "/groups/100/hooks")
         assert len(hooks) == 1 and hooks[0]["token"] == _SERVICE_TOKEN
@@ -869,36 +874,47 @@ def test_channel_onboarding_admin_subgroup_to_live(
         receiver_path = urlparse(hooks[0]["body"]["url"]).path
         assert _SERVICE_TOKEN not in page.content()
 
-        # 2. Factory user: Add channel popup, connected subgroup, maintainer check.
+        # 2. Factory user: Add repo wizard step 1, search maintainer repos.
         page.goto(
             f"{base_url}/projects/{name}?projectId={project_id}&tab=channels",
             wait_until="domcontentloaded",
         )
-        add_channel = page.get_by_role("button", name="Add channel")
-        expect(add_channel).to_be_visible(timeout=60_000)
-        add_channel.scroll_into_view_if_needed()
-        add_channel.click()
-        expect(page.get_by_role("dialog", name="Add channel")).to_be_visible(timeout=30_000)
+        add_repo = page.get_by_role("button", name="Add repo")
+        expect(add_repo).to_be_visible(timeout=60_000)
+        add_repo.scroll_into_view_if_needed()
+        add_repo.click()
+        expect(page.get_by_role("dialog", name="Add repo")).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("1 Repo", exact=False).first).to_be_visible()
+        expect(page.get_by_role("button", name="Connect a single repo →")).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
-        expect(
-            page.get_by_role("button", name="Connected subgroup — recommended")
-        ).to_be_visible()
-        expect(page.get_by_role("button", name="Single repo fallback")).to_be_visible()
-        page.get_by_role("button", name="Single repo fallback").click()
-        expect(page.get_by_role("button", name="Add single repo")).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Connected subgroup — recommended").click()
         page.get_by_label("Maintainer token for subgroup repos").fill(_MAINTAINER_TOKEN)
         # Maintainer repos auto-load after token entry; no List button.
         expect(page.get_by_text("innersource/payments-api")).to_be_visible(timeout=30_000)
         expect(page.get_by_text("innersource/payments-web")).to_be_visible()
+        page.get_by_label("Search repos you maintain").fill("payments-api")
+        expect(page.get_by_text("innersource/payments-web")).to_have_count(0)
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_label("Select innersource/payments-api").click()
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Select repos (observe)").click()
-        expect(page.get_by_text("Selected 1 repo channel(s) in observe mode", exact=False)).to_be_visible(
+        page.get_by_role("button", name="Continue").click()
+        # Step 2: explicit observe YAML; verify gates Save.
+        wizard_editor = page.get_by_label("Intake YAML")
+        expect(wizard_editor).to_be_visible(timeout=30_000)
+        wizard_yaml = wizard_editor.input_value()
+        assert "mode: observe" in wizard_yaml
+        assert 'when: "mr.tracked && !mr.draft"' in wizard_yaml
+        expect(page.get_by_role("button", name="Save", exact=True)).to_be_disabled()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Verify").click()
+        expect(page.get_by_text("Verified vs last", exact=False).last).to_be_visible(
             timeout=30_000
         )
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Save", exact=True).click()
+        expect(page.get_by_text("Saved intake v1", exact=False).first).to_be_visible(
+            timeout=30_000
+        )
+        expect(page.get_by_role("dialog", name="Add repo")).to_have_count(0)
         page.wait_for_timeout(_BEAT_MS)
         assert _MAINTAINER_TOKEN not in page.content()
 
@@ -959,14 +975,20 @@ def test_channel_onboarding_admin_subgroup_to_live(
         yaml_text = editor.input_value()
         assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Test vs last 100").scroll_into_view_if_needed()
-        page.get_by_role("button", name="Test vs last 100").click()
-        expect(page.get_by_text("would route", exact=False).last).to_be_visible(timeout=30_000)
+        page.get_by_role("button", name="Verify").scroll_into_view_if_needed()
+        page.get_by_role("button", name="Verify").click()
+        expect(page.get_by_text("Verified vs last", exact=False).last).to_be_visible(
+            timeout=30_000
+        )
         page.wait_for_timeout(_BEAT_MS)
         editor.fill(yaml_text.replace("mode: observe", "mode: live", 1))
         page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Verify").click()
+        expect(page.get_by_text("Verified vs last", exact=False).last).to_be_visible(
+            timeout=30_000
+        )
         page.get_by_role("button", name="Save", exact=True).click()
-        expect(page.get_by_text("intake v1", exact=False).first).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("intake v2", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
-        assert intake["version"] == 1 and "mode: live" in intake["yaml"]
+        assert intake["version"] == 2 and "mode: live" in intake["yaml"]

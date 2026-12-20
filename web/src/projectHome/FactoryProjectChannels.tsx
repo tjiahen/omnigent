@@ -27,7 +27,7 @@ import {
   type GitLabLink,
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
-import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
+import { DEFAULT_INTAKE_YAML, FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
 import { FactorySubgroupPicker } from "./FactorySubgroupPicker";
 
 const SECTIONS = ["Stream", "Intake rules"] as const;
@@ -175,6 +175,12 @@ export function FactoryProjectChannels({
   const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [addChannelOpen, setAddChannelOpen] = useState(false);
+  const [addStep, setAddStep] = useState<1 | 2>(1);
+  const [wizardYaml, setWizardYaml] = useState("");
+  const [wizardVerifiedYaml, setWizardVerifiedYaml] = useState<string | null>(null);
+  const [wizardNotice, setWizardNotice] = useState<string | null>(null);
+  const [wizardConfirmYaml, setWizardConfirmYaml] = useState<string | null>(null);
+  const [verifiedYaml, setVerifiedYaml] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("channel"),
   );
@@ -228,15 +234,62 @@ export function FactoryProjectChannels({
       setConfirmYaml(message.includes("Small batches") ? vars.yaml : null);
     },
   });
+  const verifyResult = (result: {
+    tested: number;
+    would_route: number;
+    dropped: number;
+    coalesced: number;
+    changed: number;
+  }) =>
+    `Verified vs last ${result.tested}: would route ${result.would_route}, ` +
+    `dropped ${result.dropped}, coalesced ${result.coalesced}, changed ${result.changed}.`;
   const test = useMutation({
-    mutationFn: () => testChannelIntake(projectId, yaml),
-    onSuccess: (result) =>
-      setNotice(
-        `Test vs last ${result.tested}: would route ${result.would_route}, ` +
-          `dropped ${result.dropped}, coalesced ${result.coalesced}, changed ${result.changed}.`,
-      ),
-    onError: (error) => setNotice(writeErrorMessage(error)),
+    mutationFn: (candidate: string) => testChannelIntake(projectId, candidate),
+    onSuccess: (result, candidate) => {
+      setVerifiedYaml(candidate);
+      setNotice(verifyResult(result));
+    },
+    onError: (error) => {
+      setVerifiedYaml(null);
+      setNotice(writeErrorMessage(error));
+    },
   });
+  const wizardVerify = useMutation({
+    mutationFn: (candidate: string) => testChannelIntake(projectId, candidate),
+    onSuccess: (result, candidate) => {
+      setWizardVerifiedYaml(candidate);
+      setWizardNotice(verifyResult(result));
+    },
+    onError: (error) => {
+      setWizardVerifiedYaml(null);
+      setWizardNotice(writeErrorMessage(error));
+    },
+  });
+  const wizardSave = useMutation({
+    mutationFn: (vars: { yaml: string; confirm: boolean }) =>
+      putChannelIntake(projectId, vars.yaml, vars.confirm),
+    onSuccess: (saved) => {
+      setAddChannelOpen(false);
+      setSection("Stream");
+      setNotice(`Saved intake v${saved.version}. Live rules act on the next delivery.`);
+      setWizardConfirmYaml(null);
+      invalidate();
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+    },
+    onError: (error, vars) => {
+      const message = writeErrorMessage(error);
+      setWizardNotice(message);
+      setWizardConfirmYaml(message.includes("Small batches") ? vars.yaml : null);
+    },
+  });
+  const openAddRepo = () => {
+    setAddStep(1);
+    setWizardYaml(intake.data && intake.data.version > 0 ? intake.data.yaml : DEFAULT_INTAKE_YAML);
+    setWizardVerifiedYaml(null);
+    setWizardNotice(null);
+    setWizardConfirmYaml(null);
+    setAddChannelOpen(true);
+  };
   const repoName = channel ? channelLabel(channel) : null;
   const visibleEvents = (events.data?.items ?? []).filter((item) => inFilter(item, filter));
   const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
@@ -303,8 +356,8 @@ export function FactoryProjectChannels({
               </SelectContent>
             </Select>
             {canManage && (
-              <Button size="sm" onClick={() => setAddChannelOpen(true)}>
-                Add channel
+              <Button size="sm" onClick={openAddRepo}>
+                Add repo
               </Button>
             )}
           </div>
@@ -321,8 +374,8 @@ export function FactoryProjectChannels({
             red pipelines will show up here before anything acts.
           </p>
           {canManage && (
-            <Button size="sm" onClick={() => setAddChannelOpen(true)}>
-              Add channel
+            <Button size="sm" onClick={openAddRepo}>
+              Add repo
             </Button>
           )}
         </div>
@@ -505,15 +558,18 @@ export function FactoryProjectChannels({
                       Webhook triggers: merge request, issue, note, pipeline · secret in
                       Connections.
                     </p>
+                    {verifiedYaml !== yaml && (
+                      <p className="text-muted-foreground text-xs">Verify before saving.</p>
+                    )}
                     {notice && <p className="text-sm">{notice}</p>}
                     <div className="flex flex-wrap gap-2">
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => test.mutate()}
+                        onClick={() => test.mutate(yaml)}
                         disabled={test.isPending}
                       >
-                        Test vs last 100
+                        Verify
                       </Button>
                       <Button size="sm" variant="outline" onClick={() => setEditingIntake(false)}>
                         Cancel
@@ -522,7 +578,7 @@ export function FactoryProjectChannels({
                         <Button
                           size="sm"
                           onClick={() => save.mutate({ yaml, confirm: true })}
-                          disabled={save.isPending}
+                          disabled={save.isPending || verifiedYaml !== yaml}
                         >
                           Confirm: flip live anyway
                         </Button>
@@ -530,7 +586,7 @@ export function FactoryProjectChannels({
                         <Button
                           size="sm"
                           onClick={() => save.mutate({ yaml, confirm: false })}
-                          disabled={save.isPending}
+                          disabled={save.isPending || verifiedYaml !== yaml}
                         >
                           Save
                         </Button>
@@ -569,25 +625,82 @@ export function FactoryProjectChannels({
       <Dialog open={addChannelOpen} onOpenChange={setAddChannelOpen}>
         <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Add channel</DialogTitle>
+            <DialogTitle>Add repo</DialogTitle>
             <DialogDescription>
-              Pick repos from a connected subgroup, or add one repo directly.
+              <span className={addStep === 1 ? "text-foreground font-medium" : ""}>1 Repo</span>
+              {" → "}
+              <span className={addStep === 2 ? "text-foreground font-medium" : ""}>2 Intake</span>
             </DialogDescription>
           </DialogHeader>
-          {canManage && (
+          {canManage && addStep === 1 && (
             <FactorySubgroupPicker
               projectId={projectId}
               active={active && addChannelOpen}
-              onCreated={(linkId) => {
+              onContinue={(linkId) => {
                 setSelectedId(linkId);
-                setAddChannelOpen(false);
-                setNotice("Channel added in observe mode.");
+                setWizardYaml(
+                  intake.data && intake.data.version > 0 ? intake.data.yaml : DEFAULT_INTAKE_YAML,
+                );
+                setWizardVerifiedYaml(null);
+                setWizardNotice(null);
+                setWizardConfirmYaml(null);
+                setAddStep(2);
               }}
-              onInstanceSetup={() => {
+              onSingleRepo={() => {
                 setAddChannelOpen(false);
                 setWizardOpen(true);
               }}
             />
+          )}
+          {canManage && addStep === 2 && (
+            <div className="flex flex-col gap-3 text-sm">
+              <p className="text-muted-foreground">
+                Observe = watch only, Lead not woken. Change mode to live when ready.
+              </p>
+              <Textarea
+                aria-label="Intake YAML"
+                className="min-h-64 font-mono text-xs"
+                value={wizardYaml}
+                onChange={(event) => {
+                  setWizardYaml(event.target.value);
+                  setWizardConfirmYaml(null);
+                }}
+              />
+              {wizardVerifiedYaml !== wizardYaml && (
+                <p className="text-muted-foreground text-xs">Verify before saving.</p>
+              )}
+              {wizardNotice && <p role="status">{wizardNotice}</p>}
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => setAddStep(1)}>
+                  Back
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => wizardVerify.mutate(wizardYaml)}
+                  disabled={wizardVerify.isPending}
+                >
+                  Verify
+                </Button>
+                {wizardConfirmYaml === wizardYaml ? (
+                  <Button
+                    size="sm"
+                    onClick={() => wizardSave.mutate({ yaml: wizardYaml, confirm: true })}
+                    disabled={wizardSave.isPending || wizardVerifiedYaml !== wizardYaml}
+                  >
+                    Confirm: flip live anyway
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    onClick={() => wizardSave.mutate({ yaml: wizardYaml, confirm: false })}
+                    disabled={wizardSave.isPending || wizardVerifiedYaml !== wizardYaml}
+                  >
+                    Save
+                  </Button>
+                )}
+              </div>
+            </div>
           )}
         </DialogContent>
       </Dialog>
@@ -597,6 +710,17 @@ export function FactoryProjectChannels({
         open={wizardOpen}
         onOpenChange={setWizardOpen}
         onCreated={setSelectedId}
+        onFinished={(linkId) => {
+          setSelectedId(linkId);
+          setWizardYaml(
+            intake.data && intake.data.version > 0 ? intake.data.yaml : DEFAULT_INTAKE_YAML,
+          );
+          setWizardVerifiedYaml(null);
+          setWizardNotice(null);
+          setWizardConfirmYaml(null);
+          setAddStep(2);
+          setAddChannelOpen(true);
+        }}
       />
     </div>
   );

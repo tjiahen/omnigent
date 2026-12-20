@@ -35,7 +35,10 @@ def test_yaml_validation() -> None:
     )
     assert batched["pipeline_failed"].batch_window == 300
     assert batched["pipeline_failed"].batch_max == 3
+    assert rules["pipeline_failed"].mode == "observe"
+    assert rules["pipeline_failed"].when == "mr.tracked && !mr.draft"
     assert rules["issue_opened"].mode == "observe"
+    assert rules["issue_opened"].when is None
     assert rules["issue_opened"].action == "lead_forward"
     with pytest.raises(
         ValueError, match=r"do: ticket is not supported.*external_ref.*Lead decides"

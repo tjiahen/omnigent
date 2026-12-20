@@ -213,27 +213,47 @@ describe("FactoryProjectChannels", () => {
     const switcher = await screen.findByLabelText("Switch channel");
     expect(switcher.textContent).toContain("group/project");
     expect(switcher.textContent).toContain("active");
-    // Setup form is not on the page: Add channel opens it as a popup.
-    expect(
-      screen.queryByRole("button", { name: "Connected subgroup — recommended" }),
-    ).not.toBeTruthy();
+    // Setup form is not on the page: Add repo opens the wizard popup.
     expect(screen.queryByLabelText("Developer token for subgroup repos")).not.toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Add channel" }));
-    expect(await screen.findByRole("dialog", { name: "Add channel" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Connected subgroup — recommended" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Single repo fallback" })).toBeTruthy();
-    expect(await screen.findByRole("combobox", { name: "Subgroup" })).toHaveValue("subgroup-1");
+    fireEvent.click(screen.getByRole("button", { name: "Add repo" }));
+    expect(await screen.findByRole("dialog", { name: "Add repo" })).toBeTruthy();
+    expect(screen.getByText(/1 Repo/)).toBeTruthy();
+    expect(await screen.findByText(/Connected · innersource/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connect a single repo →" })).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Developer token for subgroup repos"), {
       target: { value: "maintainer-secret" },
     });
     expect(await screen.findByText("innersource/new-repo")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Search repos you maintain"), {
+      target: { value: "missing" },
+    });
+    expect(screen.queryByText("innersource/new-repo")).not.toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Search repos you maintain"), {
+      target: { value: "new-repo" },
+    });
     fireEvent.click(screen.getByLabelText("Select innersource/new-repo"));
-    fireEvent.click(screen.getByRole("button", { name: "Select repos (observe)" }));
-    expect(await screen.findByText(/Channel added in observe mode/)).toBeTruthy();
-    expect(screen.queryByRole("dialog", { name: "Add channel" })).not.toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Add channel" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Single repo fallback" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add single repo" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    // Step 2: explicit observe YAML, Save blocked until Verify passes.
+    const wizardEditor = await screen.findByLabelText("Intake YAML");
+    expect((wizardEditor as HTMLTextAreaElement).value).toContain("mode: observe");
+    expect((wizardEditor as HTMLTextAreaElement).value).toContain(
+      'when: "mr.tracked && !mr.draft"',
+    );
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    vi.mocked(factoryApi.testChannelIntake).mockRejectedValueOnce(
+      new Error("when: invalid CEL at line 6"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    expect(await screen.findByText(/invalid CEL/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    expect(await screen.findByText(/Verified vs last 1/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/Saved intake v1/)).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Add repo" })).not.toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add repo" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Connect a single repo →" }));
     expect(await screen.findByText("New channel")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
@@ -259,14 +279,16 @@ describe("FactoryProjectChannels", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));
     expect(await screen.findByLabelText("Intake YAML")).toBeTruthy();
     expect(screen.queryByRole("dialog")).not.toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Test vs last 100" }));
-    await waitFor(() => expect(screen.getByText(/would route 1/)).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    await waitFor(() => expect(screen.getByText(/Verified vs last 1/)).toBeTruthy());
+    expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByLabelText("Intake YAML")).not.toBeTruthy();
     expect(screen.getByRole("button", { name: "Edit intake" })).toBeTruthy();
   });
 
-  it("empty state offers Add channel popup, GitLab only", async () => {
+  it("empty state offers Add repo popup, GitLab only", async () => {
     vi.mocked(factoryApi.listGitLabLinks).mockResolvedValue({
       data: [],
       next_cursor: null,
@@ -283,10 +305,9 @@ describe("FactoryProjectChannels", () => {
         <FactoryProjectChannels projectId="project-1" active canManage />
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Add channel" }));
-    expect(await screen.findByRole("dialog", { name: "Add channel" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Single repo fallback" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add single repo" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add repo" }));
+    expect(await screen.findByRole("dialog", { name: "Add repo" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Connect a single repo →" }));
     expect(await screen.findByText("New channel")).toBeTruthy();
     expect(screen.queryByText(/Slack/)).not.toBeTruthy();
     expect(screen.queryByText(/Custom webhook mapper/)).not.toBeTruthy();

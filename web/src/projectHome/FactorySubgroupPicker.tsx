@@ -1,4 +1,4 @@
-// Pick eligible repos: connected subgroup, or single-repo fallback.
+// Step 1 of Add repo: search eligible repos, or single-repo fallback.
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -17,13 +17,13 @@ import {
 export function FactorySubgroupPicker({
   projectId,
   active,
-  onCreated,
-  onInstanceSetup,
+  onContinue,
+  onSingleRepo,
 }: {
   projectId: string;
   active: boolean;
-  onCreated?: (linkId: string) => void;
-  onInstanceSetup?: () => void;
+  onContinue?: (linkId: string) => void;
+  onSingleRepo?: () => void;
 }) {
   const queryClient = useQueryClient();
   const [subgroupId, setSubgroupId] = useState("");
@@ -32,7 +32,7 @@ export function FactorySubgroupPicker({
   const [emptyDetail, setEmptyDetail] = useState<string | null>(null);
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
-  const [source, setSource] = useState<"subgroup" | "instance">("subgroup");
+  const [search, setSearch] = useState("");
   const subgroups = useQuery({
     queryKey: [...factoryKeys.channels(projectId), "subgroups"],
     queryFn: () => listProjectGitLabSubgroups(projectId),
@@ -74,7 +74,7 @@ export function FactorySubgroupPicker({
   useEffect(() => {
     const selectedId = selectedSubgroup?.id;
     const entered = token.trim();
-    if (source !== "subgroup" || !selectedId || entered.length < 8) return;
+    if (!selectedId || entered.length < 8) return;
     const key = `${selectedId}:${entered}`;
     if (listedFor.current === key) return;
     const timer = setTimeout(() => {
@@ -85,7 +85,7 @@ export function FactorySubgroupPicker({
     return () => clearTimeout(timer);
     // list identity changes each render; key guards repeat calls.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [source, selectedSubgroup?.id, token]);
+  }, [selectedSubgroup?.id, token]);
   const recheck = useMutation({
     mutationFn: () => recheckMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token.trim()),
     onSuccess: (result) => {
@@ -109,10 +109,8 @@ export function FactorySubgroupPicker({
       setEmptyDetail(null);
       listedFor.current = "";
       listSeq.current += 1;
-      setNotice(
-        `Selected ${result.data.length} repo channel(s) in observe mode. One repo has one ingress; any per-repo webhook was disabled.`,
-      );
-      if (result.data[0]) onCreated?.(result.data[0].id);
+      setNotice(`Selected ${result.data.length} repo(s).`);
+      if (result.data[0]) onContinue?.(result.data[0].id);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
       void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     },
@@ -127,44 +125,26 @@ export function FactorySubgroupPicker({
     subgroups.data?.admin_breadcrumb ??
     "Ask an Omnigent admin to connect the GitLab subgroup in Settings → Admin → Channels.";
 
+  const visibleRepos = repos.filter((repo) =>
+    repo.project_path.toLowerCase().includes(search.trim().toLowerCase()),
+  );
+  const singleRepoButton = (
+    <button
+      type="button"
+      className="text-primary self-start text-sm font-medium hover:underline"
+      onClick={() => onSingleRepo?.()}
+    >
+      Connect a single repo →
+    </button>
+  );
+
   return (
     <div className="flex flex-col gap-3 text-sm">
-      <div>
-        <p className="text-muted-foreground">
-          Pick repos from a connected subgroup, or add one repo directly. Channels start in observe
-          mode.
-        </p>
-        <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label="Repo source">
-          <Button
-            size="sm"
-            variant={source === "subgroup" ? "default" : "outline"}
-            aria-pressed={source === "subgroup"}
-            onClick={() => setSource("subgroup")}
-          >
-            Connected subgroup — recommended
-          </Button>
-          <Button
-            size="sm"
-            variant={source === "instance" ? "default" : "outline"}
-            aria-pressed={source === "instance"}
-            onClick={() => setSource("instance")}
-          >
-            Single repo fallback
-          </Button>
-        </div>
-      </div>
+      <p className="text-muted-foreground">
+        Observe first. Nothing acts until you flip a rule live.
+      </p>
       {notice && <p role="status">{notice}</p>}
-      {source === "instance" ? (
-        <div className="flex flex-col items-start gap-2">
-          <p className="text-muted-foreground">
-            Add one repo directly — for repos outside a connected subgroup, or a subgroup an admin
-            has not connected yet.
-          </p>
-          <Button size="sm" onClick={() => onInstanceSetup?.()}>
-            Add single repo
-          </Button>
-        </div>
-      ) : connected.length === 0 ? (
+      {connected.length === 0 ? (
         <div className="flex flex-col items-start gap-2">
           <p>{breadcrumb}</p>
           <Button
@@ -179,40 +159,43 @@ export function FactorySubgroupPicker({
           </Button>
           {(subgroups.data?.data ?? []).some((item) => item.state === "needs_repair") && (
             <p className="text-muted-foreground">
-              A connected subgroup needs repair (token expired or webhook missing). Ask an admin to
-              reconnect it.
+              A connected subgroup needs repair. Ask an admin to reconnect it.
             </p>
           )}
+          {singleRepoButton}
         </div>
       ) : (
         <>
-          <label className="flex flex-col gap-1">
-            Subgroup
-            <select
-              aria-label="Subgroup"
-              className="border-border bg-background rounded-md border px-2 py-1.5"
-              value={selectedSubgroup?.id ?? ""}
-              onChange={(event) => {
-                setSubgroupId(event.target.value);
-                setRepos([]);
-                setChecked(new Set());
-                setEmptyDetail(null);
-                setToken("");
-                listedFor.current = "";
-                listSeq.current += 1;
-              }}
-            >
-              {connected.map((subgroup) => (
-                <option key={subgroup.id} value={subgroup.id}>
-                  {subgroup.group_path} · {subgroup.min_access_label ?? "Maintainer"}+
-                </option>
-              ))}
-            </select>
-          </label>
-          <p className="text-muted-foreground">
-            Setup detail: one bot ({selectedSubgroup?.bot_username ?? "subgroup bot"}) is shared by
-            this subgroup. Enter your token and your repos load automatically.
-          </p>
+          {connected.length > 1 ? (
+            <label className="flex flex-col gap-1">
+              Subgroup
+              <select
+                aria-label="Subgroup"
+                className="border-border bg-background rounded-md border px-2 py-1.5"
+                value={selectedSubgroup?.id ?? ""}
+                onChange={(event) => {
+                  setSubgroupId(event.target.value);
+                  setRepos([]);
+                  setChecked(new Set());
+                  setEmptyDetail(null);
+                  setToken("");
+                  setSearch("");
+                  listedFor.current = "";
+                  listSeq.current += 1;
+                }}
+              >
+                {connected.map((subgroup) => (
+                  <option key={subgroup.id} value={subgroup.id}>
+                    {subgroup.group_path} · {subgroup.min_access_label ?? "Maintainer"}+
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <p className="text-muted-foreground">
+              Connected · {selectedSubgroup?.group_path} · {accessLabel}+
+            </p>
+          )}
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex min-w-64 flex-1 flex-col gap-1">
               Your {accessLabel} token (checked once, not stored)
@@ -246,6 +229,15 @@ export function FactorySubgroupPicker({
               Recheck access
             </Button>
           </div>
+          <label className="flex flex-col gap-1">
+            <span className="sr-only">Search repos you maintain</span>
+            <Input
+              aria-label="Search repos you maintain"
+              placeholder="Search repos you maintain"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+          </label>
           {list.isPending && <p role="status">Loading your {accessLabel} repos…</p>}
           {list.isError && (
             <p role="alert">
@@ -270,48 +262,47 @@ export function FactorySubgroupPicker({
             </p>
           )}
           {emptyDetail && <p>{emptyDetail}</p>}
-          {repos.length > 0 && (
-            <>
-              <ul className="flex flex-col gap-1" aria-label="Eligible repos">
-                {repos.map((repo) => (
-                  <li key={repo.gitlab_project_id}>
-                    <label className="hover:bg-muted flex items-center gap-2 rounded-md px-2 py-1.5">
-                      <Checkbox
-                        aria-label={`Select ${repo.project_path}`}
-                        checked={checked.has(repo.gitlab_project_id)}
-                        onCheckedChange={(value) =>
-                          setChecked((current) => {
-                            const next = new Set(current);
-                            if (value === true) next.add(repo.gitlab_project_id);
-                            else next.delete(repo.gitlab_project_id);
-                            return next;
-                          })
-                        }
-                      />
-                      <span className="font-medium">{repo.project_path}</span>
-                      <span className="text-muted-foreground">
-                        {repo.access_level >= 50
-                          ? "Owner"
-                          : repo.access_level >= 40
-                            ? "Maintainer"
-                            : "Developer"}
-                        {repo.selected ? " · already selected" : ""}
-                      </span>
-                    </label>
-                  </li>
-                ))}
-              </ul>
-              <div>
-                <Button
-                  size="sm"
-                  disabled={checked.size === 0 || select.isPending || list.isPending}
-                  onClick={() => select.mutate()}
-                >
-                  Select repos (observe)
-                </Button>
-              </div>
-            </>
+          {repos.length > 0 && visibleRepos.length === 0 && (
+            <p className="text-muted-foreground">No repos match your search.</p>
           )}
+          {visibleRepos.length > 0 && (
+            <ul className="flex flex-col gap-1" aria-label="Eligible repos">
+              {visibleRepos.map((repo) => (
+                <li key={repo.gitlab_project_id}>
+                  <label className="hover:bg-muted flex items-center gap-2 rounded-md px-2 py-1.5">
+                    <Checkbox
+                      aria-label={`Select ${repo.project_path}`}
+                      checked={checked.has(repo.gitlab_project_id)}
+                      onCheckedChange={(value) =>
+                        setChecked((current) => {
+                          const next = new Set(current);
+                          if (value === true) next.add(repo.gitlab_project_id);
+                          else next.delete(repo.gitlab_project_id);
+                          return next;
+                        })
+                      }
+                    />
+                    <span className="font-medium">{repo.project_path}</span>
+                    <span className="text-muted-foreground">
+                      {repo.access_level >= 50
+                        ? "Owner"
+                        : repo.access_level >= 40
+                          ? "Maintainer"
+                          : "Developer"}
+                      {repo.selected ? " · already selected" : ""}
+                    </span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+          )}
+          <Button
+            disabled={checked.size === 0 || select.isPending || list.isPending}
+            onClick={() => select.mutate()}
+          >
+            Continue
+          </Button>
+          {singleRepoButton}
         </>
       )}
     </div>

@@ -142,14 +142,10 @@ intake:
       name: factory-ci
       mode: observe
       when: "mr.tracked && !mr.draft"
-      do: |
-        Keep factory MRs green. Fix within mandate, human merges.
+      do: Keep factory MRs green. Human merges.
     issue_opened:
       mode: observe
-      when: "'factory' in issue.labels"
-      do: |
-        Triage this GitLab issue from its external_ref. Lead decides
-        whether to create a ticket.
+      do: Triage with external_ref. Lead decides ticket.
 """
 
 

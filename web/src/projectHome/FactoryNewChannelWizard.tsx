@@ -45,15 +45,11 @@ intake:
     pipeline_failed:
       name: factory-ci
       mode: observe
-      do: |
-        Keep factory MRs green. Read the failed jobs, fix within
-        mandate scope, push, comment evidence. Human merges.
+      when: "mr.tracked && !mr.draft"
+      do: Keep factory MRs green. Human merges.
     issue_opened:
       mode: observe
-      when: "'factory' in issue.labels"
-      do: |
-        Triage this GitLab issue from its external_ref. Lead decides
-        whether to create a ticket.
+      do: Triage with external_ref. Lead decides ticket.
 `;
 
 const STEPS = ["Source", "Repo", "Connect", "Intake defaults", "Test delivery"] as const;
@@ -116,11 +112,13 @@ export function FactoryNewChannelWizard({
   open,
   onOpenChange,
   onCreated,
+  onFinished,
 }: {
   projectId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated?: (linkId: string) => void;
+  onFinished?: (linkId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const [step, setStep] = useState(0);
@@ -485,8 +483,8 @@ export function FactoryNewChannelWizard({
         {step === 3 && (
           <div className="flex flex-col gap-2 text-sm">
             <p>
-              Observe-first defaults: factory-ci on red pipelines, ticket on factory-labelled
-              issues. Nothing acts until you flip a rule live.
+              Observe-first defaults: factory-ci on tracked red pipelines, issue triage by Lead.
+              Nothing acts until you flip a rule live.
             </p>
             <pre className="max-h-64 overflow-auto rounded-md border p-3 font-mono text-xs">
               {DEFAULT_INTAKE_YAML}
@@ -564,7 +562,16 @@ export function FactoryNewChannelWizard({
           {step > 1 && step < STEPS.length - 1 && (
             <Button onClick={() => setStep(step + 1)}>Next</Button>
           )}
-          {step === STEPS.length - 1 && <Button onClick={() => onOpenChange(false)}>Done</Button>}
+          {step === STEPS.length - 1 && (
+            <Button
+              onClick={() => {
+                onOpenChange(false);
+                if (link) onFinished?.(link.id);
+              }}
+            >
+              Done
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
