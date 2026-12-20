@@ -156,7 +156,7 @@ class DocKind:
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
     :param project_total_cap: Shared total allowed when this kind inserts a new key.
-        Build rows stop at 40,000 so ordinary writes retain headroom.
+        High-volume rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
@@ -322,7 +322,9 @@ DOC_KINDS: dict[str, DocKind] = {
     # Code 121 was briefly shared with mandate_outcome in an unreleased
     # prototype; bindings written then are unreadable as bindings and must
     # be re-linked. Never reuse 121 for a binding again.
-    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID)),
+    "gitlab_binding": DocKind(
+        code=128, cap=50, key=key_format(ID), project_total_cap=40_000
+    ),
     # Hash of instance URL + GitLab project id, so each GitLab project is linked
     # to one Factory project in the workspace. The URL itself is in the payload.
     "gitlab_project": DocKind(
@@ -343,6 +345,7 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         writes_per_second=20,
         burst=100,
+        project_total_cap=40_000,
     ),
     # Channel index documents, keyed by prefixed shapes: q:<due>:<hash>
     # queue, b:<hash> business claim, s:<inv_created>:<inv_seq>:<hash>
@@ -363,6 +366,7 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         writes_per_second=20,
         burst=100,
+        project_total_cap=40_000,
     ),
     # Projects with channel work, so a restart boot scan finds pending rows
     # without waiting for the next webhook. Keyed by hash of project id.

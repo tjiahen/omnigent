@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 
 import pytest
 
 from omnigent.factory.beta import kinds
+from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import DocKind, HeldBy, Scope
+from omnigent.factory.beta.store import BetaCapError, SqlAlchemyBetaFactoryStore
 
 
 @pytest.fixture(autouse=True)
@@ -70,3 +73,36 @@ def test_duplicate_kind_codes_are_refused() -> None:
     }
     with pytest.raises(ValueError, match="kind code 950 is shared by 'first' and 'second'"):
         kinds.check_doc_kinds(registry)
+
+
+def test_channel_kinds_reserve_board_headroom(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Channel rows stop at 40k of the 50k project cap, leaving board room."""
+    channel_kinds = ("gitlab_binding", "channel_event", "channel_index")
+    assert kinds.PROJECT_DOC_CAP == 50_000
+    for name in channel_kinds:
+        spec = kinds.DOC_KINDS[name]
+        assert spec.scope is Scope.PROJECT
+        assert spec.project_total_cap == 40_000
+
+    # Scale the same 4:5 reserve down so the store behaviour is exercised
+    # without writing tens of thousands of documents.
+    monkeypatch.setattr(beta_store, "PROJECT_DOC_CAP", 5)
+    event_spec = kinds.DOC_KINDS["channel_event"]
+    monkeypatch.setitem(
+        kinds.DOC_KINDS, "channel_event", replace(event_spec, project_total_cap=4)
+    )
+    for index in range(4):
+        assert store.put_doc(project, "channel_event", f"{index:032x}", {"v": 1})
+    with pytest.raises(BetaCapError, match="at most 4 documents of all kinds") as error:
+        store.put_doc(project, "channel_event", f"{4:032x}", {"v": 1})
+    assert error.value.limit == "total"
+    assert error.value.cap == 4
+
+    # A board/ticket kind can still use the reserved headroom.
+    assert store.put_doc(
+        project, "stage_moves", f"{kinds.ID.example}:1", {"v": 1}
+    )
