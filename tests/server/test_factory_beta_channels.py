@@ -118,3 +118,28 @@ def test_stream_index_newest_first_past_1000() -> None:
         f"e{index}" for index in range(1004, 904, -1)
     ]
     assert events[-1]["external_id"] == "e5"
+
+
+def test_delivery_id_is_stored_only_as_sha256() -> None:
+    """The raw delivery header never lands in a document or the stream view."""
+    import hashlib
+    from types import SimpleNamespace
+
+    store = _FakeStore()
+    event = {
+        "source": "gitlab",
+        "type": "issue_opened",
+        "entity_kind": "issue",
+        "entity_number": 7,
+        "actor": "dev",
+    }
+    raw = "delivery-" + "x" * 500
+    claim = channels.enqueue_delivery(store, SimpleNamespace(id="p1"), "b1", event, raw)
+    assert claim is not None and claim["inserted"]
+    expected = hashlib.sha256(raw.encode()).hexdigest()
+    assert claim["payload"]["external_id"] == expected
+    assert claim["payload"]["delivery_id"] == expected
+    assert raw not in str(store.docs)
+    # The same raw id still dedupes.
+    again = channels.enqueue_delivery(store, SimpleNamespace(id="p1"), "b1", event, raw)
+    assert again is not None and not again["inserted"]

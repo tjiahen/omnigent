@@ -24,8 +24,8 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.kinds import EVENT_STREAMS
+from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, WORKSPACE_SCOPE, BetaCapError
 
 _logger = logging.getLogger(__name__)
@@ -38,9 +38,7 @@ DUE_PAGE = 200
 INDEX_SCAN_MAX = 1_000
 EVICT_BATCH_MAX = 100
 EVICT_SCAN_TAIL = 1_000
-TERMINAL_DECISIONS = frozenset(
-    {"observed", "would_route", "would_batch", "dropped", "coalesced"}
-)
+TERMINAL_DECISIONS = frozenset({"observed", "would_route", "would_batch", "dropped", "coalesced"})
 # Projects with pending work this process has seen; the worker drains these.
 # A durable workspace registry mirrors the set, so a restart boot scan
 # re-registers projects with pending rows without the next webhook.
@@ -238,7 +236,9 @@ def evict_oldest_terminal(
     after: str | None = None
     try:
         while True:
-            page = store.list_docs(project_id, INDEX_KIND, prefix="s:", after=after, limit=PAGE_MAX)
+            page = store.list_docs(
+                project_id, INDEX_KIND, prefix="s:", after=after, limit=PAGE_MAX
+            )
             tail.extend(
                 (doc.key, doc.payload["event_key"])
                 for doc in page.items
@@ -257,16 +257,26 @@ def evict_oldest_terminal(
         doc = docs.get(key)
         if doc is None:
             candidates.append(
-                {"index_key": index_key, "key": key, "orphan": True, "binding_id": None,
-                 "created_at": 0, "seq": 0}
+                {
+                    "index_key": index_key,
+                    "key": key,
+                    "orphan": True,
+                    "binding_id": None,
+                    "created_at": 0,
+                    "seq": 0,
+                }
             )
         elif _is_terminal(doc.payload):
             candidates.append(
-                {"index_key": index_key, "key": key, "orphan": False,
-                 "binding_id": doc.payload.get("binding_id"),
-                 "created_at": doc.payload.get("created_at") or 0,
-                 "seq": doc.payload.get("seq") or 0,
-                 "payload": doc.payload}
+                {
+                    "index_key": index_key,
+                    "key": key,
+                    "orphan": False,
+                    "binding_id": doc.payload.get("binding_id"),
+                    "created_at": doc.payload.get("created_at") or 0,
+                    "seq": doc.payload.get("seq") or 0,
+                    "payload": doc.payload,
+                }
             )
     # Oldest first (stream index key descending), then same-binding first.
     candidates.sort(key=lambda item: item["index_key"], reverse=True)
@@ -285,11 +295,12 @@ def evict_oldest_terminal(
                 evicted += 1
             else:
                 # Restore the claimed row so it is not stuck evicting.
+                restored_state = item["payload"].get("state")
                 store.update_doc(
                     project_id,
                     EVENT_KIND,
                     item["key"],
-                    lambda payload: {**payload, "state": item["payload"].get("state")},
+                    lambda payload, state=restored_state: {**payload, "state": state},
                 )
         except Exception:
             _logger.warning("Couldn't evict a terminal channel event", exc_info=True)
@@ -351,9 +362,12 @@ def enqueue_delivery(
     """
     try:
         source = event.get("source") or "unknown"
+        # Only the digest is stored: the raw header is unbounded,
+        # sender-chosen text and must not land in documents or views.
         external_id = (
-            delivery_id
-            or hashlib.sha256(
+            hashlib.sha256(delivery_id.encode()).hexdigest()
+            if delivery_id
+            else hashlib.sha256(
                 f"{event.get('entity_kind')}|{event.get('entity_number')}|{event.get('commit')}"
                 f"|{time.time()}".encode()
             ).hexdigest()

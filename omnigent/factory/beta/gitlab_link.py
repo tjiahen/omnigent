@@ -79,6 +79,23 @@ def _invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
 
 
+async def _read_webhook_body(request: Request) -> bytes:
+    """One delivery body, refused as soon as it crosses the cap.
+
+    Streamed chunk by chunk so an oversize (or endless) body is never
+    fully buffered first; a truthful Content-Length refuses even sooner.
+    """
+    declared = request.headers.get("content-length") or ""
+    if declared.isdigit() and int(declared) > WEBHOOK_BODY_MAX:
+        raise _invalid("The delivery is too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > WEBHOOK_BODY_MAX:
+            raise _invalid("The delivery is too large")
+        body.extend(chunk)
+    return bytes(body)
+
+
 _INTERNAL_NETWORKS = tuple(
     ipaddress.ip_network(cidr)
     for cidr in (
@@ -528,9 +545,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         factory = request.app.state.factory
         if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        body = await request.body()
-        if len(body) > WEBHOOK_BODY_MAX:
-            raise _invalid("The delivery is too large")
+        body = await _read_webhook_body(request)
 
         def process() -> dict[str, Any]:
             project = factory.project(project_id)
@@ -549,8 +564,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise _invalid("The delivery is not JSON") from None
             if not isinstance(payload, dict):
                 raise _invalid("The delivery is not a GitLab event")
-            gitlab_project = (payload.get("project") or {}).get("id")
-            if gitlab_project is not None and gitlab_project != binding["gitlab_project_id"]:
+            project_field = payload.get("project")
+            gitlab_project = project_field.get("id") if isinstance(project_field, dict) else None
+            if gitlab_project is not None and (
+                type(gitlab_project) is not int or gitlab_project != binding["gitlab_project_id"]
+            ):
                 raise OmnigentError(
                     "The delivery is for another GitLab project",
                     code=ErrorCode.FORBIDDEN,

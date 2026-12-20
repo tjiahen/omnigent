@@ -84,64 +84,100 @@ _ACTION_MAP = {
 _KIND_MAP = {"issue": "issue", "merge_request": "mr", "pipeline": "pipeline", "note": "note"}
 
 
+def _text(value: Any) -> str:
+    """A GitLab string field, or "" for any other JSON type."""
+    return value if isinstance(value, str) else ""
+
+
+def _number(value: Any) -> int | None:
+    """A GitLab integer field (digit strings coerce; bools do not)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
+def _flag(value: Any) -> bool:
+    """Only a real JSON true sets a flag; "false"/"yes" strings do not."""
+    return value is True
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _labels(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [
+        label["title"]
+        for label in value[:100]
+        if isinstance(label, dict) and isinstance(label.get("title"), str)
+    ]
+
+
 def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
     """GitLab preset: one webhook payload -> one Factory event.
 
-    The only function that knows GitLab field names. An event with no
-    Factory meaning becomes ``unmapped_event`` (stream-only, dropped),
-    never force-fit into a rule.
+    The only function that knows GitLab field names. Border coercion:
+    every field is type-checked here, so downstream only ever sees
+    strings, ints, bools and lists of strings. An event with no Factory
+    meaning becomes ``unmapped_event`` (stream-only, dropped), never
+    force-fit into a rule.
     """
-    raw_kind = str(payload.get("object_kind") or "")
-    attrs = payload.get("object_attributes") or {}
-    user = payload.get("user") or {}
-    labels = [
-        label.get("title")
-        for label in payload.get("labels") or []
-        if isinstance(label, dict) and isinstance(label.get("title"), str)
-    ]
+    raw_kind = _text(payload.get("object_kind"))
+    attrs = _mapping(payload.get("object_attributes"))
+    user = _mapping(payload.get("user"))
+    project = _mapping(payload.get("project"))
     entity_kind = _KIND_MAP.get(raw_kind, "unmapped")
-    action = _ACTION_MAP.get(attrs.get("action") or "", attrs.get("action") or "")
+    raw_action = _text(attrs.get("action"))
+    action = _ACTION_MAP.get(raw_action, raw_action)
     event: dict[str, Any] = {
         "source": "gitlab",
         "entity_kind": entity_kind,
         "action": action,
-        "labels": labels,
-        "branch": attrs.get("target_branch") or attrs.get("ref") or "",
-        "draft": bool(attrs.get("draft") or attrs.get("work_in_progress")),
-        "actor": user.get("username") or "",
-        "confidential": bool(attrs.get("confidential")),
-        "entity_number": attrs.get("iid"),
-        "title": attrs.get("title") or "",
-        "body": attrs.get("description") or attrs.get("note") or "",
-        "url": attrs.get("url") or "",
-        "status": attrs.get("status") or "",
-        "commit": attrs.get("sha") or (payload.get("commit") or {}).get("id") or "",
-        "project_ref": (payload.get("project") or {}).get("path_with_namespace") or "",
-        "run_id": attrs.get("id") if raw_kind == "pipeline" else None,
+        "labels": _labels(payload.get("labels")),
+        "branch": _text(attrs.get("target_branch")) or _text(attrs.get("ref")),
+        "draft": _flag(attrs.get("draft")) or _flag(attrs.get("work_in_progress")),
+        "actor": _text(user.get("username")),
+        "confidential": _flag(attrs.get("confidential")),
+        "entity_number": _number(attrs.get("iid")),
+        "title": _text(attrs.get("title")),
+        "body": _text(attrs.get("description")) or _text(attrs.get("note")),
+        "url": _text(attrs.get("url")),
+        "status": _text(attrs.get("status")),
+        "commit": _text(attrs.get("sha")) or _text(_mapping(payload.get("commit")).get("id")),
+        "project_ref": _text(project.get("path_with_namespace")),
+        "run_id": _number(attrs.get("id")) if raw_kind == "pipeline" else None,
         "failed_jobs": [],
     }
     if raw_kind == "note":
         # Note payloads carry the parent issue/MR as a sibling object; its
         # confidential flag and identity are the note's, not object_attributes.
-        parent = payload.get("issue") or payload.get("merge_request") or {}
-        event["confidential"] = bool(attrs.get("confidential") or parent.get("confidential"))
-        event["entity_number"] = parent.get("iid") or attrs.get("noteable_iid")
-        event["title"] = parent.get("title") or ""
-        event["url"] = parent.get("url") or attrs.get("url") or ""
-        event["labels"] = [
-            label.get("title")
-            for label in parent.get("labels") or payload.get("labels") or []
-            if isinstance(label, dict) and isinstance(label.get("title"), str)
-        ] or event["labels"]
+        parent = _mapping(payload.get("issue")) or _mapping(payload.get("merge_request"))
+        event["confidential"] = event["confidential"] or _flag(parent.get("confidential"))
+        event["entity_number"] = _number(parent.get("iid"))
+        if event["entity_number"] is None:
+            event["entity_number"] = _number(attrs.get("noteable_iid"))
+        event["title"] = _text(parent.get("title"))
+        event["url"] = _text(parent.get("url")) or event["url"]
+        event["labels"] = _labels(parent.get("labels")) or event["labels"]
     if raw_kind == "pipeline":
-        merge_request = payload.get("merge_request") or {}
-        event["entity_number"] = merge_request.get("iid")
-        event["title"] = merge_request.get("title") or event["title"]
-        event["url"] = merge_request.get("url") or event["url"]
+        merge_request = _mapping(payload.get("merge_request"))
+        event["confidential"] = event["confidential"] or _flag(merge_request.get("confidential"))
+        event["entity_number"] = _number(merge_request.get("iid"))
+        event["title"] = _text(merge_request.get("title")) or event["title"]
+        event["url"] = _text(merge_request.get("url")) or event["url"]
+        builds = payload.get("builds")
         event["failed_jobs"] = [
-            build.get("name")
-            for build in payload.get("builds") or []
-            if isinstance(build, dict) and build.get("status") == "failed"
+            build["name"]
+            for build in (builds[:100] if isinstance(builds, list) else [])
+            if isinstance(build, dict)
+            and build.get("status") == "failed"
+            and isinstance(build.get("name"), str)
         ]
     if event["confidential"]:
         # Confidential content never enters Factory language at all. Last,
@@ -154,8 +190,7 @@ def normalize_gitlab_event(payload: dict[str, Any]) -> dict[str, Any]:
         and event["commit"]
     ):
         event["business_key"] = (
-            f"pipeline_failed:{(payload.get('project') or {}).get('id')}"
-            f":{event['run_id']}:{event['commit']}"
+            f"pipeline_failed:{_number(project.get('id'))}:{event['run_id']}:{event['commit']}"
         )
     if entity_kind == "unmapped":
         event["type"] = "unmapped_event"

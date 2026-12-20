@@ -348,3 +348,92 @@ def test_ssrf_instance_url_canonicalisation(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(Exception, match="private"):
         cleaned("https://sneaky.example.com")
     assert cleaned("https://sneaky.example.com", allow=True) == "https://sneaky.example.com"
+
+
+def test_normalize_coerces_malformed_border_types() -> None:
+    """Wrong-typed GitLab fields become safe defaults, never crashes or leaks."""
+    event = gitlab_forwarding.normalize_gitlab_event(
+        {
+            "object_kind": "pipeline",
+            "user": "dev",
+            "project": "group/project",
+            "commit": "not-a-dict",
+            "labels": [{"title": "bug"}, {"title": 7}, "plain", None],
+            "object_attributes": {
+                "id": "555",
+                "status": "failed",
+                "sha": 123,
+                "ref": ["feature"],
+                "confidential": "false",
+                "draft": "yes",
+            },
+            "merge_request": {"iid": "9", "title": 42, "url": None},
+            "builds": [
+                {"name": "test", "status": "failed"},
+                {"name": None, "status": "failed"},
+                {"name": 7, "status": "failed"},
+                "junk",
+            ],
+        }
+    )
+    assert event["type"] == "pipeline_failed"
+    assert event["run_id"] == 555 and event["entity_number"] == 9
+    assert event["failed_jobs"] == ["test"]
+    assert event["labels"] == ["bug"]
+    assert event["actor"] == event["branch"] == event["commit"] == ""
+    assert event["title"] == event["url"] == "" and event["project_ref"] == ""
+    # Only a real JSON true is confidential/draft; strings don't coerce.
+    assert event["confidential"] is False and event["draft"] is False
+    # Non-dict containers and bool ids are refused, not crashed on.
+    junk = gitlab_forwarding.normalize_gitlab_event(
+        {"object_kind": 7, "object_attributes": [1], "user": [1], "labels": "bug"}
+    )
+    assert junk["type"] == "unmapped_event" and junk["entity_number"] is None
+    bool_id = gitlab_forwarding.normalize_gitlab_event(
+        {"object_kind": "issue", "object_attributes": {"iid": True, "action": "open"}}
+    )
+    assert bool_id["entity_number"] is None
+
+
+def test_confidential_pipeline_parent_fields_are_not_readded() -> None:
+    """A confidential pipeline/MR parent must not re-add title or url."""
+    payload = _pipeline()
+    payload["object_attributes"]["confidential"] = True
+    event = gitlab_forwarding.normalize_gitlab_event(payload)
+    assert event["confidential"] is True
+    assert event["title"] == event["body"] == event["url"] == ""
+    assert event["labels"] == []
+    payload = _pipeline()
+    payload["merge_request"]["confidential"] = True
+    event = gitlab_forwarding.normalize_gitlab_event(payload)
+    assert event["confidential"] is True
+    assert event["title"] == event["url"] == ""
+
+
+@pytest.mark.asyncio
+async def test_webhook_body_cap_stops_the_stream_before_buffering() -> None:
+    """Oversize deliveries are refused mid-stream, not after a full buffer."""
+    consumed: list[int] = []
+
+    class _Request:
+        headers: dict[str, str] = {}
+
+        async def body(self) -> bytes:
+            raise AssertionError("body() buffers the whole delivery")
+
+        async def stream(self):  # type: ignore[no-untyped-def]
+            for index in range(10):
+                consumed.append(index)
+                yield b"x" * 400_000
+
+    with pytest.raises(Exception, match="too large"):
+        await gitlab_link._read_webhook_body(_Request())  # type: ignore[arg-type]
+    assert consumed == [0, 1, 2]  # stopped as soon as the cap was crossed
+
+    class _Small:
+        headers = {"content-length": "5"}
+
+        async def stream(self):  # type: ignore[no-untyped-def]
+            yield b"{}   "
+
+    assert await gitlab_link._read_webhook_body(_Small()) == b"{}   "  # type: ignore[arg-type]
