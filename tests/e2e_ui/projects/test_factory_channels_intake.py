@@ -510,15 +510,14 @@ def test_channels_full_process_create_bot_signed_intake(
             },
         )
         assert binding["webhook_secret"].startswith("whsec_")
-        # Intake: red CI observe, factory-labelled issues pipe to Lead,
-        # outbound replies draft-first. Seeded via API; the filmed steps
-        # are bot creation, signed deliveries, stream, draft approve.
+        # Intake: red CI observe, factory-labelled issues pipe to Lead.
+        # Seeded via API; the filmed steps are bot creation, signed
+        # deliveries, stream, draft approve.
         httpx.put(
             f"{base_url}/v1/projects/{project_id}/factory/channels/intake",
             json={
                 "yaml": (
                     "version: 1\n"
-                    "outbound: draft\n"
                     "intake:\n"
                     "  gitlab:\n"
                     "    pipeline_failed:\n"

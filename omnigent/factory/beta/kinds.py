@@ -334,19 +334,9 @@ DOC_KINDS: dict[str, DocKind] = {
         held_by=HeldBy("gitlab_binding", "claim_key"),
     ),
     # One processed webhook delivery, keyed by a hash of its delivery id.
-    "gitlab_delivery": DocKind(
-        code=123,
-        cap=20_000,
-        key=key_format(HASH),
-        ttl_days=30,
-        writes_per_second=20,
-        burst=100,
-        project_total_cap=40_000,
-    ),
     # GitLab work item to Factory ticket, keyed by a hash of instance, project,
     # kind and iid; the mapping itself is in the payload.
     "gitlab_ticket": DocKind(code=124, cap=20_000, key=key_format(HASH), project_total_cap=40_000),
-    # Two documents per outbound action, enough for 20 an hour over 30 days.
     # One observed channel event decision, keyed by a hash of source + external id.
     # TTL 30d is the dedupe/replay and observe-history window (as
     # slack_thread/slack_msg); shorter would reopen duplicate deliveries.
@@ -406,7 +396,7 @@ DOC_KINDS: dict[str, DocKind] = {
         code=133, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=30
     ),
     # GitLab OAuth application credentials for one instance, keyed by a hash
-    # of the instance URL; client secret lives only in the sealed payload.
+    # of the instance URL; client secret lives only in the credential store.
     "gitlab_oauth_app": DocKind(code=131, cap=50, key=key_format(HASH), project_total_cap=40_000),
     # One pending GitLab OAuth setup, keyed by a hash of its state nonce;
     # single-use and short-lived, the payload carries the PKCE verifier.
@@ -414,14 +404,15 @@ DOC_KINDS: dict[str, DocKind] = {
         code=132, cap=1_000, key=key_format(HASH), ttl_days=1, project_total_cap=40_000
     ),
     # Admin-connected GitLab subgroup (workspace scope): group webhook +
-    # service-account bot shared by selected repo channels. Sealed payload.
+    # service-account bot shared by selected repo channels. Reference-only payload.
     "gitlab_subgroup": DocKind(
         code=134, cap=50, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=3650
     ),
-    # Codes 130 (channel outbox) and 135 (subgroup OAuth state) were used by
+    # Codes 123 (legacy delivery dedupe), 125 (outbound ledger), 130
+    # (channel outbox) and 135 (subgroup OAuth state) were used by
     # unreleased prototypes; never reuse them.
     # Short-lived GitLab identity proof per Omnigent user + subgroup
-    # (workspace scope): sealed read_api/read_user OAuth access token so
+    # (workspace scope): encrypted read_api/read_user OAuth access token so
     # Add repo auto-loads eligible repos without a maintainer-token paste.
     "gitlab_subgroup_proof": DocKind(
         code=136, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=1
@@ -429,16 +420,6 @@ DOC_KINDS: dict[str, DocKind] = {
     # Pending subgroup/identity OAuth setup (workspace scope), single-use.
     "gitlab_workspace_oauth_state": DocKind(
         code=137, cap=1_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=1
-    ),
-    "gitlab_msg": DocKind(
-        code=125,
-        cap=30_000,
-        key=one_of(
-            key_format(literal("r"), REPLY_ID),
-            key_format(HOUR, HASH, REPLY_ID),
-        ),
-        ttl_days=30,
-        project_total_cap=40_000,
     ),
 }
 

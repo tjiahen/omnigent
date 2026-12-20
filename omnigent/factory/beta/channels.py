@@ -4,10 +4,9 @@ Anti-corruption layer: source presets translate external payloads into
 Factory events (``pipeline_failed``, ``mr``, ``failed_jobs``) at the border;
 rules, CEL and the Lead envelope only see Factory language.
 Deliveries are durably recorded as pending and acked fast; a worker drains
-the queue (gate, act, legacy forwarding), retrying known-not-acted failures
-with backoff. Observe rules only record the decision. A live rule that
-passes the gate acts exactly once, optionally batched per rule + entity;
-acting suppresses legacy forwarding for that event.
+the queue (gate, then act), retrying known-not-acted failures with
+backoff. Observe rules only record the decision. A live rule that passes
+the gate acts exactly once, optionally batched per rule + entity.
 """
 
 # No future annotations: FastAPI reads the dependency annotations.
@@ -266,9 +265,6 @@ def _unknown(text: str, where: str, keys: set[Any]) -> ValueError:
     return ValueError(f"{where}: unknown keys {named}")
 
 
-OUTBOUND_MODES = ("draft", "auto", "off")
-
-
 class _UniqueKeyLoader(yaml.SafeLoader):
     """SafeLoader that refuses duplicate mapping keys instead of last-wins."""
 
@@ -293,15 +289,7 @@ _UniqueKeyLoader.add_constructor(
 
 
 def parse_intake_yaml(text: object) -> dict[str, Rule]:
-    """Validated rules by event type from intake YAML text."""
-    return parse_intake_config(text)[0]
-
-
-def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
-    """Validated rules and outbound reply mode from intake YAML text.
-
-    ``outbound: draft|auto|off`` is top-level and defaults to ``draft``,
-    so the two-line common case is unchanged.
+    """Validated rules by event type from intake YAML text.
 
     :raises ValueError: With a message naming the first problem.
     """
@@ -315,14 +303,9 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
         raise ValueError(f"Intake YAML does not parse: {error}") from error
     if not isinstance(document, dict):
         raise ValueError("Intake YAML must be a mapping")
-    unknown = set(document) - {"version", "intake", "outbound", "budget"}
+    unknown = set(document) - {"version", "intake", "budget"}
     if unknown:
         raise _unknown(text, "Intake YAML", unknown)
-    outbound = document.get("outbound", "draft")
-    if outbound is False:  # YAML 1.1 reads unquoted ``off`` as boolean.
-        outbound = "off"
-    if outbound not in OUTBOUND_MODES:
-        raise ValueError("outbound must be draft, auto or off")
     budget = document.get("budget")
     if budget is not None:
         if not isinstance(budget, dict) or set(budget) - {"wakes_per_day"}:
@@ -398,7 +381,7 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
         rules[event_type] = Rule(
             event_type, name.strip(), mode, when, do.strip(), batch_window, batch_max, max_attempts
         )
-    return rules, outbound
+    return rules
 
 
 def validate_setting(value: object) -> dict[str, Any]:
@@ -444,8 +427,8 @@ def current_config(project: Any) -> tuple[str, int, dict[str, Rule]]:
 def intake_configured(project: Any) -> bool:
     """Whether intake YAML was saved for this project (not just the default).
 
-    Configured intake is authoritative: gate decisions suppress legacy
-    forwarding (true shadow in observe). Unconfigured projects keep legacy.
+    Unconfigured projects run the built-in observe defaults; either way
+    intake YAML is the only admission policy.
     """
     setting = factory_settings(project.config).get(SETTING_KEY)
     return isinstance(setting, dict) and isinstance(setting.get("yaml"), str)
@@ -463,15 +446,6 @@ def current_rule(project: Any, event_type: str) -> Rule | None:
         return current_config(project)[2].get(event_type)
     except ValueError:
         return None
-
-
-def outbound_mode(project: Any) -> str:
-    """Current outbound reply mode; draft unless saved YAML says otherwise."""
-    try:
-        text, _, _ = current_config(project)
-        return parse_intake_config(text)[1]
-    except ValueError:
-        return "off"
 
 
 def budget_wakes_per_day(project: Any) -> int | None:
@@ -527,7 +501,6 @@ def refund_wake(store: Any, project_id: str) -> None:
         key,
         lambda payload: {"v": 1, "used": max(0, int(payload.get("used") or 0) - 1)},
     )
-
 
 
 def event_type(event: dict[str, Any]) -> str:

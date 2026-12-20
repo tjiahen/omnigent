@@ -10,30 +10,22 @@ webhook payload alone. A 401/403 marks the token as needing repair.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import ipaddress
 import logging
 import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import quote, urlparse
 
 import httpx
 
-from omnigent.factory.beta.kinds import HASH, HOUR, REPLY_ID, key_format, literal, one_of
-from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.util.tls import client_ssl_context
 
 _logger = logging.getLogger(__name__)
 
 TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
-OUTBOUND_KIND = "gitlab_msg"
-PROJECT_HOURLY_LIMIT = 20
-TARGET_HOURLY_LIMIT = 10
-POST_TIMEOUT_SECONDS = 60
-
 #: Tests replace this with a factory returning an ``httpx.MockTransport``.
 transport_factory: Any = None
 #: Tests replace this to stub DNS. Production uses ``socket.getaddrinfo``.
@@ -141,11 +133,67 @@ def _resolved_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Addre
     return found or None
 
 
+def numeric_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Parse inet_aton-style numeric hosts (2130706433, 0x7f000001, 0177.0.0.1)."""
+    parts = host.split(".")
+    if len(parts) > 4:
+        return None
+    values: list[int] = []
+    for part in parts:
+        if not part:
+            return None
+        try:
+            if part.lower().startswith("0x"):
+                value = int(part, 16)
+            elif len(part) > 1 and part.startswith("0") and part.isdigit():
+                value = int(part, 8)
+            elif part.isdigit():
+                value = int(part, 10)
+            else:
+                return None
+        except ValueError:
+            return None
+        values.append(value)
+    if len(values) == 1:
+        number = values[0]
+        if number > 0xFFFFFFFF:
+            return None
+        return ipaddress.IPv4Address(number)
+    if any(value > 255 for value in values[:-1]):
+        return None
+    last_max = 256 ** (5 - len(values)) - 1
+    if values[-1] > last_max:
+        return None
+    number = values[-1]
+    for index, value in enumerate(values[:-1]):
+        number += value << (8 * (3 - index))
+    return ipaddress.IPv4Address(number)
+
+
+def host_is_private(host: str) -> bool:
+    """True for localhost variants, internal IPs, and names resolving internal."""
+    host = host.rstrip(".").lower()
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return True
+    numeric = numeric_ipv4(host)
+    if numeric is not None:
+        return _is_internal(numeric)
+    with contextlib.suppress(ValueError):
+        return _is_internal(ipaddress.ip_address(host))
+    resolved = _resolved_ips(host)
+    if resolved is None:
+        return True  # Unresolvable: fail closed, never guess public.
+    return any(_is_internal(address) for address in resolved)
+
+
 def host_is_metadata(host: str) -> bool:
     """True for cloud metadata names/IPs, including names resolving to one."""
     host = host.rstrip(".").lower()
     if host in _METADATA_HOSTS:
         return True
+    numeric = numeric_ipv4(host)
+    if numeric is not None:
+        return numeric in _METADATA_IPS
     with contextlib.suppress(ValueError):
         address = ipaddress.ip_address(host)
         return address in _METADATA_IPS or getattr(address, "ipv4_mapped", None) in _METADATA_IPS
@@ -183,14 +231,7 @@ def outbound_blocked(url: str, *, allow_private: bool = False) -> bool:
         return True
     if allow_private:
         return False
-    if host == "localhost" or host.endswith((".localhost", ".local")):
-        return True
-    with contextlib.suppress(ValueError):
-        return _is_internal(ipaddress.ip_address(host))
-    resolved = _resolved_ips(host)
-    if resolved is None:
-        return True
-    return any(_is_internal(address) for address in resolved)
+    return host_is_private(host)
 
 
 def binding_allows_private(binding: dict[str, Any]) -> bool:
@@ -204,6 +245,9 @@ def binding_allows_private(binding: dict[str, Any]) -> bool:
     host = (urlparse(str(binding.get("instance_url") or "")).hostname or "").lower()
     if host == "localhost" or host.endswith((".localhost", ".local")):
         return True
+    numeric = numeric_ipv4(host)
+    if numeric is not None:
+        return _is_internal(numeric)
     with contextlib.suppress(ValueError):
         return _is_internal(ipaddress.ip_address(host))
     return False
@@ -327,125 +371,6 @@ def enrichment_text(summary: dict[str, Any]) -> str:
     if summary.get("failed_jobs"):
         parts.append("failed jobs: " + ", ".join(summary["failed_jobs"][:20]))
     return "; ".join(parts)
-
-
-# --- Outbound slot/record ledger, mirroring the Slack reply pattern. ---
-
-OutboundStatus = Literal[
-    "reserved", "in_progress", "posted", "failed", "unconfirmed", "conflict", "rate_limited"
-]
-
-
-@dataclass(frozen=True)
-class OutboundReservation:
-    """Only ``reserved`` permits one outbound attempt."""
-
-    status: OutboundStatus
-    retry_after: int | None = None
-
-
-def outbound_id(*parts: object) -> str:
-    """The deterministic dedup id for one outbound action."""
-    return hashlib.sha256("|".join(str(part) for part in parts).encode()).hexdigest()[:32]
-
-
-def reserve_outbound(
-    store: SqlAlchemyBetaFactoryStore,
-    project_id: str,
-    action_id: str,
-    digest: str,
-    target: str,
-) -> OutboundReservation:
-    """Reserve one outbound action atomically, or return its stored outcome.
-
-    Repeats never allow another attempt, including after an unconfirmed
-    outcome; failed and unconfirmed attempts still consume hourly slots.
-    """
-    if not key_format(REPLY_ID).matches(action_id):
-        raise ValueError("an outbound id is a lowercase token")
-    now = int(store.now())
-    hour = now // 3600
-    prefix = f"h{hour:07d}:"
-    bucket = hashlib.sha256(target.encode()).hexdigest()[:32]
-    fingerprint = {"digest": digest, "target": target}
-    reservation = store.reserve_doc(
-        project_id,
-        OUTBOUND_KIND,
-        f"r:{action_id}",
-        {"v": 1, **fingerprint, "status": "pending", "reserved_at": now},
-        marker=f"{prefix}{bucket}:{action_id}",
-        limits=(
-            (prefix, PROJECT_HOURLY_LIMIT),
-            (f"{prefix}{bucket}:", TARGET_HOURLY_LIMIT),
-        ),
-    )
-    if reservation is None:
-        return OutboundReservation("unconfirmed")
-    if reservation.created:
-        return OutboundReservation("reserved")
-    if reservation.full is not None:
-        return OutboundReservation("rate_limited", retry_after=(hour + 1) * 3600 - now)
-    payload = reservation.existing or {}
-    if any(payload.get(key) != value for key, value in fingerprint.items()):
-        return OutboundReservation("conflict")
-    status = payload.get("status")
-    if status == "pending":
-        reserved = payload.get("reserved_at")
-        if type(reserved) is not int or now - reserved >= POST_TIMEOUT_SECONDS:
-            return OutboundReservation("unconfirmed")
-        return OutboundReservation("in_progress")
-    if status in ("posted", "failed", "unconfirmed"):
-        return OutboundReservation(status)
-    return OutboundReservation("unconfirmed")
-
-
-def record_outbound_outcome(
-    store: SqlAlchemyBetaFactoryStore,
-    project_id: str,
-    action_id: str,
-    outcome: Literal["posted", "failed", "unconfirmed"],
-) -> bool:
-    """Move a pending outbound action to its outcome once."""
-
-    def change(payload: dict[str, Any]) -> dict[str, Any] | None:
-        if payload.get("v") != 1 or payload.get("status") != "pending":
-            return None
-        return {**payload, "status": outcome}
-
-    return store.update_doc(project_id, OUTBOUND_KIND, f"r:{action_id}", change)
-
-
-def post_comment(binding: dict[str, Any], kind: str, iid: int, body: str) -> ApiResult:
-    """Comment on an issue or merge request as the service account."""
-    resource = "merge_requests" if kind == "merge_request" else "issues"
-    return _call(
-        "POST",
-        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
-        f"/{resource}/{iid}/notes",
-        binding["service_token"],
-        allow_private=binding_allows_private(binding),
-        json={"body": body},
-    )
-
-
-def set_labels(
-    binding: dict[str, Any], kind: str, iid: int, *, add: str | None, remove: str | None
-) -> ApiResult:
-    """Add/remove one label on an issue or merge request."""
-    resource = "merge_requests" if kind == "merge_request" else "issues"
-    payload: dict[str, Any] = {}
-    if add:
-        payload["add_labels"] = add
-    if remove:
-        payload["remove_labels"] = remove
-    return _call(
-        "PUT",
-        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
-        f"/{resource}/{iid}",
-        binding["service_token"],
-        allow_private=binding_allows_private(binding),
-        json=payload,
-    )
 
 
 def create_webhook(
@@ -783,10 +708,3 @@ def exchange_oauth_code(
 def token_expired(binding: dict[str, Any], *, now: float | None = None) -> bool:
     expires = binding.get("service_token_expires_at")
     return bool(expires) and expires <= int(now if now is not None else time.time())
-
-
-# Key shapes for the outbound ledger kind, registered in kinds.py.
-OUTBOUND_KEY = one_of(
-    key_format(literal("r"), REPLY_ID),
-    key_format(HOUR, HASH, REPLY_ID),
-)

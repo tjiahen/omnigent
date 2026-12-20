@@ -1,5 +1,6 @@
-// New channel wizard: link a GitLab repo, connect bot/webhook, preview
-// observe-first intake defaults, and prove a signed delivery lands.
+// New channel wizard: link a GitLab repo, connect bot/webhook, and prove
+// a signed delivery lands. Intake YAML is verified/saved once, in the
+// Add repo step that follows (no duplicate intake step here).
 // GitLab only for now; multiple GitLab channels per Factory project.
 
 import { useEffect, useRef, useState } from "react";
@@ -28,11 +29,9 @@ import {
   createGitLabBotToken,
   createGitLabWebhook,
   factoryKeys,
-  getChannelIntake,
   linkGitLabProject,
   gitlabOAuthSource,
   listGitLabOAuthApps,
-  putChannelIntake,
   setGitLabServiceAccount,
   startGitLabOAuth,
   writeErrorMessage,
@@ -52,7 +51,7 @@ intake:
       do: Triage with external_ref. Lead decides ticket.
 `;
 
-const STEPS = ["Source", "Repo", "Connect", "Intake defaults", "Test delivery"] as const;
+const STEPS = ["Source", "Repo", "Connect", "Test delivery"] as const;
 
 async function signedTestDelivery(
   projectId: string,
@@ -139,12 +138,6 @@ export function FactoryNewChannelWizard({
   const apps = useQuery({
     queryKey: factoryKeys.gitlabOAuthApps(projectId),
     queryFn: () => listGitLabOAuthApps(projectId),
-    enabled: open,
-    retry: false,
-  });
-  const intake = useQuery({
-    queryKey: [...factoryKeys.channels(projectId), "intake"],
-    queryFn: () => getChannelIntake(projectId),
     enabled: open,
     retry: false,
   });
@@ -246,14 +239,6 @@ export function FactoryNewChannelWizard({
         webhook_secret: saved.webhook_secret ?? prev?.webhook_secret,
       }));
       setNotice("Bot token saved; webhook creation attempted.");
-      invalidate();
-    },
-    onError: fail,
-  });
-  const applyDefaults = useMutation({
-    mutationFn: () => putChannelIntake(projectId, DEFAULT_INTAKE_YAML, false),
-    onSuccess: (saved) => {
-      setNotice(`Intake defaults saved as v${saved.version} (observe). Edit anytime.`);
       invalidate();
     },
     onError: fail,
@@ -431,8 +416,8 @@ export function FactoryNewChannelWizard({
                 <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
                   <p className="font-medium">Paste maintainer token (one-time)</p>
                   <p className="text-muted-foreground text-xs">
-                    Used once to create the bot + webhook; your maintainer token is not stored.
-                    The bot stays a Developer on the repo.
+                    Used once to create the bot + webhook; your maintainer token is not stored. The
+                    bot stays a Developer on the repo.
                   </p>
                   <Input
                     type="password"
@@ -485,35 +470,6 @@ export function FactoryNewChannelWizard({
         )}
 
         {step === 3 && (
-          <div className="flex flex-col gap-2 text-sm">
-            <p>
-              Observe-first defaults: factory-ci on tracked red pipelines, issue triage by Lead.
-              Nothing acts until you flip a rule live.
-            </p>
-            <pre className="max-h-64 overflow-auto rounded-md border p-3 font-mono text-xs">
-              {DEFAULT_INTAKE_YAML}
-            </pre>
-            {intake.data && intake.data.version > 0 ? (
-              <p className="text-muted-foreground text-xs">
-                Intake v{intake.data.version} already saved — defaults not applied over it. Use Edit
-                intake after.
-              </p>
-            ) : (
-              <div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  loading={applyDefaults.isPending}
-                  onClick={() => applyDefaults.mutate()}
-                >
-                  Apply observe defaults
-                </Button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {step === 4 && (
           <div className="flex flex-col gap-2 text-sm">
             {tested ? (
               <p role="status">

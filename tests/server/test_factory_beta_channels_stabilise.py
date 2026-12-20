@@ -24,7 +24,6 @@ def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _forwards(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     forwards: list[str] = []
     monkeypatch.setattr(
         gitlab_forwarding,

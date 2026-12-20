@@ -396,18 +396,13 @@ describe("FactoryProjectChannels", () => {
     expect(screen.getByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy instructions" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    expect(await screen.findByText(/Observe-first defaults/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByRole("button", { name: "Send signed test delivery" })).toBeTruthy();
     expect(screen.getByText(/inert synthetic signed delivery/)).toBeTruthy();
   });
 
   it("repairs a healthy repo channel directly, then unlinks with confirm", async () => {
     vi.mocked(factoryApi.listGitLabLinks).mockResolvedValue({
-      data: [
-        link(),
-        link({ id: "binding-2", gitlab_project_id: 43, project_path: "group/other" }),
-      ],
+      data: [link(), link({ id: "binding-2", gitlab_project_id: 43, project_path: "group/other" })],
       next_cursor: null,
     } as never);
     renderChannels();
@@ -429,9 +424,7 @@ describe("FactoryProjectChannels", () => {
     await openChannelActions();
     fireEvent.click(await screen.findByRole("menuitem", { name: "Unlink" }));
     expect(await screen.findByRole("dialog", { name: /Unlink group\/project/ })).toBeTruthy();
-    expect(
-      screen.getByText(/webhook will be removed and this channel disabled/),
-    ).toBeTruthy();
+    expect(screen.getByText(/webhook will be removed and this channel disabled/)).toBeTruthy();
     expect(screen.getByText(/stream and audit history are kept/)).toBeTruthy();
     // After unlink the refreshed list holds only the other (disabled) channel.
     vi.mocked(factoryApi.listGitLabLinks).mockResolvedValue({
@@ -481,9 +474,7 @@ describe("FactoryProjectChannels", () => {
     renderChannels();
     await openChannelActions();
     fireEvent.click(await screen.findByRole("menuitem", { name: "Repair" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Repair bot + webhook" }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Repair bot + webhook" }));
     expect(
       await screen.findByText(/Maintainer token \(once, not stored\) — required/),
     ).toBeTruthy();
