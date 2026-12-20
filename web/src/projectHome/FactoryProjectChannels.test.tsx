@@ -157,7 +157,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
         webhook_configured: true,
       },
     ],
-    env: { configured: false, instance_url: null, default_instance_url: null },
+    env: { default_instance_url: null },
     is_admin: false,
     admin_breadcrumb: "Ask an Omnigent admin to connect the GitLab subgroup.",
   })),

@@ -75,7 +75,6 @@ _worker_task: asyncio.Task[None] | None = None
 BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
 OAUTH_APP_KIND, OAUTH_STATE_KIND = "gitlab_oauth_app", "gitlab_oauth_state"
 SUBGROUP_KIND = "gitlab_subgroup"
-SUBGROUP_OAUTH_STATE_KIND = "gitlab_subgroup_oauth_state"
 OAUTH_STATE_TTL_SECONDS = 600
 LINK_LOOKUP_LIMIT = 100
 WEBHOOK_BODY_MAX = 1_000_000
@@ -158,15 +157,8 @@ class GitLabSubgroupBody(_MinAccessBody):
     group_id: int = Field(gt=0)
     group_path: str = Field(min_length=1, max_length=300)
     token: str = Field(min_length=1, max_length=512)
+    webhook_secret: str | None = Field(default=None, max_length=500)
     expires_at: int | None = Field(default=None, gt=0)
-    allow_private_instance: bool = False
-
-
-class GitLabSubgroupOAuthBody(_MinAccessBody):
-    model_config = ConfigDict(extra="forbid")
-    instance_url: str = Field(max_length=300)
-    group_id: int = Field(gt=0)
-    group_path: str = Field(min_length=1, max_length=300)
     allow_private_instance: bool = False
 
 
@@ -1348,6 +1340,43 @@ async def _finish_subgroup_connect(
             (item for item in listed.data if isinstance(item, dict) and item.get("url") == url),
             None,
         )
+    if hook is not None and type(hook.get("id")) is int:
+        updated = await asyncio.to_thread(
+            gitlab_api.update_group_webhook,
+            payload["instance_url"],
+            payload["group_id"],
+            hook["id"],
+            token,
+            url,
+            payload["secret"],
+            bearer=bearer,
+            allow_private=bool(payload.get("allow_private_instance")),
+        )
+        if updated.status == 400 and str(payload["secret"]).startswith("whsec_"):
+            updated = await asyncio.to_thread(
+                gitlab_api.update_group_webhook,
+                payload["instance_url"],
+                payload["group_id"],
+                hook["id"],
+                token,
+                url,
+                payload["secret"],
+                signing=False,
+                bearer=bearer,
+                allow_private=bool(payload.get("allow_private_instance")),
+            )
+        hook = updated.data if updated.ok and isinstance(updated.data, dict) else None
+        if hook is None:
+            payload = {
+                **payload,
+                "state": channel_state.subgroup_transition(
+                    payload.get("state", "connecting"), channel_state.SubgroupState.NEEDS_REPAIR
+                ).value,
+                "detail": "Group webhook could not be updated; check subgroup Owner access.",
+                "webhook_url": url,
+            }
+            await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
+            return _subgroup_json(subgroup_id, payload, admin=True)
     if hook is None:
         created = await asyncio.to_thread(
             gitlab_api.create_group_webhook,
@@ -1412,6 +1441,14 @@ async def _connect_subgroup_paste(
     )
     if body.expires_at is not None and body.expires_at <= int(time.time()):
         raise _invalid("That subgroup token expiry is in the past; rotate it first")
+    webhook_secret = (body.webhook_secret or "").strip() or None
+    if webhook_secret is not None and webhook_secret.startswith("whsec_"):
+        try:
+            key = base64.b64decode(webhook_secret.removeprefix("whsec_"), validate=True)
+        except ValueError:
+            raise _invalid("That webhook signing secret is not valid whsec_ base64") from None
+        if len(key) < 16:
+            raise _invalid("That webhook signing secret is too short")
     group = await asyncio.to_thread(
         gitlab_api.get_group,
         instance_url,
@@ -1441,7 +1478,9 @@ async def _connect_subgroup_paste(
         "allow_private_instance": body.allow_private_instance,
         "group_id": body.group_id,
         "group_path": group_path,
-        "secret": (existing or {}).get("secret") or gitlab_forwarding.new_signing_secret(),
+        "secret": webhook_secret
+        or (existing or {}).get("secret")
+        or gitlab_forwarding.new_signing_secret(),
         "service_token": body.token,
         "service_token_expires_at": body.expires_at,
         "bot_username": username,
@@ -1882,8 +1921,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 if doc.payload.get("v") == 1
             ],
             "redirect_uri": _oauth_redirect_uri(str(request.base_url), caller.project.id),
-            "env": _env_oauth_status(),
-            "env_redirect_uri": _fixed_oauth_redirect_uri(str(request.base_url)),
+            "env": {"default_instance_url": _env_oauth_status()["default_instance_url"]},
         }
 
     @router.put(base + "/oauth-app")
@@ -2162,132 +2200,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             )
             return RedirectResponse(url=f"{home}/?{query}", status_code=302)
 
-        if (state or "").startswith("subgroup."):
-
-            def settings_back(result: str, message: str) -> RedirectResponse:
-                query = urlencode({"gitlab_subgroup": result, "gitlab_subgroup_message": message})
-                return RedirectResponse(
-                    url=f"{home}/settings/integrations?{query}", status_code=302
-                )
-
-            if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
-                return settings_back("error", "GitLab subgroup OAuth state was invalid.")
-            if not _is_admin(request, user_id):
-                return settings_back("error", "Only an Omnigent admin can connect a subgroup.")
-            store = beta(request)
-            pending = None
-            doc = store.get_doc(WORKSPACE_SCOPE, SUBGROUP_OAUTH_STATE_KIND, _hash_key(state or ""))
-            if doc is not None and store.delete_doc(
-                WORKSPACE_SCOPE, SUBGROUP_OAUTH_STATE_KIND, _hash_key(state or "")
-            ):
-                pending = doc.payload
-            if (
-                pending is None
-                or pending.get("v") != 1
-                or pending.get("user_id") != user_id
-                or int(pending.get("expires_at") or 0) <= int(time.time())
-            ):
-                return settings_back(
-                    "error", "GitLab subgroup OAuth state was invalid, expired or already used."
-                )
-            if error or not code:
-                return settings_back(
-                    "error", "GitLab authorization was denied. Paste a group token instead."
-                )
-            app = _env_oauth_app(pending["instance_url"])
-            if app is None:
-                return settings_back("error", "GitLab OAuth app is no longer configured.")
-            exchanged = await asyncio.to_thread(
-                gitlab_api.exchange_oauth_code,
-                pending["instance_url"],
-                client_id=app["client_id"],
-                client_secret=app["client_secret"],
-                code=code,
-                redirect_uri=pending["redirect_uri"],
-                code_verifier=pending["code_verifier"],
-                allow_private=bool(pending.get("allow_private_instance")),
-            )
-            user_token = (
-                exchanged.data.get("access_token") if isinstance(exchanged.data, dict) else None
-            )
-            if not exchanged.ok or not isinstance(user_token, str) or not user_token:
-                return settings_back("error", "GitLab refused the OAuth code exchange.")
-            try:
-                group = await asyncio.to_thread(
-                    gitlab_api.get_group,
-                    pending["instance_url"],
-                    pending["group_id"],
-                    user_token,
-                    bearer=True,
-                    allow_private=bool(pending.get("allow_private_instance")),
-                )
-                if not group.ok or not isinstance(group.data, dict):
-                    return settings_back("error", "GitLab could not verify subgroup Owner access.")
-                expiry = int(time.time()) + 364 * 86400
-                expiry_date = (
-                    datetime.datetime.fromtimestamp(expiry, tz=datetime.UTC).date().isoformat()
-                )
-                bot = await asyncio.to_thread(
-                    gitlab_api.create_group_access_token,
-                    pending["instance_url"],
-                    pending["group_id"],
-                    user_token,
-                    expiry_date,
-                    bearer=True,
-                    allow_private=bool(pending.get("allow_private_instance")),
-                )
-                bot_token = bot.data.get("token") if isinstance(bot.data, dict) else None
-                if not bot.ok or not bot_token:
-                    return settings_back(
-                        "error",
-                        "GitLab refused to create the subgroup bot token; paste a token.",
-                    )
-                who = await asyncio.to_thread(
-                    gitlab_api.validate_token,
-                    pending["instance_url"],
-                    str(bot_token),
-                    allow_private=bool(pending.get("allow_private_instance")),
-                )
-                username = who.data.get("username") if isinstance(who.data, dict) else None
-                subgroup_id = pending["subgroup_id"]
-                existing = None
-                with contextlib.suppress(OmnigentError):
-                    existing = _subgroup(store, subgroup_id)
-                payload = {
-                    "v": 1,
-                    "instance_url": pending["instance_url"],
-                    "allow_private_instance": bool(pending.get("allow_private_instance")),
-                    "group_id": pending["group_id"],
-                    "group_path": str(group.data.get("full_path") or pending["group_path"]),
-                    "secret": (existing or {}).get("secret")
-                    or gitlab_forwarding.new_signing_secret(),
-                    "service_token": str(bot_token),
-                    "service_token_expires_at": expiry,
-                    "bot_username": username,
-                    "min_access_level": pending.get("min_access_level")
-                    or _min_access_level(existing or {}),
-                    "state": channel_state.SubgroupState.CONNECTING.value,
-                    "connected_by": user_id,
-                    "connected_at": int(time.time()),
-                    "last_delivery_at": (existing or {}).get("last_delivery_at"),
-                }
-                await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
-                result = await _finish_subgroup_connect(
-                    store,
-                    subgroup_id=subgroup_id,
-                    payload=payload,
-                    token=user_token,
-                    bearer=True,
-                    base_url=home,
-                )
-            finally:
-                user_token = ""
-            if result["state"] != "connected":
-                return settings_back(
-                    "error", result.get("detail") or "Subgroup webhook needs repair."
-                )
-            return settings_back("ok", f"Connected GitLab subgroup {result['group_path']}.")
-
         project_id = (state or "").split(".", 1)[0]
         if (
             not project_id
@@ -2316,8 +2228,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         return {
             "object": "list",
             "data": [_subgroup_json(key, payload, admin=True) for key, payload in items],
-            "env": _env_oauth_status(),
-            "env_redirect_uri": _fixed_oauth_redirect_uri(str(request.base_url)),
+            "env": {"default_instance_url": _env_oauth_status()["default_instance_url"]},
         }
 
     @router.post("/v1/gitlab/subgroups")
@@ -2355,68 +2266,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         payload = {**_subgroup(store, subgroup_id), "min_access_level": body.min_access_level}
         await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
         return _subgroup_json(subgroup_id, payload, admin=True)
-
-    @router.post("/v1/gitlab/subgroups/oauth/start")
-    async def start_gitlab_subgroup_oauth(
-        request: Request, body: GitLabSubgroupOAuthBody
-    ) -> dict[str, Any]:
-        actor = _require_admin(request, gate.auth_provider)
-        instance_url = _cleaned(
-            GitLabLinkBody(
-                instance_url=body.instance_url,
-                gitlab_project_id=1,
-                allow_private_instance=body.allow_private_instance,
-            )
-        )
-        app = _env_oauth_app(instance_url)
-        if app is None:
-            raise _invalid(
-                "No GitLab OAuth app is configured for this instance. Ask the service "
-                "owner to set the OMNIGENT_GITLAB_OAUTH_* environment, or paste a "
-                "group/service token instead."
-            )
-        subgroup_id = _subgroup_id(instance_url, body.group_id)
-        state = f"subgroup.{secrets.token_urlsafe(32)}"
-        verifier = secrets.token_urlsafe(64)
-        challenge = (
-            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-            .rstrip(b"=")
-            .decode()
-        )
-        redirect_uri = _fixed_oauth_redirect_uri(str(request.base_url))
-        store = beta(request)
-        await asyncio.to_thread(
-            store.put_doc,
-            WORKSPACE_SCOPE,
-            SUBGROUP_OAUTH_STATE_KIND,
-            _hash_key(state),
-            {
-                "v": 1,
-                "subgroup_id": subgroup_id,
-                "instance_url": instance_url,
-                "allow_private_instance": body.allow_private_instance,
-                "group_id": body.group_id,
-                "group_path": body.group_path.strip().strip("/"),
-                "min_access_level": body.min_access_level,
-                "user_id": actor,
-                "code_verifier": verifier,
-                "redirect_uri": redirect_uri,
-                "expires_at": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
-            },
-            insert_only=True,
-        )
-        authorize_url = f"{instance_url}/oauth/authorize?" + urlencode(
-            {
-                "client_id": app["client_id"],
-                "redirect_uri": redirect_uri,
-                "response_type": "code",
-                "scope": "api",
-                "state": state,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            }
-        )
-        return {"object": "gitlab_subgroup_oauth_start", "authorize_url": authorize_url}
 
     @router.get(base + "/subgroups")
     async def list_gitlab_subgroups_for_project(

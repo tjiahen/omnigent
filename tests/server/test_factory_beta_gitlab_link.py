@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 
@@ -1315,6 +1316,7 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
     app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
 
     deleted_hooks: list[str] = []
+    group_hook_payloads: list[dict[str, Any]] = []
     project_queries: list[str] = []
     a_binding_id = ""
 
@@ -1334,6 +1336,7 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         if path in ("/api/v4/groups/7/hooks", "/api/v4/groups/8/hooks"):
             if request.method == "GET":
                 return httpx.Response(200, json=[])
+            group_hook_payloads.append(json.loads(request.content))
             return httpx.Response(201, json={"id": 99})
         if path == "/api/v4/projects":
             project_queries.append(str(request.url))
@@ -1387,6 +1390,7 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
             "group_id": group_id,
             "group_path": group_path,
             "token": "group-secret-token",
+            "webhook_secret": "whsec_" + "A" * 43 + "=",
         }
         if min_access is not None:
             body["min_access_level"] = min_access
@@ -1396,6 +1400,17 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         assert connected.json()["bot_scope"] == "subgroup"
         assert connected.json()["min_access_level"] == (min_access or 40)
         assert "group-secret-token" not in connected.text
+        assert body["webhook_secret"] not in connected.text
+    assert group_hook_payloads[0]["signing_token"] == "whsec_" + "A" * 43 + "="
+    oauth_start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 7,
+            "group_path": "innersource",
+        },
+    )
+    assert oauth_start.status_code in (404, 405)  # subgroup setup is paste-only
     invalid_floor = await client.post(
         "/v1/gitlab/subgroups",
         json={

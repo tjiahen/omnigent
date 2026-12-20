@@ -539,31 +539,6 @@ def get_group(
     )
 
 
-def create_group_access_token(
-    instance_url: str,
-    group_id: int,
-    user_token: str,
-    expires_at: str,
-    *,
-    bearer: bool = True,
-    allow_private: bool = False,
-) -> ApiResult:
-    """Mint subgroup bot (Developer, api) with subgroup owner's one-time credential."""
-    return _call(
-        "POST",
-        f"{instance_url}/api/v4/groups/{group_id}/access_tokens",
-        user_token,
-        bearer=bearer,
-        allow_private=allow_private,
-        json={
-            "name": "factory-bot",
-            "scopes": ["api"],
-            "access_level": 30,
-            "expires_at": expires_at,
-        },
-    )
-
-
 def list_group_webhooks(
     instance_url: str,
     group_id: int,
@@ -598,6 +573,40 @@ def create_group_webhook(
     return _call(
         "POST",
         f"{instance_url}/api/v4/groups/{group_id}/hooks",
+        token,
+        bearer=bearer,
+        allow_private=allow_private,
+        json={
+            "url": url,
+            **auth,
+            "issues_events": True,
+            "merge_requests_events": True,
+            "pipeline_events": True,
+            "note_events": True,
+            "enable_ssl_verification": True,
+        },
+    )
+
+
+def update_group_webhook(
+    instance_url: str,
+    group_id: int,
+    hook_id: int,
+    token: str,
+    url: str,
+    secret: str,
+    *,
+    signing: bool = True,
+    bearer: bool = False,
+    allow_private: bool = False,
+) -> ApiResult:
+    """Fix an existing group webhook's triggers and pasted signing secret."""
+    auth = (
+        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+    )
+    return _call(
+        "PUT",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks/{hook_id}",
         token,
         bearer=bearer,
         allow_private=allow_private,

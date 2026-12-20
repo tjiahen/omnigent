@@ -12,11 +12,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   ...(await importOriginal<typeof factoryApi>()),
   listGitLabSubgroupsAdmin: vi.fn(async () => ({
     data: [],
-    env: {
-      configured: false,
-      instance_url: null,
-      default_instance_url: "https://gitlab.example.com",
-    },
+    env: { default_instance_url: "https://gitlab.example.com" },
   })),
   updateGitLabSubgroup: vi.fn(async () => ({
     id: "subgroup-1",
@@ -54,9 +50,9 @@ afterEach(() => {
 });
 
 describe("GitLabSubgroupsSettings", () => {
-  it("admin connects subgroup with paste fallback when no OAuth app", async () => {
+  it("admin connects subgroup by pasting service token and webhook secret", async () => {
     render(<GitLabSubgroupsSettings />);
-    expect(await screen.findByText(/No GitLab OAuth app in env/)).toBeTruthy();
+    expect(await screen.findByText(/No GitLab OAuth app is needed/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Subgroup path"), {
       target: { value: "innersource" },
     });
@@ -64,13 +60,21 @@ describe("GitLabSubgroupsSettings", () => {
     fireEvent.change(screen.getByLabelText("Minimum access to select a repo"), {
       target: { value: "30" },
     });
-    fireEvent.change(screen.getByLabelText("Subgroup token"), {
+    fireEvent.change(screen.getByLabelText("Subgroup service-account token"), {
       target: { value: "group-secret" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Connect with token" }));
+    fireEvent.change(screen.getByLabelText("Subgroup webhook signing secret"), {
+      target: { value: "whsec_test-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect subgroup" }));
     expect(await screen.findByText(/Connected innersource/)).toBeTruthy();
     expect(factoryApi.connectGitLabSubgroup).toHaveBeenCalledWith(
-      expect.objectContaining({ group_id: 7, group_path: "innersource", min_access_level: 30 }),
+      expect.objectContaining({
+        group_id: 7,
+        group_path: "innersource",
+        min_access_level: 30,
+        webhook_secret: "whsec_test-secret",
+      }),
     );
   });
 
@@ -78,6 +82,6 @@ describe("GitLabSubgroupsSettings", () => {
     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(false);
     render(<GitLabSubgroupsSettings />);
     expect(await screen.findByText(/Only an Omnigent admin/)).toBeTruthy();
-    expect(screen.queryByLabelText("Subgroup token")).not.toBeTruthy();
+    expect(screen.queryByLabelText("Subgroup service-account token")).not.toBeTruthy();
   });
 });

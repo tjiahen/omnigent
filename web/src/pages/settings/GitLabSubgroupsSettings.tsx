@@ -7,7 +7,6 @@ import {
   connectGitLabSubgroup,
   disconnectGitLabSubgroup,
   listGitLabSubgroupsAdmin,
-  startGitLabSubgroupOAuth,
   updateGitLabSubgroup,
   writeErrorMessage,
   type GitLabSubgroups,
@@ -21,6 +20,7 @@ export function GitLabSubgroupsSettings() {
   const [groupId, setGroupId] = useState("");
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
+  const [webhookSecret, setWebhookSecret] = useState("");
   const [allowPrivate, setAllowPrivate] = useState(false);
   const [minAccessLevel, setMinAccessLevel] = useState<30 | 40 | 50>(40);
   const [busy, setBusy] = useState(false);
@@ -39,9 +39,6 @@ export function GitLabSubgroupsSettings() {
   };
   useEffect(() => {
     if (isAdmin) void refresh();
-    const params = new URLSearchParams(window.location.search);
-    const message = params.get("gitlab_subgroup_message");
-    if (message) setNotice(message);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin]);
 
@@ -82,10 +79,10 @@ export function GitLabSubgroupsSettings() {
       <div>
         <p className="font-medium">GitLab subgroups (admin)</p>
         <p className="text-muted-foreground mt-1">
-          Connect each root subgroup once. Factory installs a signed group webhook and one
-          service-account bot for the whole subgroup — shared by every factory and repo, never
-          minted per repo. Factory users then select repos at the minimum access you set. Multiple
-          subgroups are allowed.
+          Connect each root subgroup once by pasting its service-account token. No GitLab OAuth
+          app is needed for subgroups. Factory installs the signed group webhook for the one
+          subgroup bot, shared by every factory and repo. Factory users then select repos at the
+          minimum access you set. Multiple subgroups are allowed.
         </p>
       </div>
       {notice && <p role="status">{notice}</p>}
@@ -210,38 +207,24 @@ export function GitLabSubgroupsSettings() {
           Private/self-hosted instance
         </label>
       </div>
-      {data?.env.configured ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            disabled={busy || !groupId || !groupPath}
-            onClick={() =>
-              void run(async () => {
-                const result = await startGitLabSubgroupOAuth(body());
-                window.location.assign(result.authorize_url);
-              })
-            }
-          >
-            Connect subgroup with GitLab
-          </Button>
-          <span className="text-muted-foreground">
-            OAuth app is configured by the service owner in env.
-          </span>
-        </div>
-      ) : (
-        <p className="text-muted-foreground">
-          No GitLab OAuth app in env. Paste a group/service token below, or ask the service owner to
-          set OMNIGENT_GITLAB_INSTANCE and OMNIGENT_GITLAB_OAUTH_*.
-        </p>
-      )}
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex min-w-64 flex-1 flex-col gap-1">
-          Group/service token (fallback)
+          Service-account token
           <Input
-            aria-label="Subgroup token"
+            aria-label="Subgroup service-account token"
             type="password"
             value={token}
             onChange={(event) => setToken(event.target.value)}
+          />
+        </label>
+        <label className="flex min-w-64 flex-1 flex-col gap-1">
+          Webhook signing secret (optional)
+          <Input
+            aria-label="Subgroup webhook signing secret"
+            type="password"
+            value={webhookSecret}
+            onChange={(event) => setWebhookSecret(event.target.value)}
+            placeholder="whsec_… or blank to generate"
           />
         </label>
         <Button
@@ -250,8 +233,13 @@ export function GitLabSubgroupsSettings() {
           disabled={busy || !groupId || !groupPath || !token}
           onClick={() =>
             void run(async () => {
-              const result = await connectGitLabSubgroup({ ...body(), token });
+              const result = await connectGitLabSubgroup({
+                ...body(),
+                token,
+                ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+              });
               setToken("");
+              setWebhookSecret("");
               setNotice(
                 result.state === "connected"
                   ? `Connected ${result.group_path}. Factory users can now pick ${result.min_access_label ?? "Maintainer"} repos.`
@@ -261,7 +249,7 @@ export function GitLabSubgroupsSettings() {
             })
           }
         >
-          Connect with token
+          Connect subgroup
         </Button>
       </div>
     </div>

@@ -224,11 +224,12 @@ before raising caps.
 
 Admin setup and factory selection are separate:
 
-1. Service owner sets the env OAuth app above, or leaves it unset for
-   token paste.
+1. No GitLab OAuth app is needed for subgroup setup. (The env OAuth app
+   above is only for instance-level per-repo setup.)
 2. Omnigent admin opens **Settings → Sandbox Integrations → Connections
-   → GitLab subgroups** and connects each root subgroup once, with OAuth
-   or a group/service token, and sets the minimum GitLab access needed
+   → GitLab subgroups** and connects each root subgroup once by pasting
+   its service-account token, plus an optional webhook signing secret
+   (`whsec_…`; blank generates one), and sets the minimum GitLab access needed
    to select a repo: Developer, Maintainer (default), or Owner. The
    floor is per subgroup and only an admin can change it. Omnigent
    installs a signed group webhook and one service-account bot per

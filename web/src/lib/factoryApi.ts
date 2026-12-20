@@ -1254,8 +1254,7 @@ export interface GitLabSubgroup {
 
 export interface GitLabSubgroups {
   data: GitLabSubgroup[];
-  env: { configured: boolean; instance_url: string | null; default_instance_url: string | null };
-  env_redirect_uri?: string;
+  env: { default_instance_url: string | null };
   is_admin?: boolean;
   admin_breadcrumb?: string;
 }
@@ -1270,6 +1269,7 @@ export function connectGitLabSubgroup(change: {
   group_path: string;
   min_access_level?: 30 | 40 | 50;
   token: string;
+  webhook_secret?: string;
   expires_at?: number;
   allow_private_instance?: boolean;
 }): Promise<GitLabSubgroup> {
@@ -1292,15 +1292,6 @@ export function updateGitLabSubgroup(
   );
 }
 
-export function startGitLabSubgroupOAuth(change: {
-  instance_url: string;
-  group_id: number;
-  group_path: string;
-  min_access_level?: 30 | 40 | 50;
-  allow_private_instance?: boolean;
-}): Promise<{ authorize_url: string }> {
-  return send("/v1/gitlab/subgroups/oauth/start", "POST", change, true);
-}
 
 export function listProjectGitLabSubgroups(projectId: string): Promise<GitLabSubgroups> {
   return request(projectPath(projectId, "/gitlab/subgroups"));

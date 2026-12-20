@@ -415,11 +415,10 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # Admin-connected GitLab subgroup (workspace scope): group webhook +
     # service-account bot shared by selected repo channels. Sealed payload.
-    "gitlab_subgroup": DocKind(code=134, cap=50, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=3650),
-    # One pending subgroup OAuth connect, single-use and short-lived.
-    "gitlab_subgroup_oauth_state": DocKind(
-        code=135, cap=1_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=1
+    "gitlab_subgroup": DocKind(
+        code=134, cap=50, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=3650
     ),
+    # Code 135 was a subgroup OAuth state kind in an unreleased prototype; never reuse it.
     "gitlab_msg": DocKind(
         code=125,
         cap=30_000,
