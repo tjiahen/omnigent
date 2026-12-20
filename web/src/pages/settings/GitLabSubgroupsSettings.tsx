@@ -31,6 +31,7 @@ function instanceLabel(instanceUrl: string): string {
 
 export function GitLabSubgroupsSettings() {
   const [data, setData] = useState<GitLabSubgroups | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [setupOpen, setSetupOpen] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
@@ -55,6 +56,7 @@ export function GitLabSubgroupsSettings() {
   const [editToken, setEditToken] = useState("");
   const [editSecret, setEditSecret] = useState("");
   const [editExpiry, setEditExpiry] = useState("");
+  const [editInitialExpiry, setEditInitialExpiry] = useState("");
   const isAdmin = getCurrentIsAdmin();
 
   const refresh = async () => {
@@ -68,13 +70,46 @@ export function GitLabSubgroupsSettings() {
         if (gitLabInstanceKindForUrl(fallback) === "self-managed") setSelfManagedUrl(fallback);
       }
     } catch (error) {
-      setNotice(writeErrorMessage(error));
+      setLoadError(writeErrorMessage(error));
     }
   };
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const message = params.get("gitlab_oauth_message");
-    if (message) setNotice(message);
+    if (message) {
+      setNotice(message);
+      // Consent cancel/failure lands back on the setup form, not a bare list.
+      if (params.get("gitlab_oauth") === "error") setSetupOpen(true);
+      params.delete("gitlab_oauth");
+      params.delete("gitlab_oauth_message");
+      const query = params.toString();
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${query ? `?${query}` : ""}`,
+      );
+    }
+    try {
+      const draft = JSON.parse(
+        window.sessionStorage.getItem("gitlab-subgroup-setup") ?? "null",
+      ) as {
+        instanceKind?: GitLabInstanceKind;
+        selfManagedUrl?: string;
+        groupPath?: string;
+        minAccessLevel?: 30 | 40 | 50;
+        allowPrivate?: boolean;
+      } | null;
+      if (draft) {
+        instanceTouched.current = true;
+        if (draft.instanceKind) setInstanceKind(draft.instanceKind);
+        if (draft.selfManagedUrl) setSelfManagedUrl(draft.selfManagedUrl);
+        if (draft.groupPath) setGroupPath(draft.groupPath);
+        if (draft.minAccessLevel) setMinAccessLevel(draft.minAccessLevel);
+        if (draft.allowPrivate) setAllowPrivate(true);
+      }
+    } catch {
+      // A stale draft must never block setup.
+    }
     if (isAdmin) void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin]);
@@ -111,10 +146,51 @@ export function GitLabSubgroupsSettings() {
     Boolean(groupPath.trim()) &&
     (instanceKind !== "self-managed" || Boolean(selfManagedUrl.trim()));
   const redirectUri = `${window.location.origin}/v1/gitlab/oauth/callback`;
+  const selectedInstanceUrl =
+    instanceKind === "public" ? PUBLIC_GITLAB_URL : selfManagedUrl.trim().replace(/\/$/, "");
+  // The env app is pinned to one instance; it does not apply elsewhere.
+  const envApplies = Boolean(
+    data?.env.configured &&
+    data.env.instance_url &&
+    data.env.instance_url.replace(/\/$/, "") === selectedInstanceUrl,
+  );
+  const normalizedPath = groupPath
+    .trim()
+    .replace(/^\/+|\/+$/g, "")
+    .toLowerCase();
+  const duplicate =
+    normalizedPath === ""
+      ? undefined
+      : (data?.data ?? []).find(
+          (item) =>
+            item.instance_url.replace(/\/$/, "") === selectedInstanceUrl &&
+            item.group_path.toLowerCase() === normalizedPath,
+        );
 
   return (
     <div className="flex max-w-xl flex-col gap-4 text-base [&_label]:font-medium">
       {notice && <p role="status">{notice}</p>}
+      {data === null && !loadError && (
+        <p className="text-muted-foreground text-sm">Loading connected subgroups…</p>
+      )}
+      {loadError && (
+        <div className="flex flex-col gap-2">
+          <p role="alert" className="text-sm">
+            Could not load connected subgroups: {loadError}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            className="self-start"
+            onClick={() => {
+              setLoadError(null);
+              void refresh();
+            }}
+          >
+            Retry
+          </Button>
+        </div>
+      )}
       <ul className="flex flex-col gap-3">
         {(data?.data ?? []).map((subgroup) => (
           <li key={subgroup.id} className="border-border rounded-xl border p-4">
@@ -154,15 +230,36 @@ export function GitLabSubgroupsSettings() {
                   setEditFloor(subgroup.min_access_level ?? 40);
                   setEditToken("");
                   setEditSecret("");
-                  setEditExpiry(
-                    subgroup.expires_at
-                      ? new Date(subgroup.expires_at * 1000).toISOString().slice(0, 10)
-                      : "",
-                  );
+                  const expiry = subgroup.expires_at
+                    ? new Date(subgroup.expires_at * 1000).toISOString().slice(0, 10)
+                    : "";
+                  setEditExpiry(expiry);
+                  setEditInitialExpiry(expiry);
                 }}
               >
                 Edit
               </Button>
+              {subgroup.state !== "connected" && (
+                <Button
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => {
+                    instanceTouched.current = true;
+                    setInstanceKind(gitLabInstanceKindForUrl(subgroup.instance_url));
+                    setSelfManagedUrl(
+                      gitLabInstanceKindForUrl(subgroup.instance_url) === "self-managed"
+                        ? subgroup.instance_url
+                        : "",
+                    );
+                    setAllowPrivate(Boolean(subgroup.allow_private_instance));
+                    setGroupPath(subgroup.group_path);
+                    setMinAccessLevel(subgroup.min_access_level ?? 40);
+                    setSetupOpen(true);
+                  }}
+                >
+                  Reconnect
+                </Button>
+              )}
               {subgroup.state !== "disconnected" && (
                 <Button
                   size="sm"
@@ -238,7 +335,11 @@ export function GitLabSubgroupsSettings() {
               type="password"
               value={editToken}
               onChange={(e) => setEditToken(e.target.value)}
-              placeholder="Leave blank to keep current token"
+              placeholder={
+                editing.state === "disconnected"
+                  ? "Paste a token to reconnect"
+                  : "Leave blank to keep current token"
+              }
             />
           </label>
           <label className="flex flex-col gap-1">
@@ -263,9 +364,7 @@ export function GitLabSubgroupsSettings() {
           <div className="flex gap-2">
             <Button
               size="sm"
-              disabled={
-                busy || !editPath || (editKind === "self-managed" && !editUrl.trim())
-              }
+              disabled={busy || !editPath || (editKind === "self-managed" && !editUrl.trim())}
               onClick={() =>
                 void run(async () => {
                   const result = await updateGitLabSubgroup(editing.id, {
@@ -281,7 +380,9 @@ export function GitLabSubgroupsSettings() {
                             new Date(`${editExpiry}T23:59:59`).getTime() / 1000,
                           ),
                         }
-                      : { clear_expires_at: true }),
+                      : editInitialExpiry
+                        ? { clear_expires_at: true }
+                        : {}),
                   });
                   setEditing(null);
                   setNotice(
@@ -301,7 +402,7 @@ export function GitLabSubgroupsSettings() {
           </div>
         </div>
       )}
-      {!setupOpen ? (
+      {data === null ? null : !setupOpen ? (
         <Button className="w-full" disabled={busy} onClick={() => setSetupOpen(true)}>
           Connect subgroup with GitLab
         </Button>
@@ -349,12 +450,25 @@ export function GitLabSubgroupsSettings() {
               <option value={50}>Owner</option>
             </select>
           </label>
-          {data?.env.configured ? (
-            <p className="text-muted-foreground text-sm">Using the env OAuth app.</p>
+          {duplicate && (
+            <p className="text-muted-foreground text-sm" role="status">
+              {duplicate.group_path} is already{" "}
+              {duplicate.state === "connected" ? "connected" : duplicate.state.replace("_", " ")}.
+              Continuing reconnects it; selected repos stay selected.
+            </p>
+          )}
+          {envApplies ? (
+            <p className="text-muted-foreground text-sm">
+              Using the deployment GitLab app for {instanceLabel(selectedInstanceUrl)}.
+            </p>
           ) : (
             <>
               <p className="text-muted-foreground text-sm">
-                In GitLab group → Settings → Applications, create an app with this redirect URI:
+                {data?.env.configured
+                  ? `The deployment GitLab app is for ${instanceLabel(data.env.instance_url ?? "")}, not this instance. `
+                  : ""}
+                As subgroup Owner, in GitLab group → Settings → Applications create an app: scopes{" "}
+                <code>api</code>, <code>read_api</code>, <code>read_user</code>, redirect URI:
               </p>
               <code className="bg-muted overflow-x-auto rounded-lg px-3 py-2 text-sm">
                 {redirectUri}
@@ -383,10 +497,21 @@ export function GitLabSubgroupsSettings() {
             disabled={
               busy ||
               !subgroupReady ||
-              (!data?.env.configured && (!oauthClientId.trim() || !oauthClientSecret.trim()))
+              (!envApplies && (!oauthClientId.trim() || !oauthClientSecret.trim()))
             }
             onClick={() =>
               void run(async () => {
+                // Non-secret draft survives the GitLab consent redirect.
+                window.sessionStorage.setItem(
+                  "gitlab-subgroup-setup",
+                  JSON.stringify({
+                    instanceKind,
+                    selfManagedUrl,
+                    groupPath,
+                    minAccessLevel,
+                    allowPrivate,
+                  }),
+                );
                 const result = await startGitLabSubgroupOAuth({
                   ...body(),
                   ...(oauthClientId.trim()
@@ -400,7 +525,7 @@ export function GitLabSubgroupsSettings() {
               })
             }
           >
-            Setup GitLab app
+            {duplicate ? "Reconnect subgroup" : "Setup GitLab app"}
           </Button>
           <p className="text-muted-foreground text-sm">
             Redirects to GitLab consent, then bot + webhook auto-created.
@@ -415,6 +540,10 @@ export function GitLabSubgroupsSettings() {
           </Button>
           {pasteOpen && (
             <div className="flex flex-col gap-4">
+              <p className="text-muted-foreground text-sm">
+                Paste a service-account token with Owner access to the subgroup. We create the group
+                webhook with it.
+              </p>
               <label className="flex flex-col gap-1">
                 Service-account token
                 <Input
@@ -478,7 +607,7 @@ export function GitLabSubgroupsSettings() {
                   })
                 }
               >
-                Connect subgroup
+                {duplicate ? "Reconnect subgroup" : "Connect subgroup"}
               </Button>
             </div>
           )}
@@ -487,7 +616,13 @@ export function GitLabSubgroupsSettings() {
               variant="ghost"
               className="w-full"
               disabled={busy}
-              onClick={() => setSetupOpen(false)}
+              onClick={() => {
+                setSetupOpen(false);
+                setPasteOpen(false);
+                setToken("");
+                setWebhookSecret("");
+                setOauthClientSecret("");
+              }}
             >
               Cancel
             </Button>

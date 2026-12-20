@@ -151,6 +151,80 @@ describe("GitLabSubgroupsSettings", () => {
     );
   });
 
+  it("env app for another instance still shows group app fields", async () => {
+    vi.mocked(factoryApi.listGitLabSubgroupsAdmin).mockResolvedValueOnce({
+      data: [],
+      env: {
+        configured: true,
+        instance_url: "https://gitlab.example.com",
+        default_instance_url: "https://gitlab.example.com",
+      },
+    } as never);
+    render(<GitLabSubgroupsSettings />);
+    // Prefilled self-managed instance matches env app: no client fields.
+    expect(await screen.findByText(/deployment GitLab app/)).toBeTruthy();
+    expect(screen.queryByLabelText("Group OAuth client ID")).not.toBeTruthy();
+    // Switching to GitLab.com: env app no longer applies, fields return.
+    fireEvent.click(screen.getByLabelText("GitLab.com (default)"));
+    expect(await screen.findByLabelText("Group OAuth client ID")).toBeTruthy();
+    expect(screen.getByText(/not this instance/)).toBeTruthy();
+  });
+
+  it("duplicate subgroup reconnects and disconnected card offers Reconnect", async () => {
+    vi.mocked(factoryApi.listGitLabSubgroupsAdmin).mockResolvedValue({
+      data: [
+        {
+          id: "subgroup-1",
+          instance_url: "https://gitlab.com",
+          group_path: "innersource",
+          state: "disconnected",
+          bot_username: "factory-bot",
+          bot_scope: "subgroup",
+          min_access_level: 40,
+          min_access_label: "Maintainer",
+          expires_at: null,
+          last_delivery_at: null,
+          webhook_configured: true,
+        },
+      ],
+      env: { default_instance_url: null },
+    } as never);
+    render(<GitLabSubgroupsSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
+    expect(await screen.findByText(/already disconnected/)).toBeTruthy();
+    expect(screen.getByLabelText("Subgroup path")).toHaveValue("innersource");
+    expect(screen.getByRole("button", { name: "Reconnect subgroup" })).toBeTruthy();
+  });
+
+  it("oauth error return reopens setup with the reason", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/settings/admin-channels?gitlab_oauth=error&gitlab_oauth_message=GitLab+authorization+was+denied.",
+    );
+    vi.mocked(factoryApi.listGitLabSubgroupsAdmin).mockResolvedValueOnce({
+      data: [
+        {
+          id: "subgroup-1",
+          instance_url: "https://gitlab.com",
+          group_path: "other",
+          state: "connected",
+          bot_scope: "subgroup",
+          min_access_level: 40,
+          min_access_label: "Maintainer",
+          expires_at: null,
+          last_delivery_at: null,
+          webhook_configured: true,
+        },
+      ],
+      env: { default_instance_url: null },
+    } as never);
+    render(<GitLabSubgroupsSettings />);
+    expect(await screen.findByText(/authorization was denied/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Setup GitLab app" })).toBeTruthy();
+    expect(window.location.search).toBe("");
+  });
+
   it("non-admin sees breadcrumb, no connect controls", async () => {
     vi.mocked(identity.getCurrentIsAdmin).mockReturnValue(false);
     render(<GitLabSubgroupsSettings />);

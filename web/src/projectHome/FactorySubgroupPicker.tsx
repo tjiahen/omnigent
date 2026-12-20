@@ -34,6 +34,7 @@ export function FactorySubgroupPicker({
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [tokenOpen, setTokenOpen] = useState(false);
   const subgroups = useQuery({
     queryKey: [...factoryKeys.channels(projectId), "subgroups"],
     queryFn: () => listProjectGitLabSubgroups(projectId),
@@ -178,6 +179,7 @@ export function FactorySubgroupPicker({
                   setChecked(new Set());
                   setEmptyDetail(null);
                   setToken("");
+                  setTokenOpen(false);
                   setSearch("");
                   listedFor.current = "";
                   listSeq.current += 1;
@@ -195,17 +197,30 @@ export function FactorySubgroupPicker({
               Connected · {selectedSubgroup?.group_path} · {accessLabel}+
             </p>
           )}
-          {selectedSubgroup?.oauth_available && !selectedSubgroup.identity_linked && (
-            <Button
-              size="sm"
-              onClick={() =>
-                void startGitLabIdentityOAuth(projectId, selectedSubgroup.id)
-                  .then((result) => window.location.assign(result.authorize_url))
-                  .catch((error) => setNotice(writeErrorMessage(error)))
-              }
-            >
-              Connect GitLab
-            </Button>
+          {!selectedSubgroup?.identity_linked && (
+            <>
+              <Button
+                onClick={() => {
+                  if (!selectedSubgroup) return;
+                  if (!selectedSubgroup.oauth_available) {
+                    setNotice(
+                      "Ask an admin to setup the GitLab app for this subgroup, or use a maintainer token instead.",
+                    );
+                    return;
+                  }
+                  void startGitLabIdentityOAuth(projectId, selectedSubgroup.id)
+                    .then((result) => window.location.assign(result.authorize_url))
+                    .catch((error) => setNotice(writeErrorMessage(error)));
+                }}
+              >
+                Connect GitLab
+              </Button>
+              {!selectedSubgroup?.oauth_available && (
+                <p className="text-muted-foreground">
+                  No GitLab app is setup for this subgroup yet.
+                </p>
+              )}
+            </>
           )}
           {selectedSubgroup?.identity_linked && (
             <p className="text-muted-foreground">
@@ -216,9 +231,16 @@ export function FactorySubgroupPicker({
               . Your repos load automatically.
             </p>
           )}
-          <details>
-            <summary className="cursor-pointer font-medium">Paste maintainer token instead</summary>
-            <div className="mt-2 flex flex-wrap items-end gap-2">
+          {!tokenOpen ? (
+            <button
+              type="button"
+              className="text-primary self-start text-sm font-medium hover:underline"
+              onClick={() => setTokenOpen(true)}
+            >
+              Use a maintainer token instead
+            </button>
+          ) : (
+            <div className="flex flex-wrap items-end gap-2">
               <label className="flex min-w-64 flex-1 flex-col gap-1">
                 Your {accessLabel} token (checked once, not stored)
                 <Input
@@ -251,16 +273,18 @@ export function FactorySubgroupPicker({
                 Recheck access
               </Button>
             </div>
-          </details>
-          <label className="flex flex-col gap-1">
-            <span className="sr-only">Search repos you maintain</span>
-            <Input
-              aria-label="Search repos you maintain"
-              placeholder="Search repos you maintain"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-          </label>
+          )}
+          {(selectedSubgroup?.identity_linked || tokenOpen) && (
+            <label className="flex flex-col gap-1">
+              <span className="sr-only">Search repos you maintain</span>
+              <Input
+                aria-label="Search repos you maintain"
+                placeholder="Search repos you maintain"
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+            </label>
+          )}
           {list.isPending && <p role="status">Loading your {accessLabel} repos…</p>}
           {list.isError && (
             <p role="alert">

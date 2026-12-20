@@ -1584,6 +1584,22 @@ async def _connect_subgroup_paste(
         "connected_at": int(time.time()),
         "last_delivery_at": (existing or {}).get("last_delivery_at"),
         "generation": (existing or {}).get("generation", 0),
+        # Paste/edit reconnect must not drop the group app users connect
+        # with; it only carries over for the same instance + subgroup.
+        "oauth_client_id": (
+            (existing or {}).get("oauth_client_id")
+            if existing
+            and existing.get("instance_url") == instance_url
+            and str(existing.get("group_path") or "").lower() == group_path.lower()
+            else None
+        ),
+        "oauth_client_secret": (
+            (existing or {}).get("oauth_client_secret")
+            if existing
+            and existing.get("instance_url") == instance_url
+            and str(existing.get("group_path") or "").lower() == group_path.lower()
+            else None
+        ),
     }
     return await _finish_subgroup_connect(
         store,
@@ -2552,26 +2568,49 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "GitLab refused that subgroup; check Owner access, "
                     "or paste a service-account token instead.",
                 )
+            subgroup_id = _subgroup_id(pending["instance_url"], group_id)
+            existing = None
+            with contextlib.suppress(OmnigentError):
+                existing = _subgroup(store, subgroup_id)
             expiry = int(time.time()) + 364 * 86400
             expiry_date = (
                 datetime.datetime.fromtimestamp(expiry, tz=datetime.UTC).date().isoformat()
             )
-            created = await asyncio.to_thread(
-                gitlab_api.create_group_access_token,
-                pending["instance_url"],
-                group_id,
-                user_token,
-                expiry_date,
-                allow_private=allow_private,
-            )
-            bot_token = created.data.get("token") if isinstance(created.data, dict) else None
-            if not created.ok or not bot_token:
-                return back(
-                    "error",
-                    "GitLab refused to create the subgroup bot token (group access "
-                    "tokens may be disabled, or you lack Owner access). "
-                    "Paste a service-account token instead.",
+            # Reconnect reuses a still-valid bot instead of minting an
+            # orphan group access token on every consent.
+            bot_token = (existing or {}).get("service_token")
+            if bot_token:
+                who_existing = await asyncio.to_thread(
+                    gitlab_api.validate_token,
+                    pending["instance_url"],
+                    str(bot_token),
+                    allow_private=allow_private,
                 )
+                if not who_existing.ok:
+                    bot_token = None
+                else:
+                    expiry = int(
+                        (existing or {}).get("service_token_expires_at") or expiry
+                    )
+            if not bot_token:
+                created = await asyncio.to_thread(
+                    gitlab_api.create_group_access_token,
+                    pending["instance_url"],
+                    group_id,
+                    user_token,
+                    expiry_date,
+                    allow_private=allow_private,
+                )
+                bot_token = (
+                    created.data.get("token") if isinstance(created.data, dict) else None
+                )
+                if not created.ok or not bot_token:
+                    return back(
+                        "error",
+                        "GitLab refused to create the subgroup bot token (group access "
+                        "tokens may be disabled, or you lack Owner access). "
+                        "Paste a service-account token instead.",
+                    )
             who = await asyncio.to_thread(
                 gitlab_api.validate_token,
                 pending["instance_url"],
@@ -2585,10 +2624,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "GitLab created a bot token but it did not validate; "
                     "paste a service-account token instead.",
                 )
-            subgroup_id = _subgroup_id(pending["instance_url"], group_id)
-            existing = None
-            with contextlib.suppress(OmnigentError):
-                existing = _subgroup(store, subgroup_id)
             payload = {
                 "v": 1,
                 "instance_url": pending["instance_url"],
@@ -2606,18 +2641,25 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "connected_at": int(time.time()),
                 "last_delivery_at": (existing or {}).get("last_delivery_at"),
                 "generation": (existing or {}).get("generation", 0),
-                "oauth_client_id": pending.get("oauth_client_id"),
-                "oauth_client_secret": pending.get("oauth_client_secret"),
+                "oauth_client_id": pending.get("oauth_client_id")
+                or (existing or {}).get("oauth_client_id"),
+                "oauth_client_secret": pending.get("oauth_client_secret")
+                or (existing or {}).get("oauth_client_secret"),
             }
-            result = await _finish_subgroup_connect(
-                store,
-                subgroup_id=subgroup_id,
-                payload=payload,
-                token=user_token,
-                bearer=True,
-                base_url=home,
-                existing=existing,
-            )
+            try:
+                result = await _finish_subgroup_connect(
+                    store,
+                    subgroup_id=subgroup_id,
+                    payload=payload,
+                    token=user_token,
+                    bearer=True,
+                    base_url=home,
+                    existing=existing,
+                )
+            except OmnigentError as failure:
+                # Webhook partial failure on a connected subgroup: back to
+                # Admin Channels with the reason, never a bare 500.
+                return back("error", str(failure))
         finally:
             user_token = None  # owner/identity token never logged; proof seals its own
         if result.get("state") == "connected":
@@ -2755,8 +2797,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         _require_admin(request, gate.auth_provider)
         store = beta(request)
         payload = _subgroup(store, subgroup_id)
+        webhook_removed = True
         if payload.get("webhook_id") and payload.get("service_token"):
-            await asyncio.to_thread(
+            removed = await asyncio.to_thread(
                 gitlab_api.delete_group_webhook,
                 payload["instance_url"],
                 payload["group_id"],
@@ -2764,6 +2807,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 payload["service_token"],
                 allow_private=bool(payload.get("allow_private_instance")),
             )
+            webhook_removed = removed.ok or removed.status == 404
         payload = {
             **payload,
             "state": channel_state.subgroup_transition(
@@ -2771,7 +2815,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ).value,
             "service_token": None,
             "generation": int(payload.get("generation", 0)) + 1,
-            "detail": "Disconnected by admin; selected repo channels are disabled.",
+            "detail": (
+                "Disconnected by admin; selected repo channels are disabled."
+                if webhook_removed
+                else "Disconnected here, but GitLab would not remove the group "
+                "webhook; remove it in GitLab group Settings → Webhooks."
+            ),
         }
         await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
         return _subgroup_json(subgroup_id, payload, admin=True)

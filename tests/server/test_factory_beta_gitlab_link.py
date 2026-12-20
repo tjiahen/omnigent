@@ -1593,6 +1593,7 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
     seen: list[tuple[str, str, str | None]] = []
+    fail_hooks = {"on": False}
 
     def handler(request: Any) -> Any:
         path = request.url.path
@@ -1612,7 +1613,7 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
                 },
             )
         if path == "/api/v4/groups/innersource":
-            assert auth == "Bearer oauth-proof-secret"
+            assert token == "group-bot-secret" or auth == "Bearer oauth-proof-secret"
             return httpx.Response(200, json={"id": 7, "full_path": "innersource"})
         if path == "/api/v4/groups/7/access_tokens":
             assert auth == "Bearer oauth-proof-secret"
@@ -1625,7 +1626,9 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
             assert token == "group-bot-secret"
             return httpx.Response(200, json={"username": "factory-bot"})
         if path == "/api/v4/groups/7/hooks":
-            assert auth == "Bearer oauth-proof-secret"
+            if fail_hooks["on"]:
+                return httpx.Response(403, json={"message": "403 Forbidden"})
+            assert token == "group-bot-secret" or auth == "Bearer oauth-proof-secret"
             if request.method == "GET":
                 return httpx.Response(200, json=[])
             payload = json.loads(request.content)
@@ -1713,3 +1716,78 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
         ).items
         == []
     )
+
+
+    # QA: consent cancel returns to Admin Channels with a reason.
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    cancelled = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"error": "access_denied", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert cancelled.status_code == 302
+    assert "/settings/admin-channels" in cancelled.headers["location"]
+    assert "denied" in cancelled.headers["location"]
+
+    # QA: duplicate reconnect reuses the bot, mints no orphan token.
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "owner-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert "gitlab_oauth=ok" in done.headers["location"]
+    assert [item for item in seen if item[1] == "/api/v4/groups/7/access_tokens"].__len__() == 1
+
+    # QA: webhook partial failure on a connected subgroup redirects with
+    # the reason and leaves it connected, never a bare 500.
+    fail_hooks["on"] = True
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "owner-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    fail_hooks["on"] = False
+    assert done.status_code == 302 and "gitlab_oauth=error" in done.headers["location"]
+    subgroups = (await client.get("/v1/gitlab/subgroups")).json()["data"]
+    assert subgroups[0]["state"] == "connected"
+
+    # QA: paste reconnect keeps the group OAuth app for identity connect.
+    pasted = await client.post(
+        "/v1/gitlab/subgroups",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "token": "group-bot-secret",
+        },
+    )
+    assert pasted.status_code == 200, pasted.text
+    assert pasted.json()["oauth_app_source"] == "group"

@@ -228,6 +228,10 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByText(/Connected · innersource/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect GitLab" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect a single repo →" })).toBeTruthy();
+    // Maintainer token is a hidden fallback link, not the primary ask.
+    expect(screen.queryByLabelText("Developer token for subgroup repos")).not.toBeTruthy();
+    expect(screen.queryByLabelText("Search repos you maintain")).not.toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Use a maintainer token instead" }));
     fireEvent.change(screen.getByLabelText("Developer token for subgroup repos"), {
       target: { value: "maintainer-secret" },
     });

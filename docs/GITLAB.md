@@ -226,8 +226,10 @@ Admin setup and factory selection are separate:
 
 1. Register a GitLab OAuth application (group-owned, or the env app
    above) with redirect URI `<public-url>/v1/gitlab/oauth/callback`.
-   Admin subgroup consent uses scope `api`; factory-user identity
-   linking uses only `read_api read_user`.
+   Select scopes `api`, `read_api` and `read_user`: admin subgroup
+   consent uses `api`; factory-user identity linking uses only
+   `read_api read_user`. The env app applies only to its pinned
+   instance; other instances need a group-owned app.
 2. Omnigent admin opens **Settings → Admin → Channels**, enters the
    subgroup, and clicks **Setup GitLab app** (paste a
    group-owned app client id/secret, or use the env app). Owner consent
@@ -248,7 +250,8 @@ Admin setup and factory selection are separate:
 
 Non-admins cannot connect subgroups; Channels shows a copyable admin
 request. Expired subgroup tokens and missing group webhooks show
-`needs_repair` and block selection until an admin reconnects. Use
+`needs_repair` and block selection until an admin reconnects
+(**Reconnect** on the subgroup card; a still-valid bot is reused). Use
 **Recheck access** in the picker after access changes: repos below
 the subgroup floor are disabled and their deliveries ignored.
 
