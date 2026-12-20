@@ -2,8 +2,11 @@
 
 Each link is a ``gitlab_binding`` document under the project, keyed by its own
 id, that names one GitLab project on one instance. Each GitLab project is
-claimed once per workspace by a ``gitlab_project`` document written and
-deleted in the same transaction as its link, mirroring Slack channel links.
+claimed once per workspace by a ``gitlab_project`` document, mirroring Slack
+channel links. Unlinking disables the binding, clears its service token,
+removes its per-repo webhook (never a subgroup group webhook) and releases
+the claim in one transaction, keeping the binding, stream and audit history;
+relinking reactivates the same binding and reclaims the repo.
 Project readers see sanitized link metadata. Only the owner can change links,
 read their audit, or see the webhook secret, because linked projects reach
 agents using the owner's authority. Inbound is a webhook verified by its
@@ -109,6 +112,18 @@ class GitLabCreateBotBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     maintainer_token: str = Field(min_length=1, max_length=512)
     expires_at: int | None = None
+
+
+class GitLabChannelRepairBody(BaseModel):
+    """Optional one-time maintainer token for repo-ingress repair.
+
+    Used once to recreate the Developer bot + webhook, then discarded;
+    never stored. Subgroup-ingress repair refuses it: the subgroup bot
+    is admin-managed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    maintainer_token: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class GitLabOAuthAppBody(BaseModel):
@@ -398,6 +413,9 @@ def _link_json(binding_id: str, payload: dict[str, Any], *, owner: bool) -> dict
             },
             policy={**DEFAULT_POLICY, **(payload.get("policy") or {})},
             cel_filter=payload.get("cel_filter"),
+            unlinked_at=payload.get("unlinked_at"),
+            webhook_removed=payload.get("webhook_removed"),
+            webhook_removal_reason=payload.get("webhook_removal_reason"),
             webhook_path=(f"/v1/projects/{{project_id}}/gitlab/webhooks/{binding_id}"),
             triggers=["issue", "merge_request", "pipeline"],
         )
@@ -410,6 +428,15 @@ def _with_subgroup_bot(
     """Overlay the one subgroup bot; repo bindings never copy its token."""
     if payload.get("ingress") != "subgroup" or not payload.get("subgroup_id"):
         return payload
+    if payload.get("state") == "disabled" or payload.get("token_state") == "removed":
+        # Unlinked: the shared subgroup bot must not resurrect this binding.
+        return {
+            **payload,
+            "bot_scope": "subgroup",
+            "service_token": None,
+            "service_token_expires_at": None,
+            "token_state": "removed",
+        }
     try:
         subgroup = _subgroup(store, str(payload["subgroup_id"]))
     except OmnigentError:
@@ -512,12 +539,20 @@ def _claim_link(
     actor: str | None,
     factory: FactoryRuntime,
 ) -> dict[str, Any]:
-    """Link and claim the GitLab project; an existing link to it is returned."""
+    """Link and claim the GitLab project; an existing live link is returned.
+
+    A disabled (unlinked) binding for the same repo is reactivated in
+    place — same id, so its stream/audit history carries over — with a
+    fresh secret and no service token, reclaiming the released claim.
+    """
     key = claim_key(instance_url, body.gitlab_project_id)
     existing = _link_for(store, project_id, key)
-    if existing is not None:
+    if existing is not None and existing.get("state") != "disabled":
         return existing
-    binding_id = uuid.uuid4().hex
+    previous: dict[str, Any] = {}
+    if existing is not None:
+        previous = _raw_binding(store, project_id, existing["id"])
+    binding_id = existing["id"] if existing is not None else uuid.uuid4().hex
     secret = gitlab_forwarding.new_signing_secret()
     payload = {
         "v": 1,
@@ -525,17 +560,25 @@ def _claim_link(
         "instance_url": instance_url,
         "allow_private_instance": body.allow_private_instance,
         "gitlab_project_id": body.gitlab_project_id,
-        "project_path": (body.project_path or "").strip() or None,
-        "bot_username": (body.bot_username or "").strip() or None,
+        "project_path": (body.project_path or "").strip() or previous.get("project_path"),
+        "bot_username": (body.bot_username or "").strip() or previous.get("bot_username"),
         "secret": secret,
         "state": "starting",
         "ingress": "repo",
+        "subgroup_id": None,
+        "subgroup_path": None,
         "repo_state": "selected_observe",
-        "policy": dict(DEFAULT_POLICY),
-        "cel_filter": None,
+        "service_token": None,
+        "service_token_expires_at": None,
+        "token_state": None,
+        "policy": {**DEFAULT_POLICY, **(previous.get("policy") or {})},
+        "cel_filter": previous.get("cel_filter"),
         "linked_by": actor,
         "linked_at": int(time.time()),
-        "last_delivery_at": None,
+        "last_delivery_at": previous.get("last_delivery_at"),
+        "unlinked_at": None,
+        "webhook_removed": None,
+        "webhook_removal_reason": None,
     }
     try:
         claimed = store.put_with_claim(
@@ -543,7 +586,7 @@ def _claim_link(
         )
     except BetaClaimTakenError as error:
         existing = _link_for(store, project_id, key)
-        if existing is not None:
+        if existing is not None and existing.get("state") != "disabled":
             return existing
         message, details = _claim_conflict_message(factory, error.holder_project_id, actor)
         raise OmnigentError(message, code=ErrorCode.CONFLICT, details=details) from None
@@ -564,14 +607,21 @@ def _claim_link(
     return result
 
 
-def _binding(
+def _raw_binding(
     store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
 ) -> dict[str, Any]:
+    """The stored binding payload, without the subgroup bot overlay."""
     key = parse_id(binding_id)
     doc = store.get_doc(project_id, BINDING_KIND, key) if key else None
     if doc is None or doc.payload.get("v") != 1:
         raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
-    return _with_subgroup_bot(store, doc.payload)
+    return doc.payload
+
+
+def _binding(
+    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
+) -> dict[str, Any]:
+    return _with_subgroup_bot(store, _raw_binding(store, project_id, binding_id))
 
 
 def _require_repo_bot(binding: dict[str, Any]) -> None:
@@ -592,6 +642,37 @@ def _update(
         project_id, BINDING_KIND, binding_id, metadata, claim_kind=CLAIM_KIND
     ):
         raise OmnigentError("The GitLab link changed; retry", code=ErrorCode.CONFLICT)
+    return _binding(store, project_id, binding_id)
+
+
+def _reclaim_update(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    binding_id: str,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Update a binding and (re)claim its repo in one write.
+
+    Unlink releases the claim while keeping the binding, so reactivating
+    or switching ingress must reclaim it; a claim another project took
+    in the meantime conflicts instead of silently stealing it back.
+    """
+    raw = _raw_binding(store, project_id, binding_id)
+    try:
+        claimed = store.put_with_claim(
+            project_id,
+            BINDING_KIND,
+            binding_id,
+            {**raw, **metadata},
+            claim_kind=CLAIM_KIND,
+        )
+    except BetaClaimTakenError:
+        raise OmnigentError(
+            "That repo is already claimed by another Factory project",
+            code=ErrorCode.CONFLICT,
+        ) from None
+    if claimed is None:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     return _binding(store, project_id, binding_id)
 
 
@@ -957,6 +1038,126 @@ def _receiver_url(base_url: str, project_id: str, binding_id: str) -> str:
     return f"{base_url.rstrip('/')}/v1/projects/{project_id}/gitlab/webhooks/{binding_id}"
 
 
+async def _remove_repo_webhook(binding: dict[str, Any], url: str) -> tuple[bool | None, str]:
+    """Delete per-repo hooks pointing at *url*, using the bot token.
+
+    Returns ``(webhook_removed, reason)``. ``None`` means not applicable:
+    subgroup ingress has no per-repo hook and its group webhook must
+    never be deleted for one repo. The bot is Developer, so GitLab may
+    refuse hook management (403); that is a reported failure, and the
+    caller still disables locally so deliveries are ignored.
+    """
+    if binding.get("ingress") == "subgroup":
+        return None, "subgroup_ingress_group_webhook_kept"
+    if not binding.get("service_token"):
+        return False, "no_bot_token"
+    hook_ids: list[int] = []
+    for page in range(1, 21):
+        listed = await asyncio.to_thread(gitlab_api.list_webhooks, binding, page=page)
+        if not listed.ok or not isinstance(listed.data, list):
+            return False, f"gitlab_list_failed_{listed.status or 'unreachable'}"
+        hook_ids.extend(
+            int(hook["id"])
+            for hook in listed.data
+            if isinstance(hook, dict) and hook.get("url") == url and hook.get("id")
+        )
+        if len(listed.data) < 100:
+            break
+    if not hook_ids:
+        return True, "no_matching_webhook"
+    for hook_id in hook_ids:
+        removed = await asyncio.to_thread(gitlab_api.delete_project_webhook, binding, hook_id)
+        if not removed.ok and removed.status != 404:
+            return False, f"gitlab_delete_failed_{removed.status or 'unreachable'}"
+    return True, "removed"
+
+
+def _unlink_response(binding_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    removed = payload.get("webhook_removed")
+    reason = payload.get("webhook_removal_reason")
+    if removed is True:
+        detail = "Channel disabled and its GitLab webhook removed. History is kept."
+    elif removed is None:
+        detail = (
+            "Channel disabled. The subgroup group webhook is kept for the "
+            "other selected repos; deliveries for this repo are ignored."
+        )
+    else:
+        detail = (
+            "Channel disabled here and deliveries are ignored, but GitLab "
+            "would not remove the per-repo webhook; remove it in GitLab "
+            "repo Settings → Webhooks."
+        )
+    return {
+        "object": "project.gitlab_link",
+        "id": binding_id,
+        "deleted": False,
+        "disabled": True,
+        "state": "disabled",
+        "token_state": "removed",
+        "claim_released": True,
+        "webhook_removed": removed,
+        "webhook_removal_reason": reason,
+        "detail": detail,
+    }
+
+
+async def _unlink_link(
+    store: SqlAlchemyBetaFactoryStore,
+    *,
+    project_id: str,
+    binding_id: str,
+    base_url: str,
+    actor: str | None,
+) -> dict[str, Any]:
+    """Disable a link, remove its per-repo webhook, release its claim.
+
+    The binding document, its stream and audit history are kept; the
+    service token is cleared and deliveries for the disabled binding
+    are ignored by both receivers and the drain. Webhook removal is
+    attempted first (while the bot token still exists) but a failure
+    never blocks the local disable. Idempotent: unlinking an already
+    disabled binding returns the stored outcome without re-auditing.
+    """
+    raw = _raw_binding(store, project_id, binding_id)
+    if raw.get("state") == "disabled":
+        return _unlink_response(binding_id, raw)
+    url = _receiver_url(base_url, project_id, binding_id)
+    webhook_removed, reason = await _remove_repo_webhook(raw, url)
+    metadata = {
+        "state": "disabled",
+        "repo_state": channel_state.RepoState.DISABLED.value,
+        "token_state": "removed",
+        "service_token": None,
+        "service_token_expires_at": None,
+        "unlinked_at": int(time.time()),
+        "unlinked_by": actor,
+        "webhook_removed": webhook_removed,
+        "webhook_removal_reason": reason,
+    }
+    payload = await asyncio.to_thread(
+        store.release_claim_and_update_metadata,
+        project_id,
+        BINDING_KIND,
+        binding_id,
+        metadata,
+        claim_kind=CLAIM_KIND,
+    )
+    if payload is None:
+        raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
+    record(
+        store,
+        project_id,
+        "unlinked",
+        actor=actor,
+        binding_id=binding_id,
+        webhook_removed=webhook_removed,
+        claim_released=True,
+        reason=reason,
+    )
+    return _unlink_response(binding_id, payload)
+
+
 def _recent_delivery_failures(
     store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str
 ) -> int:
@@ -1157,13 +1358,28 @@ async def _repair_channel(
     binding: dict[str, Any],
     base_url: str,
     actor: str | None,
+    maintainer_token: str | None = None,
 ) -> dict[str, Any]:
     """Fix what is deterministically fixable; report every step.
 
-    Webhook missing/wrong triggers are recreated/fixed with the bot token.
-    A missing/invalid/expired bot needs human consent (OAuth reconnect or
-    paste), so that step reports the action instead of pretending.
+    With a one-time maintainer token (repo ingress only), a dead bot or
+    missing webhook is repaired by recreating the Developer bot +
+    webhook through the create-bot flow; the token is discarded, never
+    stored. Without one, the bot token fixes the webhook when GitLab
+    allows it, and a dead bot or refused webhook fix reports
+    ``paste_maintainer_token`` instead of pretending. Subgroup ingress
+    never takes a maintainer token: its one bot is admin-managed, and
+    the route gates subgroup repair to Omnigent admins.
     """
+    if binding.get("state") == "disabled":
+        raise _invalid("This channel is unlinked and disabled; link it again to repair it")
+    subgroup_bot = binding.get("ingress") == "subgroup"
+    if subgroup_bot and maintainer_token:
+        raise _invalid(
+            "A maintainer token cannot repair the subgroup bot; "
+            "ask an Omnigent admin to reconnect the subgroup in "
+            "Settings → Admin → Channels"
+        )
     health = await _channel_health(
         store, project_id=project_id, binding_id=binding_id, binding=binding, base_url=base_url
     )
@@ -1171,9 +1387,92 @@ async def _repair_channel(
     steps: list[dict[str, Any]] = []
     url = health["webhook_url"]
     secret = binding.get("secret") or ""
+    bot_healthy = by_name["bot_token"]["ok"] is True
+    webhook_healthy = by_name["webhook"]["ok"] is True
 
-    if by_name["bot_token"]["ok"] is not True:
-        subgroup_bot = binding.get("ingress") == "subgroup"
+    if maintainer_token and not (bot_healthy and webhook_healthy):
+        try:
+            created = await _create_bot_with_user_token(
+                store,
+                project_id=project_id,
+                binding_id=binding_id,
+                binding=binding,
+                user_token=maintainer_token,
+                bearer=False,
+                expires_at=None,
+                base_url=base_url,
+                actor=actor,
+                source="maintainer",
+            )
+        except OmnigentError as failure:
+            steps.append(
+                {
+                    "name": "bot_token",
+                    "ok": False,
+                    "action": "paste_maintainer_token",
+                    "detail": f"{failure} The maintainer token was not stored.",
+                }
+            )
+        else:
+            steps.append(
+                {
+                    "name": "bot_token",
+                    "ok": True,
+                    "action": "bot_recreated",
+                    "detail": (
+                        "Developer bot recreated with the one-time maintainer "
+                        "token, which was discarded and not stored."
+                    ),
+                }
+            )
+            webhook_by = created.get("webhook_created_by")
+            if webhook_by == "existing" and by_name["webhook"]["ok"] is False:
+                # Hook exists but triggers are wrong; create-bot leaves it
+                # alone, so fix it with the maintainer token while we have it.
+                hook_id = health["webhook_id"]
+                result = await asyncio.to_thread(
+                    gitlab_api.update_webhook,
+                    {**binding, "service_token": maintainer_token},
+                    int(hook_id),
+                    url,
+                    secret,
+                )
+                steps.append(
+                    {
+                        "name": "webhook",
+                        "ok": result.ok,
+                        "action": "webhook_updated" if result.ok else "paste_maintainer_token",
+                        "detail": (
+                            "Webhook triggers fixed in GitLab."
+                            if result.ok
+                            else "GitLab refused the webhook fix; paste a "
+                            "maintainer token for this repo and retry."
+                        ),
+                    }
+                )
+            else:
+                steps.append(
+                    {
+                        "name": "webhook",
+                        "ok": webhook_by != "failed",
+                        "action": (
+                            "none"
+                            if webhook_by == "existing"
+                            else "webhook_created"
+                            if webhook_by in ("bot", "maintainer")
+                            else "paste_maintainer_token"
+                        ),
+                        "detail": (
+                            "Webhook already existed in GitLab."
+                            if webhook_by == "existing"
+                            else f"Webhook created in GitLab with the {webhook_by} token."
+                            if webhook_by in ("bot", "maintainer")
+                            else "GitLab refused webhook creation; paste a "
+                            "maintainer token for this repo and retry."
+                        ),
+                    }
+                )
+    elif by_name["bot_token"]["ok"] is not True:
         steps.append(
             {
                 "name": "bot_token",
@@ -1181,17 +1480,21 @@ async def _repair_channel(
                 "action": (
                     "ask_admin_reconnect_subgroup"
                     if subgroup_bot
-                    else "reconnect_oauth"
-                    if health["oauth_available"]
-                    else "paste_token"
+                    else "retry_check"
+                    if by_name["bot_token"]["ok"] is None
+                    else "paste_maintainer_token"
                 ),
                 "detail": by_name["bot_token"]["detail"]
                 + (
                     " Ask an admin to reconnect the subgroup; its one bot is shared."
                     if subgroup_bot
-                    else " Use Connect with GitLab to mint a fresh bot."
-                    if health["oauth_available"]
-                    else " Paste a maintainer or bot token to fix it."
+                    else " Paste a maintainer token once to recreate the "
+                    "Developer bot + webhook; it is used once and not stored."
+                    + (
+                        " Connect with GitLab also mints a fresh bot."
+                        if health["oauth_available"]
+                        else ""
+                    )
                 ),
             }
         )
@@ -1217,13 +1520,15 @@ async def _repair_channel(
             {
                 "name": "webhook",
                 "ok": result.ok,
-                "action": action if result.ok else "webhook_failed",
+                "action": action if result.ok else "paste_maintainer_token",
                 "detail": (
                     "Webhook triggers fixed in GitLab."
                     if result.ok and hook_id
                     else "Webhook created in GitLab with signing token."
                     if result.ok
-                    else "GitLab refused the webhook fix; check bot Maintainer access."
+                    else "GitLab refused the webhook fix with the Developer "
+                    "bot token; paste a maintainer token once to recreate "
+                    "the bot + webhook. It is used once and not stored."
                 ),
             }
         )
@@ -1854,22 +2159,21 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def unlink_gitlab_project(
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
-        """Remove a link, freeing its GitLab project for another project."""
+        """Unlink: remove the per-repo webhook, disable, release the claim.
+
+        The binding, stream and audit history are kept (``deleted`` is
+        false); subgroup ingress keeps the group webhook. Idempotent.
+        """
         key = parse_id(binding_id)
         if key is None:
             raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
-        store = beta(request)
-        removed = await asyncio.to_thread(
-            store.delete_with_claim,
-            caller.project.id,
-            BINDING_KIND,
-            key,
-            claim_kind=CLAIM_KIND,
+        return await _unlink_link(
+            beta(request),
+            project_id=caller.project.id,
+            binding_id=key,
+            base_url=str(request.base_url),
+            actor=caller.user_id,
         )
-        if removed is None:
-            raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
-        record(store, caller.project.id, "unlinked", actor=caller.user_id, binding_id=key)
-        return {"object": "project.gitlab_link", "id": key, "deleted": True}
 
     @router.post(base + "/links/{binding_id}/repair")
     async def repair_gitlab_link(
@@ -2129,11 +2433,28 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.post(base + "/links/{binding_id}/channel-health/repair")
     async def gitlab_channel_repair(
-        request: Request, binding_id: str, caller: BetaCaller = owner
+        request: Request,
+        binding_id: str,
+        body: GitLabChannelRepairBody | None = None,
+        caller: BetaCaller = owner,
     ) -> dict[str, Any]:
-        """Idempotent repair: fix the webhook; report bot consent actions."""
+        """Idempotent repair: fix the webhook; report bot consent actions.
+
+        Repo ingress: the owner repairs, optionally with a one-time
+        maintainer token to recreate the Developer bot + webhook.
+        Subgroup ingress: only an Omnigent admin may repair, and no
+        maintainer token is accepted for the shared subgroup bot.
+        """
         store = beta(request)
         binding = _binding(store, caller.project.id, binding_id)
+        if binding.get("ingress") == "subgroup" and (
+            request_from_agent(request) or not _is_admin(request, caller.user_id)
+        ):
+            raise OmnigentError(
+                "Only an Omnigent admin can repair a subgroup channel. "
+                "Ask an admin to repair it in Settings → Admin → Channels.",
+                code=ErrorCode.FORBIDDEN,
+            )
         return await _repair_channel(
             store,
             project_id=caller.project.id,
@@ -2141,6 +2462,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             binding=binding,
             base_url=str(request.base_url),
             actor=caller.user_id,
+            maintainer_token=body.maintainer_token if body else None,
         )
 
     @router.get(base + "/oauth-app")
@@ -2589,9 +2911,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 if not who_existing.ok:
                     bot_token = None
                 else:
-                    expiry = int(
-                        (existing or {}).get("service_token_expires_at") or expiry
-                    )
+                    expiry = int((existing or {}).get("service_token_expires_at") or expiry)
             if not bot_token:
                 created = await asyncio.to_thread(
                     gitlab_api.create_group_access_token,
@@ -2601,9 +2921,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     expiry_date,
                     allow_private=allow_private,
                 )
-                bot_token = (
-                    created.data.get("token") if isinstance(created.data, dict) else None
-                )
+                bot_token = created.data.get("token") if isinstance(created.data, dict) else None
                 if not created.ok or not bot_token:
                     return back(
                         "error",
@@ -2963,7 +3281,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             for item in list_links(
                 store, caller.project.id, limit=LINK_LOOKUP_LIMIT, owner=True
             ).items
-            if item.get("subgroup_id") == subgroup_id
+            if item.get("subgroup_id") == subgroup_id and item.get("state") != "disabled"
         }
         return {
             "object": "list",
@@ -3016,14 +3334,19 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 )
             existing = _link_for(store, caller.project.id, key)
             if existing is not None and existing.get("ingress") == "subgroup":
-                if existing.get("subgroup_id") != subgroup_id:
+                if (
+                    existing.get("subgroup_id") != subgroup_id
+                    and existing.get("state") != "disabled"
+                ):
                     raise OmnigentError(
                         "That repo already uses another subgroup ingress; unlink it first",
                         code=ErrorCode.CONFLICT,
                     )
-            elif existing is not None and not _binding(
-                store, caller.project.id, existing["id"]
-            ).get("service_token"):
+            elif (
+                existing is not None
+                and existing.get("state") != "disabled"
+                and not _binding(store, caller.project.id, existing["id"]).get("service_token")
+            ):
                 raise OmnigentError(
                     "That repo has a per-repo channel without a bot token, so its "
                     "webhook cannot be disabled safely. Unlink it first, then select it.",
@@ -3034,20 +3357,21 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             repo = by_id[gitlab_project_id]
             key = claim_key(subgroup["instance_url"], gitlab_project_id)
             existing = _link_for(store, caller.project.id, key)
-            if existing is not None and existing.get("ingress") == "subgroup":
-                if existing.get("subgroup_id") != subgroup_id:
-                    raise OmnigentError(
-                        "That repo already uses another subgroup ingress; unlink it first",
-                        code=ErrorCode.CONFLICT,
-                    )
+            if (
+                existing is not None
+                and existing.get("ingress") == "subgroup"
+                and existing.get("subgroup_id") == subgroup_id
+            ):
                 binding = _binding(store, caller.project.id, existing["id"])
-                if binding.get(
-                    "repo_state"
-                ) == channel_state.RepoState.DISABLED.value or binding.get(
-                    "subgroup_generation", 0
-                ) != subgroup.get("generation", 0):
+                if (
+                    binding.get("state") == "disabled"
+                    or binding.get("repo_state") == channel_state.RepoState.DISABLED.value
+                    or binding.get("subgroup_generation", 0) != subgroup.get("generation", 0)
+                ):
+                    # Reclaim: unlink released the claim, recheck kept it;
+                    # put_with_claim handles both and conflicts if taken.
                     payload = await asyncio.to_thread(
-                        _update,
+                        _reclaim_update,
                         store,
                         caller.project.id,
                         existing["id"],
@@ -3055,9 +3379,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
                             "subgroup_generation": subgroup.get("generation", 0),
                             "state": "starting",
+                            "service_token": None,
+                            "service_token_expires_at": None,
                             "token_state": "ok",
                             "maintainer_verified_by": caller.user_id,
                             "selected_access_level": repo["access_level"],
+                            "unlinked_at": None,
+                            "webhook_removed": None,
+                            "webhook_removal_reason": None,
                         },
                     )
                     created.append(_link_json(existing["id"], payload, owner=True))
@@ -3067,6 +3396,35 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if existing is not None:
                 # One repo, one ingress: disable A webhook before C materializes.
                 binding = _binding(store, caller.project.id, existing["id"])
+                if binding.get("state") == "disabled":
+                    # Already unlinked: webhook removal was attempted then
+                    # and deliveries are ignored, so switch and reclaim.
+                    payload = await asyncio.to_thread(
+                        _reclaim_update,
+                        store,
+                        caller.project.id,
+                        existing["id"],
+                        {
+                            "ingress": "subgroup",
+                            "subgroup_id": subgroup_id,
+                            "subgroup_path": subgroup.get("group_path"),
+                            "subgroup_generation": subgroup.get("generation", 0),
+                            "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
+                            "bot_scope": "subgroup",
+                            "service_token": None,
+                            "service_token_expires_at": None,
+                            "bot_username": subgroup.get("bot_username"),
+                            "token_state": "ok",
+                            "state": "starting",
+                            "maintainer_verified_by": caller.user_id,
+                            "selected_access_level": repo["access_level"],
+                            "unlinked_at": None,
+                            "webhook_removed": None,
+                            "webhook_removal_reason": None,
+                        },
+                    )
+                    created.append(_link_json(existing["id"], payload, owner=True))
+                    continue
                 if not binding.get("service_token"):
                     raise OmnigentError(
                         "That repo has a per-repo channel without a bot token, so its "
@@ -3241,7 +3599,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 return {"status": "ignored_unselected"}
             if binding.get("ingress") != "subgroup" or binding.get("subgroup_id") != subgroup_id:
                 return {"status": "ignored_ingress_conflict"}
-            if binding.get("repo_state") == channel_state.RepoState.DISABLED.value:
+            if (
+                binding.get("state") == "disabled"
+                or binding.get("repo_state") == channel_state.RepoState.DISABLED.value
+            ):
                 return {"status": "ignored_disabled"}
             if binding.get("subgroup_generation", 0) != subgroup.get("generation", 0):
                 return {"status": "ignored_disabled"}
@@ -3305,6 +3666,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "reason",
                         "ticket_id",
                         "created",
+                        "webhook_removed",
+                        "claim_released",
                     )
                     if key in event.payload
                 },
@@ -3348,6 +3711,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     reason="bad secret",
                 )
                 raise OmnigentError("The delivery could not be verified", code=ErrorCode.FORBIDDEN)
+            if binding.get("state") == "disabled":
+                # Unlinked: a webhook GitLab would not remove still delivers
+                # here; ignore it and never flip the binding back to active.
+                return {"status": "ignored_disabled"}
             try:
                 payload = json.loads(body or b"{}")
             except ValueError:

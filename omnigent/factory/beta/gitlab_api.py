@@ -509,11 +509,11 @@ def create_project_access_token(
     )
 
 
-def list_webhooks(binding: dict[str, Any], *, bearer: bool = False) -> ApiResult:
+def list_webhooks(binding: dict[str, Any], *, bearer: bool = False, page: int = 1) -> ApiResult:
     return _call(
         "GET",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
-        "/hooks?per_page=100",
+        f"/hooks?per_page=100&page={page}",
         binding["service_token"],
         bearer=bearer,
         allow_private=binding_allows_private(binding),

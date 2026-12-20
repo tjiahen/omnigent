@@ -673,7 +673,7 @@ export interface GitLabLink {
   instance_url: string;
   gitlab_project_id: number;
   project_path: string | null;
-  state: "starting" | "active" | "needs_repair";
+  state: "starting" | "active" | "needs_repair" | "disabled";
   ingress?: "repo" | "subgroup";
   subgroup_id?: string | null;
   subgroup_path?: string | null;
@@ -1213,24 +1213,33 @@ export function checkGitLabChannelHealth(
   );
 }
 
-/** Idempotent channel repair; steps report what was fixed or needs consent. */
+/**
+ * Idempotent channel repair; steps report what was fixed or needs consent.
+ * A maintainer token, when given, is used once to recreate the bot + webhook
+ * and is not stored; without one, repair uses the current bot.
+ */
 export function repairGitLabChannel(
   projectId: string,
   linkId: string,
+  maintainerToken?: string,
 ): Promise<GitLabChannelHealth> {
   return send(
     projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health/repair`),
     "POST",
-    {},
+    maintainerToken ? { maintainer_token: maintainerToken } : {},
     true,
   );
 }
 
-/** Unlink a GitLab project from a Factory project (owner only). */
+/**
+ * Unlink a GitLab project from a Factory project (owner only): the webhook is
+ * removed and the channel disabled, keeping its stream/audit history. Older
+ * servers delete the link outright and omit `webhook_removed`.
+ */
 export function unlinkGitLabProject(
   projectId: string,
   linkId: string,
-): Promise<{ id: string; deleted: boolean }> {
+): Promise<{ id: string; deleted?: boolean; disabled?: boolean; webhook_removed?: boolean }> {
   return request(projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}`), {
     method: "DELETE",
   });
@@ -1458,18 +1467,6 @@ export function putChannelIntake(
     projectPath(projectId, "/factory/channels/intake"),
     "PUT",
     { yaml, confirm_multi_live: confirmMultiLive },
-    true,
-  );
-}
-
-export function rollbackChannelIntake(
-  projectId: string,
-  confirmMultiLive = false,
-): Promise<ChannelIntake> {
-  return send(
-    projectPath(projectId, "/factory/channels/intake/rollback"),
-    "POST",
-    { confirm_multi_live: confirmMultiLive },
     true,
   );
 }

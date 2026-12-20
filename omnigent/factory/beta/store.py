@@ -1512,6 +1512,55 @@ class SqlAlchemyBetaFactoryStore:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
 
+    def release_claim_and_update_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+    ) -> dict[str, Any] | None:
+        """Update a holder and release its claim in one transaction, keeping it.
+
+        The holder document (and anything keyed by it, such as streams and
+        audit) survives; only the workspace-wide claim it names is deleted,
+        and only while that claim still names this document, so a claim
+        another holder has since taken is never released. Repeating the
+        call is a no-op for the claim. The payload keeps naming the
+        released claim, so writing the holder again with
+        :meth:`put_with_claim` reclaims it or conflicts with its new holder.
+
+        :returns: The updated payload, or ``None`` when there was no such
+            document or the gate is closed.
+        """
+        project = _project(project_id)
+        pair = _pair(kind, project, claim_kind)
+        if pair.key_field in metadata or "v" in metadata:
+            raise BetaStoreError("Claim metadata cannot change its key or version")
+        raw_key = _key(pair.holder, key)
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, pair.holder)
+        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+
+        def write(session: Session) -> dict[str, Any] | None:
+            current = _locked_payload(session, pk)
+            if current is None or current.get("v") != 1:
+                return None
+            self._release(
+                session, workspace, (project, key), pair, current.get(pair.key_field), now
+            )
+            changed = {**current, **metadata}
+            _require_version(changed)
+            session.execute(
+                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
+            )
+            return changed
+
+        return self._write("release_claim_and_update_metadata", write)
+
     def delete_with_claim(
         self,
         project_id: str,

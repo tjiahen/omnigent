@@ -128,16 +128,17 @@ async def test_revocation_flip_unlink_token_remove(
     assert forwards == []
     stream = (await client.get(base + "/events")).json()
     assert any(i["reason"] == "revoked" for i in stream["items"])
-    # Unlink while queued: terminal binding_gone, no wake, no retry loop.
+    # Unlink while queued: binding kept but disabled, terminal, no wake.
     payload = _pipeline(9)
     payload["object_attributes"]["sha"] = "e" * 40
     payload["object_attributes"]["id"] = 777
     await _deliver(client, project, binding, payload)
     unlinked = await client.delete(f"/v1/projects/{project}/gitlab/links/{binding['id']}")
     assert unlinked.status_code == 200, unlinked.text
+    assert unlinked.json()["disabled"] is True
     _drain(app, project)
     _drain(app, project)
     assert forwards == []
     stream = (await client.get(base + "/events")).json()
-    gone = [i for i in stream["items"] if i["reason"] == "binding_gone"]
-    assert gone and gone[0]["decision"] == "action_failed"
+    gone = [i for i in stream["items"] if i["reason"] == "disabled"]
+    assert gone and gone[0]["decision"] == "dropped"

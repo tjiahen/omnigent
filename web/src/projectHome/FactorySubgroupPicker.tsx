@@ -50,7 +50,7 @@ export function FactorySubgroupPicker({
   const listSeq = useRef(0);
 
   const list = useMutation({
-    mutationFn: (vars: { subgroupId: string; token: string; key: string; seq: number }) =>
+    mutationFn: (vars: { subgroupId: string; token: string; seq: number }) =>
       listMaintainerRepos(projectId, vars.subgroupId, vars.token),
     onSuccess: (result, vars) => {
       if (vars.seq !== listSeq.current) return;
@@ -80,7 +80,7 @@ export function FactorySubgroupPicker({
     const timer = setTimeout(() => {
       listedFor.current = key;
       listSeq.current += 1;
-      list.mutate({ subgroupId: selectedId, token: entered, key, seq: listSeq.current });
+      list.mutate({ subgroupId: selectedId, token: entered, seq: listSeq.current });
     }, 600);
     return () => clearTimeout(timer);
     // list identity changes each render; key guards repeat calls.
@@ -299,7 +299,6 @@ export function FactorySubgroupPicker({
                     list.mutate({
                       subgroupId: selectedSubgroup.id,
                       token: token.trim(),
-                      key: `${selectedSubgroup.id}:${token.trim()}`,
                       seq: listSeq.current,
                     });
                 }}

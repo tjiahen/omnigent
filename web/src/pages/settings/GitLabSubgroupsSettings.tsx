@@ -111,7 +111,6 @@ export function GitLabSubgroupsSettings() {
       // A stale draft must never block setup.
     }
     if (isAdmin) void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin]);
 
   if (!isAdmin) {

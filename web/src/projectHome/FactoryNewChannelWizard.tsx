@@ -430,6 +430,10 @@ export function FactoryNewChannelWizard({
               <>
                 <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
                   <p className="font-medium">Paste maintainer token (one-time)</p>
+                  <p className="text-muted-foreground text-xs">
+                    Used once to create the bot + webhook; your maintainer token is not stored.
+                    The bot stays a Developer on the repo.
+                  </p>
                   <Input
                     type="password"
                     value={maintainerToken}
@@ -446,7 +450,7 @@ export function FactoryNewChannelWizard({
                       loading={createBot.isPending}
                       onClick={() => createBot.mutate()}
                     >
-                      Create bot token for me
+                      Create bot + webhook
                     </Button>
                   </div>
                 </div>

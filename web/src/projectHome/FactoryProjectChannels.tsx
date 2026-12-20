@@ -1,17 +1,27 @@
 // Channels: multiple GitLab repos per Factory project. Top switcher picks
-// the channel; left rail sections show Stream and Intake rules (tracer MVP).
-// for it. Observe records only; live rules pipe the envelope to Lead.
+// the channel; left rail shows Stream and Intake rules. Observe records
+// only; live rules send the event to Lead.
 
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MoreHorizontalIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
@@ -21,7 +31,9 @@ import {
   listChannelEvents,
   listGitLabLinks,
   putChannelIntake,
+  repairGitLabChannel,
   testChannelIntake,
+  unlinkGitLabProject,
   writeErrorMessage,
   type ChannelEvent,
   type GitLabLink,
@@ -141,18 +153,18 @@ function entityLabel(item: ChannelEvent): string {
   }
 }
 
-// Read-only view of the built-in GitLab preset: webhook event -> the
-// generic envelope fields intake rules and CEL conditions can use.
 function channelLabel(channel: GitLabLink): string {
   return channel.project_path ?? `Project ${channel.gitlab_project_id}`;
 }
 
 function channelStatus(channel: GitLabLink): string {
+  if (channel.state === "disabled") return "disabled";
   if (channel.service_account?.token_state === "needs_repair") return "needs repair";
   return channel.state;
 }
 
 function channelDot(channel: GitLabLink): string {
+  if (channel.state === "disabled") return "bg-muted-foreground/40";
   if (channel.service_account?.token_state === "needs_repair") return "bg-amber-500";
   return channel.service_account?.configured ? "bg-emerald-500" : "bg-muted-foreground/40";
 }
@@ -181,6 +193,15 @@ export function FactoryProjectChannels({
   const [wizardNotice, setWizardNotice] = useState<string | null>(null);
   const [wizardConfirmYaml, setWizardConfirmYaml] = useState<string | null>(null);
   const [verifiedYaml, setVerifiedYaml] = useState<string | null>(null);
+  const [unlinkOpen, setUnlinkOpen] = useState(false);
+  const [unlinkError, setUnlinkError] = useState<string | null>(null);
+  const [repairOpen, setRepairOpen] = useState(false);
+  const [maintainerToken, setMaintainerToken] = useState("");
+  const [repairAsksToken, setRepairAsksToken] = useState(false);
+  const [repairError, setRepairError] = useState<string | null>(null);
+  const [repairSteps, setRepairSteps] = useState<
+    { name: string; ok: boolean | null; detail: string }[] | null
+  >(null);
   const [selectedId, setSelectedId] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("channel"),
   );
@@ -282,6 +303,55 @@ export function FactoryProjectChannels({
       setWizardConfirmYaml(message.includes("Small batches") ? vars.yaml : null);
     },
   });
+  const repair = useMutation({
+    mutationFn: (vars: { linkId: string; maintainerToken?: string }) =>
+      repairGitLabChannel(projectId, vars.linkId, vars.maintainerToken),
+    onSuccess: (result) => {
+      const steps = result.steps ?? result.checks;
+      setRepairSteps(steps);
+      setRepairError(null);
+      setMaintainerToken("");
+      const asksToken = (result.steps ?? []).some((step) =>
+        ["paste_maintainer_token", "paste_token"].includes(step.action),
+      );
+      setRepairAsksToken(asksToken);
+      setNotice(
+        result.ok
+          ? "Repair complete: bot and webhook are healthy."
+          : asksToken
+            ? "Repair needs a maintainer token to recreate the bot + webhook."
+            : "Repair finished with issues — see the steps below.",
+      );
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+      if (result.ok) setRepairOpen(false);
+    },
+    onError: (error) => {
+      setRepairError(writeErrorMessage(error));
+      setMaintainerToken("");
+    },
+  });
+  const unlink = useMutation({
+    mutationFn: (linkId: string) => unlinkGitLabProject(projectId, linkId),
+    onSuccess: (result, linkId) => {
+      setUnlinkOpen(false);
+      setUnlinkError(null);
+      setRepairSteps(null);
+      setNotice(
+        result.webhook_removed === false
+          ? "Channel unlinked and disabled, but GitLab would not remove the webhook — " +
+              "remove it in GitLab repo Settings → Webhooks. Stream and audit history are kept."
+          : result.webhook_removed
+            ? "Channel unlinked: webhook removed and channel disabled. " +
+              "Stream and audit history are kept."
+            : "Channel unlinked and disabled. Stream and audit history are kept.",
+      );
+      const next = channelList.find((item) => item.id !== linkId);
+      setSelectedId(next?.id ?? null);
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+      invalidate();
+    },
+    onError: (error) => setUnlinkError(writeErrorMessage(error)),
+  });
   const openAddRepo = () => {
     setAddStep(1);
     setWizardYaml(intake.data && intake.data.version > 0 ? intake.data.yaml : DEFAULT_INTAKE_YAML);
@@ -294,6 +364,18 @@ export function FactoryProjectChannels({
   const visibleEvents = (events.data?.items ?? []).filter((item) => inFilter(item, filter));
   const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
   const botNeedsRepair = channel?.service_account?.token_state === "needs_repair";
+  const isSubgroupChannel = channel?.ingress === "subgroup";
+  const repairTokenRequired = botNeedsRepair || repairAsksToken;
+  const repairStepList = repairSteps && (
+    <ul className="flex flex-col gap-1 text-sm">
+      {repairSteps.map((step) => (
+        <li key={step.name}>
+          <span aria-hidden>{step.ok === true ? "✓" : step.ok === false ? "✗" : "?"}</span>{" "}
+          {step.detail}
+        </li>
+      ))}
+    </ul>
+  );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4">
@@ -301,21 +383,17 @@ export function FactoryProjectChannels({
         <div className="min-w-0 flex-1">
           <h2 className="flex items-center gap-2 text-base font-semibold">
             {channel && (
-              <span
-                aria-hidden
-                className={`size-2 shrink-0 rounded-full ${
-                  botNeedsRepair
-                    ? "bg-amber-500"
-                    : channel.service_account?.configured
-                      ? "bg-emerald-500"
-                      : "bg-muted-foreground/40"
-                }`}
-              />
+              <span aria-hidden className={`size-2 shrink-0 rounded-full ${channelDot(channel)}`} />
             )}
             {repoName ?? "Channels"}
             {channel && (
               <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-normal">
                 GitLab
+              </span>
+            )}
+            {channel?.state === "disabled" && (
+              <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-normal">
+                disabled
               </span>
             )}
           </h2>
@@ -360,11 +438,55 @@ export function FactoryProjectChannels({
                 Add repo
               </Button>
             )}
+            {canManage && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label="Channel actions">
+                    <MoreHorizontalIcon className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem
+                    disabled={isSubgroupChannel || repair.isPending}
+                    onSelect={() => {
+                      setRepairError(null);
+                      setRepairSteps(null);
+                      setRepairAsksToken(false);
+                      setRepairOpen(true);
+                    }}
+                  >
+                    Repair
+                  </DropdownMenuItem>
+                  {isSubgroupChannel && (
+                    <DropdownMenuLabel className="text-muted-foreground max-w-64 text-xs font-normal whitespace-normal">
+                      Subgroup repair is admin-only — ask an admin
+                    </DropdownMenuLabel>
+                  )}
+                  <DropdownMenuItem
+                    variant="destructive"
+                    disabled={unlink.isPending}
+                    onSelect={() => {
+                      setUnlinkError(null);
+                      setUnlinkOpen(true);
+                    }}
+                  >
+                    Unlink
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
           </div>
         )}
       </div>
       {oauthMessage && <p className="mt-2 text-sm">{oauthMessage}</p>}
-      {notice && !editingIntake && <p className="mt-2 text-sm">{notice}</p>}
+      {notice && !editingIntake && (
+        <div className="mt-2 flex flex-col gap-1">
+          <p role="status" className="text-sm">
+            {notice}
+          </p>
+          {!repairOpen && repairStepList}
+        </div>
+      )}
 
       {!channel && !links.isPending ? (
         <div className="border-border mt-4 flex flex-col items-start gap-3 rounded-lg border border-dashed p-6">
@@ -621,6 +743,100 @@ export function FactoryProjectChannels({
           </div>
         </div>
       )}
+
+      <Dialog
+        open={repairOpen}
+        onOpenChange={(open) => {
+          setRepairOpen(open);
+          if (!open) setMaintainerToken("");
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Repair {repoName ?? "channel"}</DialogTitle>
+            <DialogDescription>
+              Fixes the bot and webhook. The bot stays a Developer on the repo — a maintainer token
+              is only used once to recreate the bot + webhook, and is not stored.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2 text-sm">
+            <label htmlFor="repair-maintainer-token" className="font-medium">
+              Maintainer token (once, not stored)
+              {repairTokenRequired ? " — required" : " — optional"}
+            </label>
+            <Input
+              id="repair-maintainer-token"
+              type="password"
+              value={maintainerToken}
+              onChange={(event) => setMaintainerToken(event.target.value)}
+              placeholder="glpat-…"
+              autoComplete="off"
+              aria-label="Maintainer token (once, not stored)"
+            />
+            <p className="text-muted-foreground">
+              {repairTokenRequired
+                ? "The bot needs repair, so paste a maintainer token to recreate the bot + webhook. The bot itself stays a Developer."
+                : "Leave blank to repair directly with the current bot. Paste one only if the bot itself needs recreating."}
+            </p>
+            {repairError && (
+              <p role="alert" className="text-destructive">
+                {repairError}
+              </p>
+            )}
+            {repairStepList}
+          </div>
+          <DialogFooter>
+            <Button size="sm" variant="outline" onClick={() => setRepairOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              disabled={
+                !channel || repair.isPending || (repairTokenRequired && !maintainerToken.trim())
+              }
+              onClick={() =>
+                channel &&
+                repair.mutate({
+                  linkId: channel.id,
+                  maintainerToken: maintainerToken.trim() || undefined,
+                })
+              }
+            >
+              Repair bot + webhook
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={unlinkOpen} onOpenChange={setUnlinkOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Unlink {repoName ?? "channel"}?</DialogTitle>
+            <DialogDescription>
+              The GitLab webhook will be removed and this channel disabled, so no new events arrive.
+              Its stream and audit history are kept.
+            </DialogDescription>
+          </DialogHeader>
+          {unlinkError && (
+            <p role="alert" className="text-destructive text-sm">
+              {unlinkError}
+            </p>
+          )}
+          <DialogFooter>
+            <Button size="sm" variant="outline" onClick={() => setUnlinkOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              disabled={!channel || unlink.isPending}
+              onClick={() => channel && unlink.mutate(channel.id)}
+            >
+              Unlink channel
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={addChannelOpen} onOpenChange={setAddChannelOpen}>
         <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">

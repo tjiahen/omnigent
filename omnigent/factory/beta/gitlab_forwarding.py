@@ -630,9 +630,14 @@ def _escalate(
     channels.mark_escalated(factory.beta, project.id, rule_name, entity_key)
     return {"decision": "escalated", "reason": "attempt_cap", "escalation": evidence}
 
+
 def _revoked(binding: dict[str, Any]) -> bool:
-    """Bot token explicitly removed: pending live actions must not act."""
-    return binding.get("token_state") == "removed"
+    """Bot token removed or binding disabled: pending actions must not act."""
+    return (
+        binding.get("token_state") == "removed"
+        or binding.get("state") == "disabled"
+        or binding.get("repo_state") == "disabled"
+    )
 
 
 def _budget_outcome(
@@ -1102,6 +1107,19 @@ def process_event(
             reason="binding_gone",
             channels_done=True,
             legacy_done=True,
+        )
+        return
+    if binding.get("state") == "disabled" or binding.get("repo_state") == "disabled":
+        # Unlinked while queued: terminal, no Lead wake, no legacy ticket.
+        channels.finish_event(
+            store,
+            project.id,
+            key,
+            decision="dropped",
+            reason="disabled",
+            channels_done=True,
+            legacy_done=True,
+            suppress_legacy=True,
         )
         return
     mapped = _mapped_ticket(store, project.id, binding, event)
