@@ -407,7 +407,12 @@ def _with_subgroup_bot(
         "bot_username": subgroup.get("bot_username"),
         "service_token": subgroup.get("service_token") if connected else None,
         "service_token_expires_at": subgroup.get("service_token_expires_at"),
-        "token_state": "ok" if connected and subgroup.get("service_token") else "needs_repair",
+        "token_state": (
+            "needs_repair"
+            if payload.get("token_state") == "needs_repair"
+            or not (connected and subgroup.get("service_token"))
+            else "ok"
+        ),
     }
 
 
@@ -1323,6 +1328,7 @@ async def _finish_subgroup_connect(
     token: str,
     bearer: bool,
     base_url: str,
+    existing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create/find signed group webhook; connected only when it exists."""
     url = _subgroup_receiver_url(base_url, subgroup_id)
@@ -1334,6 +1340,40 @@ async def _finish_subgroup_connect(
         bearer=bearer,
         allow_private=bool(payload.get("allow_private_instance")),
     )
+    if listed.ok and isinstance(listed.data, list) and len(listed.data) == 100:
+        for page in range(2, 21):
+            more = await asyncio.to_thread(
+                gitlab_api.list_group_webhooks,
+                payload["instance_url"],
+                payload["group_id"],
+                token,
+                bearer=bearer,
+                allow_private=bool(payload.get("allow_private_instance")),
+                page=page,
+            )
+            if not more.ok or not isinstance(more.data, list):
+                listed = more
+                break
+            listed.data.extend(more.data)
+            if len(more.data) < 100:
+                break
+    if not listed.ok or not isinstance(listed.data, list):
+        if existing and existing.get("state") == "connected":
+            raise OmnigentError(
+                "GitLab refused that subgroup token for webhook setup; "
+                "the existing connected subgroup was left unchanged",
+                code=ErrorCode.CONFLICT,
+            )
+        payload = {
+            **payload,
+            "state": channel_state.subgroup_transition(
+                payload.get("state", "connecting"), channel_state.SubgroupState.NEEDS_REPAIR
+            ).value,
+            "detail": "Group webhook could not be listed; check subgroup Owner access.",
+            "webhook_url": url,
+        }
+        await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
+        return _subgroup_json(subgroup_id, payload, admin=True)
     hook = None
     if listed.ok and isinstance(listed.data, list):
         hook = next(
@@ -1367,6 +1407,12 @@ async def _finish_subgroup_connect(
             )
         hook = updated.data if updated.ok and isinstance(updated.data, dict) else None
         if hook is None:
+            if existing and existing.get("state") == "connected":
+                raise OmnigentError(
+                    "Group webhook could not be updated; the existing connected "
+                    "subgroup was left unchanged. Check subgroup Owner access.",
+                    code=ErrorCode.CONFLICT,
+                )
             payload = {
                 **payload,
                 "state": channel_state.subgroup_transition(
@@ -1402,6 +1448,12 @@ async def _finish_subgroup_connect(
             )
         hook = created.data if created.ok and isinstance(created.data, dict) else None
         if hook is None:
+            if existing and existing.get("state") == "connected":
+                raise OmnigentError(
+                    "Group webhook could not be created; the existing connected "
+                    "subgroup was left unchanged. Check subgroup Owner access.",
+                    code=ErrorCode.CONFLICT,
+                )
             payload = {
                 **payload,
                 "state": channel_state.subgroup_transition(
@@ -1442,6 +1494,12 @@ async def _connect_subgroup_paste(
     if body.expires_at is not None and body.expires_at <= int(time.time()):
         raise _invalid("That subgroup token expiry is in the past; rotate it first")
     webhook_secret = (body.webhook_secret or "").strip() or None
+    if (
+        webhook_secret is not None
+        and not webhook_secret.startswith("whsec_")
+        and len(webhook_secret) < 16
+    ):
+        raise _invalid("That webhook secret is too short; use whsec_ signing or 16+ characters")
     if webhook_secret is not None and webhook_secret.startswith("whsec_"):
         try:
             key = base64.b64decode(webhook_secret.removeprefix("whsec_"), validate=True)
@@ -1460,14 +1518,20 @@ async def _connect_subgroup_paste(
         raise _invalid("GitLab refused that subgroup token; check Owner access and scopes")
     if not group.ok or not isinstance(group.data, dict):
         raise OmnigentError("GitLab could not verify the subgroup; retry", code=ErrorCode.CONFLICT)
-    group_path = str(group.data.get("full_path") or body.group_path).strip().strip("/")
+    if group.data.get("id") != body.group_id or not group.data.get("full_path"):
+        raise _invalid("GitLab returned a different subgroup; check the group id")
+    group_path = str(group.data["full_path"]).strip().strip("/")
     who = await asyncio.to_thread(
         gitlab_api.validate_token,
         instance_url,
         body.token,
         allow_private=body.allow_private_instance,
     )
+    if who.token_rejected or not who.ok:
+        raise _invalid("GitLab refused that subgroup token; check Owner access and scopes")
     username = who.data.get("username") if isinstance(who.data, dict) else None
+    if not username:
+        raise _invalid("GitLab could not identify that subgroup service account")
     subgroup_id = _subgroup_id(instance_url, body.group_id)
     existing = None
     with contextlib.suppress(OmnigentError):
@@ -1489,8 +1553,8 @@ async def _connect_subgroup_paste(
         "connected_by": actor,
         "connected_at": int(time.time()),
         "last_delivery_at": (existing or {}).get("last_delivery_at"),
+        "generation": (existing or {}).get("generation", 0),
     }
-    await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
     return await _finish_subgroup_connect(
         store,
         subgroup_id=subgroup_id,
@@ -1498,15 +1562,26 @@ async def _connect_subgroup_paste(
         token=body.token,
         bearer=False,
         base_url=base_url,
+        existing=existing,
     )
 
 
 def _eligible_repos(subgroup: dict[str, Any], token: str) -> list[dict[str, Any]]:
     """Repos meeting the subgroup admin's access floor; token not stored."""
     min_access_level = _min_access_level(subgroup)
+    who = gitlab_api.validate_token(
+        subgroup["instance_url"],
+        token,
+        allow_private=bool(subgroup.get("allow_private_instance")),
+    )
+    if who.token_rejected or not who.ok:
+        raise _invalid("GitLab refused that token; check its scopes and expiry")
+    username = who.data.get("username") if isinstance(who.data, dict) else None
+    if not username or username == subgroup.get("bot_username"):
+        raise _invalid("Use your own token, not the subgroup bot token, to select repos")
     items: list[Any] = []
     result = None
-    for page in range(1, 6):
+    for page in range(1, 21):
         result = gitlab_api.member_projects(
             subgroup["instance_url"],
             token,
@@ -1520,6 +1595,11 @@ def _eligible_repos(subgroup: dict[str, Any], token: str) -> list[dict[str, Any]
         if len(result.data) < 100:
             break
     assert result is not None
+    if result.ok and isinstance(result.data, list) and len(result.data) == 100:
+        raise OmnigentError(
+            "Too many member projects to verify access safely; narrow the subgroup",
+            code=ErrorCode.CONFLICT,
+        )
     if result.token_rejected:
         raise _invalid(
             "GitLab refused that token; use a token for a "
@@ -1544,7 +1624,7 @@ def _eligible_repos(subgroup: dict[str, Any], token: str) -> list[dict[str, Any]
             for name in ("project_access", "group_access")
             if isinstance(permissions, dict)
         ]
-        access = max([level for level in levels if type(level) is int], default=min_access_level)
+        access = max([level for level in levels if type(level) is int], default=0)
         if access < min_access_level:
             continue
         repos.append(
@@ -2245,12 +2325,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         _require_admin(request, gate.auth_provider)
         store = beta(request)
         payload = _subgroup(store, subgroup_id)
+        if payload.get("webhook_id") and payload.get("service_token"):
+            await asyncio.to_thread(
+                gitlab_api.delete_group_webhook,
+                payload["instance_url"],
+                payload["group_id"],
+                int(payload["webhook_id"]),
+                payload["service_token"],
+                allow_private=bool(payload.get("allow_private_instance")),
+            )
         payload = {
             **payload,
             "state": channel_state.subgroup_transition(
                 payload.get("state", "needs_repair"), channel_state.SubgroupState.DISCONNECTED
             ).value,
             "service_token": None,
+            "generation": int(payload.get("generation", 0)) + 1,
             "detail": "Disconnected by admin; selected repo channels are disabled.",
         }
         await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
@@ -2331,6 +2421,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if _subgroup_json(subgroup_id, subgroup)["state"] != "connected":
             raise _invalid("That subgroup needs repair; ask an admin to reconnect it")
         repos = await asyncio.to_thread(_eligible_repos, subgroup, body.maintainer_token)
+        body.gitlab_project_ids = list(dict.fromkeys(body.gitlab_project_ids))
         by_id = {repo["gitlab_project_id"]: repo for repo in repos}
         missing = [project_id for project_id in body.gitlab_project_ids if project_id not in by_id]
         if missing:
@@ -2338,6 +2429,30 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 f"You are not {_access_label(_min_access_level(subgroup))} or above "
                 "on every selected repo; refresh the list and retry"
             )
+        for gitlab_project_id in body.gitlab_project_ids:
+            key = claim_key(subgroup["instance_url"], gitlab_project_id)
+            claim = store.get_doc(WORKSPACE_SCOPE, CLAIM_KIND, key)
+            holder = claim.payload if claim is not None else {}
+            if holder.get("project_id") not in (None, caller.project.id):
+                raise OmnigentError(
+                    "That repo is already claimed by another Factory project",
+                    code=ErrorCode.CONFLICT,
+                )
+            existing = _link_for(store, caller.project.id, key)
+            if existing is not None and existing.get("ingress") == "subgroup":
+                if existing.get("subgroup_id") != subgroup_id:
+                    raise OmnigentError(
+                        "That repo already uses another subgroup ingress; unlink it first",
+                        code=ErrorCode.CONFLICT,
+                    )
+            elif existing is not None and not _binding(
+                store, caller.project.id, existing["id"]
+            ).get("service_token"):
+                raise OmnigentError(
+                    "That repo has a per-repo channel without a bot token, so its "
+                    "webhook cannot be disabled safely. Unlink it first, then select it.",
+                    code=ErrorCode.CONFLICT,
+                )
         created = []
         for gitlab_project_id in body.gitlab_project_ids:
             repo = by_id[gitlab_project_id]
@@ -2349,7 +2464,28 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "That repo already uses another subgroup ingress; unlink it first",
                         code=ErrorCode.CONFLICT,
                     )
-                created.append(existing)
+                binding = _binding(store, caller.project.id, existing["id"])
+                if (
+                    binding.get("repo_state") == channel_state.RepoState.DISABLED.value
+                    or binding.get("subgroup_generation", 0) != subgroup.get("generation", 0)
+                ):
+                    payload = await asyncio.to_thread(
+                        _update,
+                        store,
+                        caller.project.id,
+                        existing["id"],
+                        {
+                            "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
+                            "subgroup_generation": subgroup.get("generation", 0),
+                            "state": "starting",
+                            "token_state": "ok",
+                            "maintainer_verified_by": caller.user_id,
+                            "selected_access_level": repo["access_level"],
+                        },
+                    )
+                    created.append(_link_json(existing["id"], payload, owner=True))
+                else:
+                    created.append(existing)
                 continue
             if existing is not None:
                 # One repo, one ingress: disable A webhook before C materializes.
@@ -2387,6 +2523,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "ingress": "subgroup",
                         "subgroup_id": subgroup_id,
                         "subgroup_path": subgroup.get("group_path"),
+                        "subgroup_generation": subgroup.get("generation", 0),
                         "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
                         "bot_scope": "subgroup",
                         "service_token": None,
@@ -2425,6 +2562,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "ingress": "subgroup",
                     "subgroup_id": subgroup_id,
                     "subgroup_path": subgroup.get("group_path"),
+                    "subgroup_generation": subgroup.get("generation", 0),
                     "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
                     "bot_scope": "subgroup",
                     "service_token": None,
@@ -2448,6 +2586,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         """Disable selected channels whose required access was revoked."""
         store = beta(request)
         subgroup = _subgroup(store, subgroup_id)
+        if _subgroup_json(subgroup_id, subgroup)["state"] != "connected":
+            raise _invalid("That subgroup needs repair; ask an admin to reconnect it")
         repos = await asyncio.to_thread(_eligible_repos, subgroup, body.maintainer_token)
         allowed = {repo["gitlab_project_id"] for repo in repos}
         disabled = []
@@ -2455,6 +2595,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             store, caller.project.id, limit=LINK_LOOKUP_LIMIT, owner=True
         ).items:
             if item.get("subgroup_id") != subgroup_id:
+                continue
+            binding = _binding(store, caller.project.id, item["id"])
+            if binding.get("maintainer_verified_by") not in (None, caller.user_id):
                 continue
             if item["gitlab_project_id"] in allowed:
                 continue
@@ -2517,6 +2660,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 return {"status": "ignored_ingress_conflict"}
             if binding.get("repo_state") == channel_state.RepoState.DISABLED.value:
                 return {"status": "ignored_disabled"}
+            if binding.get("subgroup_generation", 0) != subgroup.get("generation", 0):
+                return {"status": "ignored_disabled"}
+            if int(binding.get("selected_access_level") or 0) < _min_access_level(subgroup):
+                return {"status": "ignored_access_floor"}
             delivery_id = (
                 request.headers.get("x-gitlab-event-uuid")
                 or request.headers.get("webhook-id")
@@ -2527,7 +2674,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 store,
                 project_id,
                 binding_id,
-                {"state": "active", "last_delivery_at": int(time.time())},
+                {
+                    "state": (
+                        "needs_repair" if binding.get("state") == "needs_repair" else "active"
+                    ),
+                    "last_delivery_at": int(time.time()),
+                },
             )
             _save_subgroup(store, subgroup_id, {**subgroup, "last_delivery_at": int(time.time())})
             return result

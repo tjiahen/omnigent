@@ -21,6 +21,7 @@ export function GitLabSubgroupsSettings() {
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
+  const [expiresAt, setExpiresAt] = useState("");
   const [allowPrivate, setAllowPrivate] = useState(false);
   const [minAccessLevel, setMinAccessLevel] = useState<30 | 40 | 50>(40);
   const [busy, setBusy] = useState(false);
@@ -140,6 +141,7 @@ export function GitLabSubgroupsSettings() {
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
+                    if (!window.confirm(`Disconnect ${subgroup.group_path}? Selected repo channels will be disabled.`)) return;
                     await disconnectGitLabSubgroup(subgroup.id);
                     setNotice(
                       "Subgroup disconnected. Selected repo channels are disabled until reconnected.",
@@ -227,6 +229,15 @@ export function GitLabSubgroupsSettings() {
             placeholder="whsec_… or blank to generate"
           />
         </label>
+        <label className="flex flex-col gap-1">
+          Token expiry (optional)
+          <Input
+            aria-label="Subgroup token expiry"
+            type="date"
+            value={expiresAt}
+            onChange={(event) => setExpiresAt(event.target.value)}
+          />
+        </label>
         <Button
           size="sm"
           variant="outline"
@@ -235,8 +246,11 @@ export function GitLabSubgroupsSettings() {
             void run(async () => {
               const result = await connectGitLabSubgroup({
                 ...body(),
-                token,
+                token: token.trim(),
                 ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+                ...(expiresAt
+                  ? { expires_at: Math.floor(new Date(`${expiresAt}T23:59:59`).getTime() / 1000) }
+                  : {}),
               });
               setToken("");
               setWebhookSecret("");

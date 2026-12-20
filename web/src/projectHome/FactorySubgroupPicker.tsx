@@ -40,13 +40,18 @@ export function FactorySubgroupPicker({
     retry: false,
   });
   const connected = (subgroups.data?.data ?? []).filter((item) => item.state === "connected");
-  const selectedSubgroup = connected.find((item) => item.id === subgroupId) ?? connected[0];
+  const selectedSubgroup = subgroupId
+    ? connected.find((item) => item.id === subgroupId)
+    : connected[0];
   const accessLabel = selectedSubgroup?.min_access_label ?? "Maintainer";
   const listedFor = useRef("");
+  const listSeq = useRef(0);
 
   const list = useMutation({
-    mutationFn: () => listMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token),
-    onSuccess: (result) => {
+    mutationFn: (vars: { subgroupId: string; token: string; key: string; seq: number }) =>
+      listMaintainerRepos(projectId, vars.subgroupId, vars.token),
+    onSuccess: (result, vars) => {
+      if (vars.seq !== listSeq.current) return;
       setRepos(result.data);
       setEmptyDetail(result.empty_detail);
       setChecked(
@@ -58,24 +63,31 @@ export function FactorySubgroupPicker({
           : null,
       );
     },
-    onError: (error) => setNotice(writeErrorMessage(error)),
+    onError: (error, vars) => {
+      if (vars.seq !== listSeq.current) return;
+      listedFor.current = "";
+      setRepos([]);
+      setChecked(new Set());
+      setNotice(writeErrorMessage(error));
+    },
   });
   useEffect(() => {
-    const subgroupId = selectedSubgroup?.id;
+    const selectedId = selectedSubgroup?.id;
     const entered = token.trim();
-    if (source !== "subgroup" || !subgroupId || entered.length < 8) return;
-    const key = `${subgroupId}:${entered}`;
+    if (source !== "subgroup" || !selectedId || entered.length < 8) return;
+    const key = `${selectedId}:${entered}`;
     if (listedFor.current === key) return;
     const timer = setTimeout(() => {
       listedFor.current = key;
-      list.mutate();
+      listSeq.current += 1;
+      list.mutate({ subgroupId: selectedId, token: entered, key, seq: listSeq.current });
     }, 600);
     return () => clearTimeout(timer);
     // list identity changes each render; key guards repeat calls.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source, selectedSubgroup?.id, token]);
   const recheck = useMutation({
-    mutationFn: () => recheckMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token),
+    mutationFn: () => recheckMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token.trim()),
     onSuccess: (result) => {
       setNotice(
         result.data.length
@@ -83,14 +95,20 @@ export function FactorySubgroupPicker({
           : `${accessLabel} access still valid for selected repos.`,
       );
       void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     },
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
   const select = useMutation({
     mutationFn: () =>
-      selectSubgroupRepos(projectId, selectedSubgroup?.id ?? "", token, [...checked]),
+      selectSubgroupRepos(projectId, selectedSubgroup?.id ?? "", token.trim(), [...checked]),
     onSuccess: (result) => {
       setToken("");
+      setRepos([]);
+      setChecked(new Set());
+      setEmptyDetail(null);
+      listedFor.current = "";
+      listSeq.current += 1;
       setNotice(
         `Selected ${result.data.length} repo channel(s) in observe mode. One repo has one ingress; any per-repo webhook was disabled.`,
       );
@@ -98,7 +116,11 @@ export function FactorySubgroupPicker({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
       void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     },
-    onError: (error) => setNotice(writeErrorMessage(error)),
+    onError: (error) => {
+      setNotice(writeErrorMessage(error));
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
+    },
   });
 
   const breadcrumb =
@@ -175,6 +197,10 @@ export function FactorySubgroupPicker({
                 setSubgroupId(event.target.value);
                 setRepos([]);
                 setChecked(new Set());
+                setEmptyDetail(null);
+                setToken("");
+                listedFor.current = "";
+                listSeq.current += 1;
               }}
             >
               {connected.map((subgroup) => (
@@ -195,20 +221,51 @@ export function FactorySubgroupPicker({
                 aria-label={`${accessLabel} token for subgroup repos`}
                 type="password"
                 value={token}
-                onChange={(event) => setToken(event.target.value)}
+                onChange={(event) => {
+                  setToken(event.target.value);
+                  setRepos([]);
+                  setChecked(new Set());
+                  setEmptyDetail(null);
+                  listedFor.current = "";
+                  listSeq.current += 1;
+                }}
               />
             </label>
             <Button
               size="sm"
               variant="ghost"
               disabled={!token || recheck.isPending}
-              onClick={() => recheck.mutate()}
+              onClick={() => {
+                if (window.confirm("Recheck access? Channels you selected whose access was revoked will be disabled."))
+                  recheck.mutate();
+              }}
             >
               Recheck access
             </Button>
           </div>
           {list.isPending && <p role="status">Loading your {accessLabel} repos…</p>}
-          {list.isError && <p role="alert">{writeErrorMessage(list.error)}</p>}
+          {list.isError && (
+            <p role="alert">
+              {writeErrorMessage(list.error)}{" "}
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  listedFor.current = "";
+                  listSeq.current += 1;
+                  if (selectedSubgroup)
+                    list.mutate({
+                      subgroupId: selectedSubgroup.id,
+                      token: token.trim(),
+                      key: `${selectedSubgroup.id}:${token.trim()}`,
+                      seq: listSeq.current,
+                    });
+                }}
+              >
+                Retry
+              </Button>
+            </p>
+          )}
           {emptyDetail && <p>{emptyDetail}</p>}
           {repos.length > 0 && (
             <>
@@ -244,7 +301,7 @@ export function FactorySubgroupPicker({
               <div>
                 <Button
                   size="sm"
-                  disabled={checked.size === 0 || select.isPending}
+                  disabled={checked.size === 0 || select.isPending || list.isPending}
                   onClick={() => select.mutate()}
                 >
                   Select repos (observe)

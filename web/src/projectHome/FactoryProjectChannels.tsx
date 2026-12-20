@@ -2,7 +2,7 @@
 // the channel; left rail sections show Stream and Intake rules (tracer MVP).
 // for it. Observe records only; live rules pipe the envelope to Lead.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -173,7 +173,7 @@ export function FactoryProjectChannels({
   const [editorOpen, setEditorOpen] = useState(false);
   const [yaml, setYaml] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
-  const [confirmSave, setConfirmSave] = useState(false);
+  const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("channel"),
@@ -200,24 +200,32 @@ export function FactoryProjectChannels({
     refetchInterval: active ? 5_000 : false,
   });
 
+  const editorSeeded = useRef(false);
   useEffect(() => {
-    if (editorOpen && intake.data) setYaml(intake.data.yaml);
+    if (!editorOpen) {
+      editorSeeded.current = false;
+      setConfirmYaml(null);
+    } else if (!editorSeeded.current && intake.data) {
+      editorSeeded.current = true;
+      setYaml(intake.data.yaml);
+    }
   }, [editorOpen, intake.data]);
 
   const invalidate = () =>
     void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
   const save = useMutation({
-    mutationFn: (confirm: boolean) => putChannelIntake(projectId, yaml, confirm),
+    mutationFn: (vars: { yaml: string; confirm: boolean }) =>
+      putChannelIntake(projectId, vars.yaml, vars.confirm),
     onSuccess: (saved) => {
       setNotice(`Saved intake v${saved.version}. Live rules act on the next delivery.`);
-      setConfirmSave(false);
+      setConfirmYaml(null);
       setEditorOpen(false);
       invalidate();
     },
-    onError: (error) => {
+    onError: (error, vars) => {
       const message = writeErrorMessage(error);
       setNotice(message);
-      setConfirmSave(message.includes("Small batches"));
+      setConfirmYaml(message.includes("Small batches") ? vars.yaml : null);
     },
   });
   const test = useMutation({
@@ -482,7 +490,7 @@ export function FactoryProjectChannels({
                     to create a ticket.
                     {intake.data ? ` Intake v${intake.data.version}.` : ""}
                   </p>
-                  <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
+                  <Button size="sm" variant="outline" disabled={!canManage} onClick={() => setEditorOpen(true)}>
                     Edit intake
                   </Button>
                 </div>
@@ -526,7 +534,10 @@ export function FactoryProjectChannels({
             aria-label="Intake YAML"
             className="min-h-72 font-mono text-xs"
             value={yaml}
-            onChange={(event) => setYaml(event.target.value)}
+            onChange={(event) => {
+              setYaml(event.target.value);
+              setConfirmYaml(null);
+            }}
           />
           <p className="text-muted-foreground text-xs">
             Webhook triggers: merge request, issue, note, pipeline · secret in Connections.
@@ -539,12 +550,12 @@ export function FactoryProjectChannels({
             <Button variant="outline" onClick={() => setEditorOpen(false)}>
               Cancel
             </Button>
-            {confirmSave ? (
-              <Button onClick={() => save.mutate(true)} disabled={save.isPending}>
+            {confirmYaml === yaml ? (
+              <Button onClick={() => save.mutate({ yaml, confirm: true })} disabled={save.isPending}>
                 Confirm: flip live anyway
               </Button>
             ) : (
-              <Button onClick={() => save.mutate(false)} disabled={save.isPending}>
+              <Button onClick={() => save.mutate({ yaml, confirm: false })} disabled={save.isPending}>
                 Save
               </Button>
             )}
