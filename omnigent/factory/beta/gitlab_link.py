@@ -1615,6 +1615,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "binding_id": binding_id,
                 "app_source": app.get("source"),
                 "instance_url": binding["instance_url"],
+                "allow_private_instance": gitlab_api.binding_allows_private(binding),
                 "user_id": caller.user_id,
                 "code_verifier": verifier,
                 "redirect_uri": redirect_uri,
@@ -1687,10 +1688,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "error",
                 "The GitLab OAuth app is no longer configured; paste a maintainer token instead.",
             )
-        try:
-            binding = _binding(store, project_id, pending["binding_id"])
-        except OmnigentError:
-            return back("error", "The GitLab link for this Connect attempt is gone.")
         exchanged = await asyncio.to_thread(
             gitlab_api.exchange_oauth_code,
             pending["instance_url"],
@@ -1699,7 +1696,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             code=code,
             redirect_uri=pending["redirect_uri"],
             code_verifier=pending["code_verifier"],
-            allow_private=gitlab_api.binding_allows_private(binding),
+            allow_private=gitlab_api.binding_allows_private(pending),
         )
         user_token = (
             exchanged.data.get("access_token") if isinstance(exchanged.data, dict) else None
