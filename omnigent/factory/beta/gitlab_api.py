@@ -344,17 +344,16 @@ def create_webhook(
     url: str,
     secret: str,
     *,
-    signing: bool = True,
     bearer: bool = False,
 ) -> ApiResult:
     """Create the project webhook in GitLab with the service account token.
 
-    A ``whsec_`` secret goes in ``signing_token`` (Standard Webhooks);
-    anything else, or ``signing=False`` for instances without signing
-    support, goes in the legacy plain ``token`` field.
+    A ``whsec_`` secret goes in ``signing_token`` (Standard Webhooks) and
+    is never retried as a plain token; only an explicitly pasted
+    non-``whsec_`` secret uses the legacy plain ``token`` field.
     """
     auth = (
-        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     )
     return _call(
         "POST",
@@ -380,12 +379,11 @@ def update_webhook(
     url: str,
     secret: str,
     *,
-    signing: bool = True,
     bearer: bool = False,
 ) -> ApiResult:
     """Fix an existing webhook's URL, triggers and signing token in place."""
     auth = (
-        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     )
     return _call(
         "PUT",
@@ -498,12 +496,11 @@ def create_group_webhook(
     url: str,
     secret: str,
     *,
-    signing: bool = True,
     bearer: bool = False,
     allow_private: bool = False,
 ) -> ApiResult:
     auth = (
-        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     )
     return _call(
         "POST",
@@ -531,13 +528,12 @@ def update_group_webhook(
     url: str,
     secret: str,
     *,
-    signing: bool = True,
     bearer: bool = False,
     allow_private: bool = False,
 ) -> ApiResult:
     """Fix an existing group webhook's triggers and pasted signing secret."""
     auth = (
-        {"signing_token": secret} if signing and secret.startswith("whsec_") else {"token": secret}
+        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     )
     return _call(
         "PUT",

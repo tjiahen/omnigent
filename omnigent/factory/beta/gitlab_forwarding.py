@@ -74,9 +74,9 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
     ``{webhook-id}.{webhook-timestamp}.{raw body}``, compare ``v1,base64``
     against each space-separated candidate in constant time, and refuse
     timestamps over five minutes out. Without a signature header, the
-    legacy plain secret token is compared (existing non-``whsec_`` links,
-    and GitLab instances without signing-token support). An empty secret
-    fails closed.
+    legacy plain secret token is compared only for non-``whsec_`` secrets
+    an owner pasted explicitly. A ``whsec_`` secret never downgrades to
+    plain-token comparison. An empty secret fails closed.
     """
     if not secret:
         return False
@@ -100,6 +100,8 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
             "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
         )
         return any(hmac.compare_digest(expected, candidate) for candidate in signature.split())
+    if secret.startswith("whsec_"):
+        return False
     token = headers.get("x-gitlab-token") or headers.get("X-Gitlab-Token")
     return bool(token) and hmac.compare_digest(secret, token)
 

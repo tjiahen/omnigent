@@ -165,7 +165,6 @@ class _MinAccessBody(BaseModel):
 class GitLabSubgroupBody(_MinAccessBody):
     model_config = ConfigDict(extra="forbid")
     instance_url: str = Field(max_length=300)
-    group_id: int | None = Field(default=None, gt=0)  # legacy; derived from path
     group_path: str = Field(min_length=1, max_length=300)
     token: str = Field(min_length=1, max_length=512)
     webhook_secret: str | None = Field(default=None, max_length=500)
@@ -178,7 +177,6 @@ class GitLabSubgroupUpdateBody(_MinAccessBody):
 
     model_config = ConfigDict(extra="forbid")
     instance_url: str | None = Field(default=None, max_length=300)
-    group_id: int | None = Field(default=None, gt=0)
     group_path: str | None = Field(default=None, min_length=1, max_length=300)
     token: str | None = Field(default=None, min_length=1, max_length=512)
     webhook_secret: str | None = Field(default=None, max_length=512)
@@ -192,7 +190,6 @@ class GitLabSubgroupOAuthStartBody(_MinAccessBody):
 
     model_config = ConfigDict(extra="forbid")
     instance_url: str = Field(max_length=300)
-    group_id: int | None = Field(default=None, gt=0)  # legacy; derived from path
     group_path: str = Field(min_length=1, max_length=300)
     allow_private_instance: bool = False
     oauth_client_id: str | None = Field(default=None, max_length=300)
@@ -322,7 +319,7 @@ def _link_json(binding_id: str, payload: dict[str, Any], *, owner: bool) -> dict
             webhook_removed=payload.get("webhook_removed"),
             webhook_removal_reason=payload.get("webhook_removal_reason"),
             webhook_path=(f"/v1/projects/{{project_id}}/gitlab/webhooks/{binding_id}"),
-            triggers=["issue", "merge_request", "pipeline"],
+            triggers=["issue", "merge_request", "pipeline", "note"],
         )
     return result
 
@@ -615,7 +612,12 @@ def _channels_worker_enabled() -> bool:
     Read at every start and tick, so turning it off stops draining
     without a code change; webhook intake still queues durably.
     """
-    return os.environ.get("OMNIGENT_CHANNELS_WORKER", "").strip().lower() != "off"
+    return os.environ.get("OMNIGENT_CHANNELS_WORKER", "").strip().lower() not in {
+        "off",
+        "false",
+        "0",
+        "no",
+    }
 
 
 def _worker_gate_open(factory: FactoryRuntime, enabled: Any) -> bool:
@@ -785,6 +787,31 @@ ENV_GITLAB_OAUTH_CLIENT_SECRET = "OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET"
 _env_oauth_warned = False
 
 
+def _canonical_instance_url(raw: str) -> str | None:
+    """Loose canonical form for comparing instance URLs (no DNS/private check).
+
+    Stored instance URLs are canonicalised by ``_cleaned`` at link time;
+    the env pin is operator-typed, so case, trailing dot/slash and the
+    default port must not silently disable the env app.
+    """
+    parsed = urlparse(raw.strip())
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    host = parsed.hostname.rstrip(".").lower()
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and not (
+        (parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)
+    ):
+        netloc = f"{netloc}:{port}"
+    return f"{parsed.scheme}://{netloc}{parsed.path.rstrip('/')}"
+
+
 def _env_oauth_app(instance_url: str | None = None) -> dict[str, Any] | None:
     """The env-configured OAuth app, when it applies to *instance_url*.
 
@@ -796,10 +823,10 @@ def _env_oauth_app(instance_url: str | None = None) -> dict[str, Any] | None:
     client_secret = os.environ.get(ENV_GITLAB_OAUTH_CLIENT_SECRET, "").strip()
     if not client_id or not client_secret:
         return None
-    env_instance = os.environ.get(ENV_GITLAB_INSTANCE, "").strip().rstrip("/") or None
+    env_instance = _canonical_instance_url(os.environ.get(ENV_GITLAB_INSTANCE, ""))
     if env_instance is None:
         return None
-    if instance_url is not None and env_instance != instance_url.rstrip("/"):
+    if instance_url is not None and env_instance != _canonical_instance_url(instance_url):
         return None
     return {
         "v": 1,
@@ -818,8 +845,8 @@ def _env_oauth_status() -> dict[str, Any]:
         "instance_url": app["instance_url"] if app else None,
         # Non-secret form default, exposed even without an OAuth app so
         # paste-fallback setup still prefills the owner's instance.
-        "default_instance_url": (
-            os.environ.get(ENV_GITLAB_INSTANCE, "").strip().rstrip("/") or None
+        "default_instance_url": _canonical_instance_url(
+            os.environ.get(ENV_GITLAB_INSTANCE, "")
         ),
     }
 
@@ -962,15 +989,6 @@ async def _create_bot_with_user_token(
         result = await asyncio.to_thread(
             gitlab_api.create_webhook, attempt_binding, url, secret, bearer=use_bearer
         )
-        if result.status == 400 and secret.startswith("whsec_"):
-            result = await asyncio.to_thread(
-                gitlab_api.create_webhook,
-                attempt_binding,
-                url,
-                secret,
-                signing=False,
-                bearer=use_bearer,
-            )
         if result.ok:
             webhook_by = label
             break
@@ -1469,10 +1487,6 @@ async def _repair_channel(
             action = "webhook_updated"
         else:
             result = await asyncio.to_thread(gitlab_api.create_webhook, binding, url, secret)
-            if result.status == 400 and secret.startswith("whsec_"):
-                result = await asyncio.to_thread(
-                    gitlab_api.create_webhook, binding, url, secret, signing=False
-                )
             action = "webhook_created"
         steps.append(
             {
@@ -1706,19 +1720,6 @@ async def _finish_subgroup_connect(
             bearer=bearer,
             allow_private=bool(payload.get("allow_private_instance")),
         )
-        if updated.status == 400 and str(payload["secret"]).startswith("whsec_"):
-            updated = await asyncio.to_thread(
-                gitlab_api.update_group_webhook,
-                payload["instance_url"],
-                payload["group_id"],
-                hook["id"],
-                token,
-                url,
-                payload["secret"],
-                signing=False,
-                bearer=bearer,
-                allow_private=bool(payload.get("allow_private_instance")),
-            )
         hook = updated.data if updated.ok and isinstance(updated.data, dict) else None
         if hook is None:
             if existing and existing.get("state") == "connected":
@@ -1748,18 +1749,6 @@ async def _finish_subgroup_connect(
             bearer=bearer,
             allow_private=bool(payload.get("allow_private_instance")),
         )
-        if created.status == 400 and str(payload["secret"]).startswith("whsec_"):
-            created = await asyncio.to_thread(
-                gitlab_api.create_group_webhook,
-                payload["instance_url"],
-                payload["group_id"],
-                token,
-                url,
-                payload["secret"],
-                signing=False,
-                bearer=bearer,
-                allow_private=bool(payload.get("allow_private_instance")),
-            )
         hook = created.data if created.ok and isinstance(created.data, dict) else None
         if hook is None:
             if existing and existing.get("state") == "connected":
@@ -2349,11 +2338,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 return {"object": "project.gitlab_webhook", "url": url, "created": False}
         secret = binding.get("secret") or ""
         result = await asyncio.to_thread(gitlab_api.create_webhook, binding, url, secret)
-        if result.status == 400 and secret.startswith("whsec_"):
-            # Instance without signing-token support: plain secret token.
-            result = await asyncio.to_thread(
-                gitlab_api.create_webhook, binding, url, secret, signing=False
-            )
         if result.token_rejected:
             _update(
                 store,

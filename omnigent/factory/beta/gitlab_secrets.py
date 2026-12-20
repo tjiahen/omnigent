@@ -25,7 +25,9 @@ from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 if TYPE_CHECKING:
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
-PROVIDER = "gitlab"
+#: Namespaced so a future per-user GitLab connection (provider
+#: ``"gitlab"``) never lists or vends Factory channel secrets.
+PROVIDER = "factory_gitlab"
 
 #: Payload fields that are secret material wherever they appear in a
 #: GitLab beta doc. Everything else in the payload is metadata.
@@ -127,6 +129,7 @@ def protect(
             # with no cipher there is no row this deployment could read.
             if _cipher() is not None:
                 _credentials(store).delete(owner, PROVIDER, account_id=account)
+                _credentials(store).delete(owner, "gitlab", account_id=account)
             result[field] = None
             result[f"{field}_ref"] = None
     return result
@@ -171,7 +174,7 @@ def resolve(
             continue
         row = _credentials(store).get(
             str(ref.get("user_id") or user_id or "local"),
-            PROVIDER,
+            str(ref.get("provider") or PROVIDER),
             account_id=str(ref["account_id"]),
             with_secret=True,
         )
@@ -204,7 +207,8 @@ def delete_refs(
             else _account(scope, doc_id, field)
         )
         ref_owner = str(ref.get("user_id") or owner) if isinstance(ref, dict) else owner
-        _credentials(store).delete(ref_owner, PROVIDER, account_id=account)
+        provider = str(ref.get("provider") or PROVIDER) if isinstance(ref, dict) else PROVIDER
+        _credentials(store).delete(ref_owner, provider, account_id=account)
 
 
 def env_cipher_hint() -> str:

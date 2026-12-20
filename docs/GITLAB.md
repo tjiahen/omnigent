@@ -175,7 +175,7 @@ then token paste. Without the env app the server logs one startup
 warning and the wizard shows a collapsible note for the service owner;
 paste setup keeps working. Stored GitLab secrets (bot tokens, signing
 secrets, group app secrets, identity proofs) live encrypted in the
-connections table (`provider=gitlab`, `secret_enc` via the credential
+connections table (`provider=factory_gitlab`, `secret_enc` via the credential
 cipher); channel documents carry only a reference. Configure
 `OMNIGENT_CREDENTIAL_CIPHER` (`kms` or `vault`) and its key — without a
 cipher, storing a secret is refused (fail closed, nothing plaintext).
@@ -268,3 +268,32 @@ Channels UI keeps only Stream and Intake rules; health/repair, mapper
 preset, rollback and outbox are deferred (APIs remain, UI returns on
 evidence). Safety gates stay: signed webhook, access floor, observe
 default, one ingress, budget, confidential blanking.
+
+## Permanent surfaces (channel intake)
+
+These names are stored outside Omnigent or in user config, so changing
+them later needs an alias or migration, not a rename:
+
+- Webhook receivers: `/v1/projects/{id}/gitlab/webhooks/{binding}` and
+  `/v1/gitlab/subgroups/{id}/webhooks` (saved in GitLab). Source-explicit
+  `gitlab` paths stay; a generic channel path, if added, aliases these.
+- OAuth redirect: `/v1/gitlab/oauth/callback` (registered in GitLab
+  apps). The per-project callback is legacy setup surface, not the
+  registration to teach new apps.
+- Intake YAML `version: 1`, `intake.gitlab.<event>` with
+  `name/mode/when/do/batch/max_attempts`, plus `budget.wakes_per_day`.
+  `do:` is the instruction to Lead; a v2 schema migrates, never
+  reinterprets v1. CEL variables are Factory names only.
+- Stored codes: doc kinds 122, 124, 126-129, 131-134, 136-137 and
+  audit streams 105-106. Codes 123, 125, 130, 135 are retired
+  prototype codes and are never reused. Secret values live in the
+  connections table under `provider=factory_gitlab`; documents carry
+  references only.
+- Env: `OMNIGENT_GITLAB_INSTANCE`,
+  `OMNIGENT_GITLAB_OAUTH_CLIENT_ID`,
+  `OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET`, `OMNIGENT_CHANNELS_WORKER`.
+- Bot token name `factory-bot` (Developer) and ticket label key
+  `gitlab-author` are visible in GitLab/tickets; keep the namespace.
+- A `whsec_` signing secret never downgrades to plain-token webhook
+  auth. Only an explicitly pasted non-`whsec_` secret uses GitLab's
+  legacy plain token field.

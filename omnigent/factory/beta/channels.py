@@ -313,7 +313,7 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
         wakes = budget.get("wakes_per_day")
         if type(wakes) is not int or not 1 <= wakes <= 10_000:
             raise ValueError("budget.wakes_per_day must be 1 to 10000")
-    if document.get("version") != 1:
+    if type(document.get("version")) is not int or document.get("version") != 1:
         raise ValueError("Intake YAML version must be 1")
     intake = document.get("intake")
     if not isinstance(intake, dict) or set(intake) - {"gitlab"}:

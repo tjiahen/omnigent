@@ -818,6 +818,10 @@ def test_yaml_rejects_unknown_alias_duplicate_and_matches_tab() -> None:
             channels.parse_intake_yaml(
                 yaml_for(f'    issue_opened:\n      do: lead\n      when: "{when}"\n')
             )
+    with pytest.raises(ValueError, match="version must be 1"):
+        channels.parse_intake_yaml(
+            "version: true\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
+        )
     # The merge_request_ alias alone still works and normalises.
     rules = channels.parse_intake_yaml(yaml_for("    merge_request_opened:\n      do: lead\n"))
     assert list(rules) == ["mr_opened"]

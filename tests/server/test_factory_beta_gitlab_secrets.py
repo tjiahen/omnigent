@@ -46,7 +46,7 @@ def test_protect_stores_reference_only_and_resolves(db_uri: str) -> None:
         user_id="alice@example.com",
     )
     assert protected["secret"] is None and protected["service_token"] is None
-    assert protected["secret_ref"]["provider"] == "gitlab"
+    assert protected["secret_ref"]["provider"] == "factory_gitlab"
     assert "whsec-x" not in str(protected) and "glpat-x" not in str(protected)
     resolved = gitlab_secrets.resolve(
         store, protected, scope="p1", doc_id="b1", user_id="alice@example.com"

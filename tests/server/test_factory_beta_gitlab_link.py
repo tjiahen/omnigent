@@ -606,6 +606,8 @@ def test_signed_webhook_standard_vector_and_failures(monkeypatch: pytest.MonkeyP
         "x-gitlab-token": secret,
     }
     assert not gitlab_forwarding.verify_delivery(secret, forged, body)
+    # A whsec_ secret never downgrades to plain-token comparison.
+    assert not gitlab_forwarding.verify_delivery(secret, {"x-gitlab-token": secret}, body)
     # Legacy plain secret still works without a signature header.
     assert gitlab_forwarding.verify_delivery(
         "plain-secret", {"x-gitlab-token": "plain-secret"}, body
@@ -670,13 +672,15 @@ async def test_service_account_validation_and_webhook_signing(
     assert payload["signing_token"] == binding["webhook_secret"]
     assert "token" not in payload
 
-    # Instance without signing support: 400 on signing_token, plain retry.
+    # A 400 never downgrades a whsec_ secret to a plain token retry.
     state["hook_status"] = 400
+    before = len([r for r in requests if r.url.path.endswith("/hooks") and r.method == "POST"])
     fallback = await client.post(f"{_links(project)}/{binding['id']}/webhook")
-    assert fallback.status_code == 409  # both attempts refused by this mock
+    assert fallback.status_code == 409
     hook_posts = [r for r in requests if r.url.path.endswith("/hooks") and r.method == "POST"]
+    assert len(hook_posts) == before + 1
     last = _json.loads(hook_posts[-1].content)
-    assert last["token"] == binding["webhook_secret"] and "signing_token" not in last
+    assert last["signing_token"] == binding["webhook_secret"] and "token" not in last
 
 
 @pytest.mark.asyncio
@@ -747,9 +751,11 @@ async def test_create_bot_token_flow_and_fallback(
     store = app.state.factory.beta
     docs = store.list_docs(project, "gitlab_binding", limit=10).items
     assert docs and docs[0].payload["service_token"] is None
-    assert docs[0].payload["service_token_ref"]["provider"] == "gitlab"
+    assert docs[0].payload["service_token_ref"]["provider"] == "factory_gitlab"
     assert "glpat-bot-token" not in str(docs[0].payload)
-    assert gitlab_link._binding(store, project, binding["id"])["service_token"] == "glpat-bot-token"
+    assert (
+        gitlab_link._binding(store, project, binding["id"])["service_token"] == "glpat-bot-token"
+    )
     assert "glpat-maintainer-secret" not in str(docs[0].payload)
     listed = await client.get(_links(project))
     audit = await client.get(f"/v1/projects/{project}/gitlab/audit")
