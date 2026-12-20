@@ -244,20 +244,9 @@ describe("FactoryProjectChannels", () => {
     expect(screen.queryByText("Pipeline failed")).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Observe" }));
     expect(await screen.findByText("Pipeline failed")).toBeTruthy();
-    // Health section.
-    fireEvent.click(screen.getByRole("button", { name: "Health" }));
-    expect(await screen.findByText(/bot configured \(factory-bot\)/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Check channel health/ }));
-    expect(await screen.findByText(/✗ webhook: No webhook/)).toBeTruthy();
-    expect(screen.getByText(/\? merge_gate: Merge-gate prerequisite unknown/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Repair channel/ }));
-    expect(await screen.findByText(/repair webhook: Webhook created/)).toBeTruthy();
-    // Setup section: mapper preset locked, custom mapper disabled with reason.
-    fireEvent.click(screen.getByRole("button", { name: "Setup" }));
-    expect(await screen.findByText("Manage in Connections")).toBeTruthy();
-    expect(screen.getByText(/Event mapping \(GitLab preset\)/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Edit custom mapper" })).toBeDisabled();
-    expect(screen.getByText(/sandboxed test mode/)).toBeTruthy();
+    // Tracer MVP: no Health/Setup sections.
+    expect(screen.queryByRole("button", { name: "Health" })).not.toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Setup" })).not.toBeTruthy();
     // Intake rules section + editor.
     fireEvent.click(screen.getByRole("button", { name: "Intake rules" }));
     fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));

@@ -250,3 +250,10 @@ request. Expired subgroup tokens and missing group webhooks show
 `needs_repair` and block selection until an admin reconnects. Use
 **Recheck access** in the picker after access changes: repos below
 the subgroup floor are disabled and their deliveries ignored.
+
+**Tracer MVP.** The supported path is subgroup paste → select eligible
+repo → observe stream → flip `pipeline_failed` live → Lead envelope.
+Channels UI keeps only Stream and Intake rules; health/repair, mapper
+preset, rollback and outbox are deferred (APIs remain, UI returns on
+evidence). Safety gates stay: signed webhook, access floor, observe
+default, one ingress, budget, confidential blanking.
