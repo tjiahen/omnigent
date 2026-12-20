@@ -125,15 +125,14 @@ export function FactorySubgroupPicker({
 
   const breadcrumb =
     subgroups.data?.admin_breadcrumb ??
-    "Ask an Omnigent admin to connect the GitLab subgroup in Settings → Administration → GitLab subgroups.";
+    "Ask an Omnigent admin to connect the GitLab subgroup in Settings → Admin → Channels.";
 
   return (
-    <div className="border-border mt-4 flex flex-col gap-3 rounded-lg border p-4 text-sm">
+    <div className="flex flex-col gap-3 text-sm">
       <div>
-        <p className="font-medium">Add repos</p>
-        <p className="text-muted-foreground mt-0.5">
-          Pick repos from a connected subgroup, or add one repo directly. Channels start in
-          observe mode.
+        <p className="text-muted-foreground">
+          Pick repos from a connected subgroup, or add one repo directly. Channels start in observe
+          mode.
         </p>
         <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label="Repo source">
           <Button
@@ -142,7 +141,7 @@ export function FactorySubgroupPicker({
             aria-pressed={source === "subgroup"}
             onClick={() => setSource("subgroup")}
           >
-            Connected subgroup (recommended)
+            Connected subgroup — recommended
           </Button>
           <Button
             size="sm"
@@ -158,8 +157,8 @@ export function FactorySubgroupPicker({
       {source === "instance" ? (
         <div className="flex flex-col items-start gap-2">
           <p className="text-muted-foreground">
-            Add one repo directly — for repos outside a connected subgroup, or a subgroup an
-            admin has not connected yet.
+            Add one repo directly — for repos outside a connected subgroup, or a subgroup an admin
+            has not connected yet.
           </p>
           <Button size="sm" onClick={() => onInstanceSetup?.()}>
             Add single repo
@@ -190,7 +189,7 @@ export function FactorySubgroupPicker({
           <label className="flex flex-col gap-1">
             Subgroup
             <select
-              aria-label="Connected subgroup"
+              aria-label="Subgroup"
               className="border-border bg-background rounded-md border px-2 py-1.5"
               value={selectedSubgroup?.id ?? ""}
               onChange={(event) => {
@@ -211,8 +210,8 @@ export function FactorySubgroupPicker({
             </select>
           </label>
           <p className="text-muted-foreground">
-            Setup detail: one bot ({selectedSubgroup?.bot_username ?? "subgroup bot"}) is shared
-            by this subgroup. Enter your token and your repos load automatically.
+            Setup detail: one bot ({selectedSubgroup?.bot_username ?? "subgroup bot"}) is shared by
+            this subgroup. Enter your token and your repos load automatically.
           </p>
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex min-w-64 flex-1 flex-col gap-1">
@@ -236,7 +235,11 @@ export function FactorySubgroupPicker({
               variant="ghost"
               disabled={!token || recheck.isPending}
               onClick={() => {
-                if (window.confirm("Recheck access? Channels you selected whose access was revoked will be disabled."))
+                if (
+                  window.confirm(
+                    "Recheck access? Channels you selected whose access was revoked will be disabled.",
+                  )
+                )
                   recheck.mutate();
               }}
             >

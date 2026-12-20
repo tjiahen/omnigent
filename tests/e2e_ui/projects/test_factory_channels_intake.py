@@ -654,10 +654,14 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
             timeout=60_000
         )
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="+ New channel").click()
+        page.get_by_role("button", name="Add channel").click()
+        expect(page.get_by_role("dialog", name="Add channel")).to_be_visible(timeout=30_000)
+        page.get_by_role("button", name="Single repo fallback").click()
+        page.get_by_role("button", name="Add single repo").click()
         expect(page.get_by_role("dialog", name="New channel")).to_be_visible(timeout=30_000)
         expect(page.get_by_text("Slack", exact=False)).to_have_count(0)
         page.get_by_role("button", name="GitLab — merge requests, work items, pipelines").click()
+        page.get_by_label("Self-managed GitLab").click()
         expect(page.locator('input[aria-label="Wizard instance URL"]')).to_be_visible(
             timeout=30_000
         )
@@ -833,14 +837,15 @@ def test_channel_onboarding_admin_subgroup_to_live(
             trust_env=False,
         ).raise_for_status()
 
-        # 1. Admin: Administration subgroup paste service token + whsec.
+        # 1. Admin → Channels: subgroup paste service token + whsec.
         page.set_default_timeout(30_000)
-        page.goto(f"{base_url}/settings/admin", wait_until="domcontentloaded")
-        expect(page.get_by_role("heading", name="Admin settings")).to_be_visible(timeout=60_000)
+        page.goto(f"{base_url}/settings/admin-channels", wait_until="domcontentloaded")
+        expect(page.get_by_role("heading", name="Channels")).to_be_visible(timeout=60_000)
         heading = page.get_by_text("GitLab subgroups (admin)")
         expect(heading).to_be_visible(timeout=60_000)
         heading.scroll_into_view_if_needed()
         page.wait_for_timeout(_BEAT_MS)
+        page.get_by_label("Self-managed GitLab").click()
         page.get_by_label("Subgroup instance URL").fill(gitlab.base_url)
         page.get_by_label("Subgroup path").fill("innersource")
         page.get_by_label("Subgroup ID").fill("100")
@@ -860,22 +865,25 @@ def test_channel_onboarding_admin_subgroup_to_live(
         receiver_path = urlparse(hooks[0]["body"]["url"]).path
         assert _SERVICE_TOKEN not in page.content()
 
-        # 2. Factory user: Add repos via connected subgroup, maintainer check.
+        # 2. Factory user: Add channel popup, connected subgroup, maintainer check.
         page.goto(
             f"{base_url}/projects/{name}?projectId={project_id}&tab=channels",
             wait_until="domcontentloaded",
         )
-        expect(page.get_by_text("Add repos")).to_be_visible(timeout=60_000)
-        page.get_by_text("Add repos").scroll_into_view_if_needed()
+        add_channel = page.get_by_role("button", name="Add channel")
+        expect(add_channel).to_be_visible(timeout=60_000)
+        add_channel.scroll_into_view_if_needed()
+        add_channel.click()
+        expect(page.get_by_role("dialog", name="Add channel")).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         expect(
-            page.get_by_role("button", name="Connected subgroup (recommended)")
+            page.get_by_role("button", name="Connected subgroup — recommended")
         ).to_be_visible()
         expect(page.get_by_role("button", name="Single repo fallback")).to_be_visible()
         page.get_by_role("button", name="Single repo fallback").click()
         expect(page.get_by_role("button", name="Add single repo")).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Connected subgroup (recommended)").click()
+        page.get_by_role("button", name="Connected subgroup — recommended").click()
         page.get_by_label("Maintainer token for subgroup repos").fill(_MAINTAINER_TOKEN)
         # Maintainer repos auto-load after token entry; no List button.
         expect(page.get_by_text("innersource/payments-api")).to_be_visible(timeout=30_000)

@@ -179,21 +179,32 @@ describe("settingsNavGroups", () => {
     expect(ids(false, false)).not.toContain("notifications");
   });
 
-  it("includes the Admin group (Members / Policies / Sharing) for any admin, in accounts OR OIDC mode", () => {
+  it("includes the Admin group (Channels / Members / Policies / Sharing) for any admin, in accounts OR OIDC mode", () => {
     const ids = (accountsEnabled: boolean, isAdmin: boolean) =>
       settingsNavGroups(accountsEnabled, false, isAdmin)
         .flatMap((g) => g.items)
         .map((i) => i.id);
     // Non-admin → no admin items, regardless of auth mode.
+    expect(ids(true, false)).not.toContain("admin-channels");
     expect(ids(true, false)).not.toContain("members");
     expect(ids(false, false)).not.toContain("members");
     // Admin on an accounts deploy → all appear, grouped under "Admin".
     const accountsAdmin = settingsNavGroups(true, false, true).find((g) => g.title === "Admin");
-    expect(accountsAdmin?.items.map((i) => i.id)).toEqual(["members", "policies", "sharing"]);
+    expect(accountsAdmin?.items.map((i) => i.id)).toEqual([
+      "admin-channels",
+      "members",
+      "policies",
+      "sharing",
+    ]);
     // Admin under OIDC (accountsEnabled false) → still appears. This is the
     // #1489 fix: OIDC previously had no admin chrome at all.
     const oidcAdmin = settingsNavGroups(false, false, true).find((g) => g.title === "Admin");
-    expect(oidcAdmin?.items.map((i) => i.id)).toEqual(["members", "policies", "sharing"]);
+    expect(oidcAdmin?.items.map((i) => i.id)).toEqual([
+      "admin-channels",
+      "members",
+      "policies",
+      "sharing",
+    ]);
   });
 
   it("drops Members and Sharing from the Admin group in single-user mode, keeping Policies", () => {
@@ -203,7 +214,7 @@ describe("settingsNavGroups", () => {
     const singleUserAdmin = settingsNavGroups(false, false, true, true).find(
       (g) => g.title === "Admin",
     );
-    expect(singleUserAdmin?.items.map((i) => i.id)).toEqual(["policies"]);
+    expect(singleUserAdmin?.items.map((i) => i.id)).toEqual(["admin-channels", "policies"]);
   });
 
   it("includes the Sandbox Integrations item only when a connection is enabled", () => {
@@ -405,6 +416,10 @@ describe("SettingsSidebarBody", () => {
     mocks.accountsEnabled = true;
     mocks.isAdmin = true;
     renderBody();
+    expect(screen.getByTestId("settings-nav-admin-channels")).toHaveAttribute(
+      "href",
+      "/settings/admin-channels",
+    );
     const members = screen.getByTestId("settings-nav-members");
     const policies = screen.getByTestId("settings-nav-policies");
     expect(members).toHaveAttribute("href", "/settings/members");
@@ -446,6 +461,7 @@ describe("SettingsSidebarBody", () => {
     mocks.accountsEnabled = true;
     mocks.isAdmin = false;
     renderBody();
+    expect(screen.queryByTestId("settings-nav-admin-channels")).toBeNull();
     expect(screen.queryByTestId("settings-nav-members")).toBeNull();
     expect(screen.queryByTestId("settings-nav-policies")).toBeNull();
   });
@@ -482,6 +498,13 @@ describe("useSettingsRoute", () => {
     expect(routeHook("/settings/admin")).toEqual({
       inSettings: true,
       section: enabled ? "admin" : "general",
+    });
+  });
+
+  it("accepts the Admin Channels route", () => {
+    expect(routeHook("/settings/admin-channels")).toEqual({
+      inSettings: true,
+      section: "admin-channels",
     });
   });
 

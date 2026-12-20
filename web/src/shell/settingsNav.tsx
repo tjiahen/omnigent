@@ -20,6 +20,7 @@ import {
   PaletteIcon,
   PanelRightOpenIcon,
   PlugIcon,
+  RadioTowerIcon,
   SettingsIcon,
   Share2Icon,
   ShieldCheckIcon,
@@ -55,6 +56,7 @@ export type SettingsSectionId =
   | "managed-memory"
   | "account"
   | "admin"
+  | "admin-channels"
   | "members"
   | "policies"
   | "sharing"
@@ -76,6 +78,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "managed-memory",
   "account",
   "admin",
+  "admin-channels",
   "members",
   "policies",
   "sharing",
@@ -185,6 +188,9 @@ export function settingsNavGroups(
   if ((isAdmin || isSingleUser) && adminGeneralEnabled) {
     adminItems.push({ id: "admin", label: "General", icon: SettingsIcon });
   }
+  if (isAdmin || isSingleUser) {
+    adminItems.push({ id: "admin-channels", label: "Channels", icon: RadioTowerIcon });
+  }
   if (isAdmin) {
     // Members (manage other accounts) and Sharing (grant sessions to other
     // users) have no meaning in single-user mode — there are no other users —
@@ -282,7 +288,7 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
   // `/v1/me` (mode-agnostic) so the group appears for admins under OIDC too,
   // not just accounts deploys. Non-admins never see it.
   const isAdmin = useIsAdmin();
-  // GitLab subgroup admin setup lives here even without sandbox providers.
+  // Sandbox Integrations stays visible even without sandbox providers.
   const integrationsEnabled = info !== "loading";
   const mcpEnabled = info !== "loading" && (info.enabled_connections ?? []).includes("mcp");
   return settingsNavGroups(

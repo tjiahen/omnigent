@@ -51,8 +51,23 @@ afterEach(() => {
 
 describe("GitLabSubgroupsSettings", () => {
   it("admin connects subgroup by pasting service token and webhook secret", async () => {
+    vi.mocked(factoryApi.listGitLabSubgroupsAdmin).mockResolvedValueOnce({
+      data: [],
+      env: { default_instance_url: null },
+    } as never);
     render(<GitLabSubgroupsSettings />);
     expect(await screen.findByText(/No GitLab OAuth app is needed/)).toBeTruthy();
+    // GitLab.com default: no URL or private-network checkbox.
+    expect(screen.getByLabelText("GitLab.com (default)")).toBeChecked();
+    expect(screen.queryByLabelText("Subgroup instance URL")).not.toBeTruthy();
+    expect(screen.queryByLabelText("Allow private GitLab instance")).not.toBeTruthy();
+    expect(screen.getByText(/Signing secret: leave blank — we create the webhook/)).toBeTruthy();
+    expect(screen.getByText(/Paste only if an existing GitLab webhook/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Self-managed GitLab"));
+    expect(screen.getByLabelText("Subgroup instance URL")).toHaveValue("");
+    expect(screen.getByText("Allow private/internal network address")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("GitLab.com (default)"));
+    expect(screen.queryByLabelText("Subgroup instance URL")).not.toBeTruthy();
     fireEvent.change(screen.getByLabelText("Subgroup path"), {
       target: { value: "innersource" },
     });
@@ -73,6 +88,7 @@ describe("GitLabSubgroupsSettings", () => {
         group_id: 7,
         group_path: "innersource",
         min_access_level: 30,
+        instance_url: "https://gitlab.com",
         webhook_secret: "whsec_test-secret",
       }),
     );

@@ -1,8 +1,13 @@
 // Admin setup for GitLab subgroups: connect once, factory users pick repos.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import {
+  GitLabInstancePicker,
+  PUBLIC_GITLAB_URL,
+  gitLabInstanceKindForUrl,
+  type GitLabInstanceKind,
+} from "@/components/GitLabInstancePicker";
 import {
   connectGitLabSubgroup,
   disconnectGitLabSubgroup,
@@ -16,7 +21,9 @@ import { getCurrentIsAdmin } from "@/lib/identity";
 export function GitLabSubgroupsSettings() {
   const [data, setData] = useState<GitLabSubgroups | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [instanceUrl, setInstanceUrl] = useState("https://gitlab.com");
+  const [instanceKind, setInstanceKind] = useState<GitLabInstanceKind>("public");
+  const [selfManagedUrl, setSelfManagedUrl] = useState("");
+  const instanceTouched = useRef(false);
   const [groupId, setGroupId] = useState("");
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
@@ -31,8 +38,10 @@ export function GitLabSubgroupsSettings() {
     try {
       const result = await listGitLabSubgroupsAdmin();
       setData(result);
-      if (instanceUrl === "https://gitlab.com" && result.env.default_instance_url) {
-        setInstanceUrl(result.env.default_instance_url);
+      const fallback = result.env.default_instance_url;
+      if (fallback && !instanceTouched.current) {
+        setInstanceKind(gitLabInstanceKindForUrl(fallback));
+        if (gitLabInstanceKindForUrl(fallback) === "self-managed") setSelfManagedUrl(fallback);
       }
     } catch (error) {
       setNotice(writeErrorMessage(error));
@@ -49,19 +58,19 @@ export function GitLabSubgroupsSettings() {
         <p className="font-medium">GitLab subgroups</p>
         <p className="text-muted-foreground mt-1">
           Only an Omnigent admin can connect a subgroup. Ask an admin to connect it here; then
-          factory users pick repos at the admin-set access level in Channels. Single-repo
-          fallback still works.
+          factory users pick repos at the admin-set access level in Channels. Single-repo fallback
+          still works.
         </p>
       </div>
     );
   }
 
   const body = () => ({
-    instance_url: instanceUrl.trim(),
+    instance_url: instanceKind === "public" ? PUBLIC_GITLAB_URL : selfManagedUrl.trim(),
     group_id: Number(groupId),
     group_path: groupPath.trim(),
     min_access_level: minAccessLevel,
-    ...(allowPrivate ? { allow_private_instance: true } : {}),
+    ...(instanceKind === "self-managed" && allowPrivate ? { allow_private_instance: true } : {}),
   });
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -80,10 +89,10 @@ export function GitLabSubgroupsSettings() {
       <div>
         <p className="font-medium">GitLab subgroups (admin)</p>
         <p className="text-muted-foreground mt-1">
-          Connect each root subgroup once by pasting its service-account token. No GitLab OAuth
-          app is needed for subgroups. Factory installs the signed group webhook for the one
-          subgroup bot, shared by every factory and repo. Factory users then select repos at the
-          minimum access you set. Multiple subgroups are allowed.
+          Connect each root subgroup once by pasting its service-account token. No GitLab OAuth app
+          is needed for subgroups. Factory installs the signed group webhook for the one subgroup
+          bot, shared by every factory and repo. Factory users then select repos at the minimum
+          access you set. Multiple subgroups are allowed.
         </p>
       </div>
       {notice && <p role="status">{notice}</p>}
@@ -141,7 +150,12 @@ export function GitLabSubgroupsSettings() {
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
-                    if (!window.confirm(`Disconnect ${subgroup.group_path}? Selected repo channels will be disabled.`)) return;
+                    if (
+                      !window.confirm(
+                        `Disconnect ${subgroup.group_path}? Selected repo channels will be disabled.`,
+                      )
+                    )
+                      return;
                     await disconnectGitLabSubgroup(subgroup.id);
                     setNotice(
                       "Subgroup disconnected. Selected repo channels are disabled until reconnected.",
@@ -160,15 +174,6 @@ export function GitLabSubgroupsSettings() {
         )}
       </ul>
       <div className="grid gap-2 sm:grid-cols-2">
-        <label className="flex flex-col gap-1">
-          Instance URL
-          <Input
-            aria-label="Subgroup instance URL"
-            value={instanceUrl}
-            onChange={(event) => setInstanceUrl(event.target.value)}
-            placeholder="https://gitlab.com"
-          />
-        </label>
         <label className="flex flex-col gap-1">
           Subgroup path
           <Input
@@ -200,15 +205,24 @@ export function GitLabSubgroupsSettings() {
             <option value={50}>Owner</option>
           </select>
         </label>
-        <label className="flex items-center gap-2 pt-6">
-          <Checkbox
-            aria-label="Allow private GitLab instance"
-            checked={allowPrivate}
-            onCheckedChange={(checked) => setAllowPrivate(checked === true)}
-          />
-          Private/self-hosted instance (allow private address)
-        </label>
       </div>
+      <GitLabInstancePicker
+        name="subgroup-instance-kind"
+        kind={instanceKind}
+        onKindChange={(kind) => {
+          instanceTouched.current = true;
+          setInstanceKind(kind);
+        }}
+        selfManagedUrl={selfManagedUrl}
+        onSelfManagedUrlChange={(url) => {
+          instanceTouched.current = true;
+          setSelfManagedUrl(url);
+        }}
+        allowPrivate={allowPrivate}
+        onAllowPrivateChange={setAllowPrivate}
+        urlLabel="Subgroup instance URL"
+        privateLabel="Allow private GitLab instance"
+      />
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex min-w-64 flex-1 flex-col gap-1">
           Service-account token
@@ -220,14 +234,18 @@ export function GitLabSubgroupsSettings() {
           />
         </label>
         <label className="flex min-w-64 flex-1 flex-col gap-1">
-          Webhook signing secret (optional)
+          Signing secret (optional)
           <Input
             aria-label="Subgroup webhook signing secret"
             type="password"
             value={webhookSecret}
             onChange={(event) => setWebhookSecret(event.target.value)}
-            placeholder="whsec_… or blank to generate"
+            placeholder="whsec_…"
           />
+          <span className="text-muted-foreground text-xs">
+            Signing secret: leave blank — we create the webhook. Paste only if an existing GitLab
+            webhook already uses this secret.
+          </span>
         </label>
         <label className="flex flex-col gap-1">
           Token expiry (optional)
@@ -241,7 +259,13 @@ export function GitLabSubgroupsSettings() {
         <Button
           size="sm"
           variant="outline"
-          disabled={busy || !groupId || !groupPath || !token}
+          disabled={
+            busy ||
+            !groupId ||
+            !groupPath ||
+            !token ||
+            (instanceKind === "self-managed" && !selfManagedUrl.trim())
+          }
           onClick={() =>
             void run(async () => {
               const result = await connectGitLabSubgroup({

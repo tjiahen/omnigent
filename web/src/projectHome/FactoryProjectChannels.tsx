@@ -5,6 +5,13 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
@@ -167,6 +174,7 @@ export function FactoryProjectChannels({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [addChannelOpen, setAddChannelOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("channel"),
   );
@@ -295,22 +303,14 @@ export function FactoryProjectChannels({
               </SelectContent>
             </Select>
             {canManage && (
-              <Button size="sm" onClick={() => setWizardOpen(true)}>
-                + New channel
+              <Button size="sm" onClick={() => setAddChannelOpen(true)}>
+                Add channel
               </Button>
             )}
           </div>
         )}
       </div>
       {oauthMessage && <p className="mt-2 text-sm">{oauthMessage}</p>}
-      {canManage && (
-        <FactorySubgroupPicker
-          projectId={projectId}
-          active={active}
-          onCreated={setSelectedId}
-          onInstanceSetup={() => setWizardOpen(true)}
-        />
-      )}
       {notice && !editingIntake && <p className="mt-2 text-sm">{notice}</p>}
 
       {!channel && !links.isPending ? (
@@ -321,8 +321,8 @@ export function FactoryProjectChannels({
             red pipelines will show up here before anything acts.
           </p>
           {canManage && (
-            <Button size="sm" onClick={() => setWizardOpen(true)}>
-              + New channel
+            <Button size="sm" onClick={() => setAddChannelOpen(true)}>
+              Add channel
             </Button>
           )}
         </div>
@@ -565,6 +565,32 @@ export function FactoryProjectChannels({
           </div>
         </div>
       )}
+
+      <Dialog open={addChannelOpen} onOpenChange={setAddChannelOpen}>
+        <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Add channel</DialogTitle>
+            <DialogDescription>
+              Pick repos from a connected subgroup, or add one repo directly.
+            </DialogDescription>
+          </DialogHeader>
+          {canManage && (
+            <FactorySubgroupPicker
+              projectId={projectId}
+              active={active && addChannelOpen}
+              onCreated={(linkId) => {
+                setSelectedId(linkId);
+                setAddChannelOpen(false);
+                setNotice("Channel added in observe mode.");
+              }}
+              onInstanceSetup={() => {
+                setAddChannelOpen(false);
+                setWizardOpen(true);
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
 
       <FactoryNewChannelWizard
         projectId={projectId}

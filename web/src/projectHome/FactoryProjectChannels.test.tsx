@@ -208,24 +208,31 @@ describe("FactoryProjectChannels", () => {
         <FactoryProjectChannels projectId="project-1" active canManage />
       </QueryClientProvider>,
     );
-    // Top switcher (repo + status) and New channel stay available with
+    // Top switcher (repo + status) and Add channel stay available with
     // multiple GitLab channels linked.
     const switcher = await screen.findByLabelText("Switch channel");
     expect(switcher.textContent).toContain("group/project");
     expect(switcher.textContent).toContain("active");
-    expect(screen.getByRole("button", { name: "+ New channel" })).toBeTruthy();
-    expect(await screen.findByText("Add repos")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Connected subgroup (recommended)" })).toBeTruthy();
+    // Setup form is not on the page: Add channel opens it as a popup.
+    expect(
+      screen.queryByRole("button", { name: "Connected subgroup — recommended" }),
+    ).not.toBeTruthy();
+    expect(screen.queryByLabelText("Developer token for subgroup repos")).not.toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add channel" }));
+    expect(await screen.findByRole("dialog", { name: "Add channel" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connected subgroup — recommended" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Single repo fallback" })).toBeTruthy();
-    expect(screen.getByLabelText("Connected subgroup")).toHaveValue("subgroup-1");
+    expect(await screen.findByRole("combobox", { name: "Subgroup" })).toHaveValue("subgroup-1");
     fireEvent.change(screen.getByLabelText("Developer token for subgroup repos"), {
       target: { value: "maintainer-secret" },
     });
     expect(await screen.findByText("innersource/new-repo")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("Select innersource/new-repo"));
     fireEvent.click(screen.getByRole("button", { name: "Select repos (observe)" }));
-    expect(await screen.findByText(/Selected 1 repo channel/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Single repo fallback" }));
+    expect(await screen.findByText(/Channel added in observe mode/)).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Add channel" })).not.toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add channel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Single repo fallback" }));
     fireEvent.click(screen.getByRole("button", { name: "Add single repo" }));
     expect(await screen.findByText("New channel")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
@@ -259,10 +266,16 @@ describe("FactoryProjectChannels", () => {
     expect(screen.getByRole("button", { name: "Edit intake" })).toBeTruthy();
   });
 
-  it("empty state offers New channel wizard, GitLab only", async () => {
+  it("empty state offers Add channel popup, GitLab only", async () => {
     vi.mocked(factoryApi.listGitLabLinks).mockResolvedValue({
       data: [],
       next_cursor: null,
+    } as never);
+    vi.mocked(factoryApi.listGitLabOAuthApps).mockResolvedValue({
+      data: [],
+      redirect_uri: "https://x/v1/projects/project-1/gitlab/oauth/callback",
+      env: { configured: false, instance_url: null, default_instance_url: null },
+      env_redirect_uri: "https://x/v1/gitlab/oauth/callback",
     } as never);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -270,15 +283,22 @@ describe("FactoryProjectChannels", () => {
         <FactoryProjectChannels projectId="project-1" active canManage />
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "+ New channel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add channel" }));
+    expect(await screen.findByRole("dialog", { name: "Add channel" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Single repo fallback" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add single repo" }));
     expect(await screen.findByText("New channel")).toBeTruthy();
     expect(screen.queryByText(/Slack/)).not.toBeTruthy();
     expect(screen.queryByText(/Custom webhook mapper/)).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /GitLab — merge requests/ }));
-    expect(screen.getByLabelText("Wizard instance URL")).toHaveValue("https://gitlab.example.com");
-    fireEvent.change(screen.getByLabelText("Wizard instance URL"), {
-      target: { value: "https://gitlab.com" },
-    });
+    expect(screen.getByLabelText("GitLab.com (default)")).toBeChecked();
+    expect(screen.queryByLabelText("Wizard instance URL")).not.toBeTruthy();
+    expect(screen.queryByLabelText("Wizard allow private instance")).not.toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Self-managed GitLab"));
+    expect(screen.getByLabelText("Wizard instance URL")).toHaveValue("");
+    expect(screen.getByText("Allow private/internal network address")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("GitLab.com (default)"));
+    expect(screen.queryByLabelText("Wizard instance URL")).not.toBeTruthy();
     fireEvent.change(screen.getByLabelText("Wizard GitLab project ID"), {
       target: { value: "43" },
     });
@@ -287,6 +307,7 @@ describe("FactoryProjectChannels", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Link repo" }));
     expect(await screen.findByText(/Connect the bot/)).toBeTruthy();
+    expect(screen.getByText(/Signing secret: we create the webhook/)).toBeTruthy();
     expect(factoryApi.linkGitLabProject).toHaveBeenCalledWith(
       "project-1",
       expect.objectContaining({ instance_url: "https://gitlab.com" }),

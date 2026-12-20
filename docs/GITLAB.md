@@ -226,8 +226,7 @@ Admin setup and factory selection are separate:
 
 1. No GitLab OAuth app is needed for subgroup setup. (The env OAuth app
    above is only for single-repo fallback.)
-2. Omnigent admin opens **Settings → Administration
-   → GitLab subgroups** and connects each root subgroup once by pasting
+2. Omnigent admin opens **Settings → Admin → Channels** and connects each root subgroup once by pasting
    its service-account token, plus an optional webhook signing secret
    (`whsec_…`; blank generates one), and sets the minimum GitLab access needed
    to select a repo: Developer, Maintainer (default), or Owner. The
