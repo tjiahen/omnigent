@@ -156,7 +156,7 @@ class DocKind:
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
     :param project_total_cap: Shared total allowed when this kind inserts a new key.
-        Build rows stop at 40,000 so ordinary writes retain headroom.
+        High-volume rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
@@ -322,7 +322,7 @@ DOC_KINDS: dict[str, DocKind] = {
     # Code 121 was briefly shared with mandate_outcome in an unreleased
     # prototype; bindings written then are unreadable as bindings and must
     # be re-linked. Never reuse 121 for a binding again.
-    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID)),
+    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID), project_total_cap=40_000),
     # Hash of instance URL + GitLab project id, so each GitLab project is linked
     # to one Factory project in the workspace. The URL itself is in the payload.
     "gitlab_project": DocKind(
@@ -341,10 +341,11 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         writes_per_second=20,
         burst=100,
+        project_total_cap=40_000,
     ),
     # GitLab work item to Factory ticket, keyed by a hash of instance, project,
     # kind and iid; the mapping itself is in the payload.
-    "gitlab_ticket": DocKind(code=124, cap=20_000, key=key_format(HASH)),
+    "gitlab_ticket": DocKind(code=124, cap=20_000, key=key_format(HASH), project_total_cap=40_000),
     # Two documents per outbound action, enough for 20 an hour over 30 days.
     # One observed channel event decision, keyed by a hash of source + external id.
     "channel_event": DocKind(
@@ -354,6 +355,7 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         writes_per_second=20,
         burst=100,
+        project_total_cap=40_000,
     ),
     # One pending Channels batch per rule + entity, keyed by their hash.
     "channel_batch": DocKind(
@@ -363,6 +365,7 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         writes_per_second=20,
         burst=100,
+        project_total_cap=40_000,
     ),
     # Channels index/claim/state documents, keyed by prefixed shapes:
     # q:<due>:<hash> queue, f:<due>:<hash> batch flush, b:<hash> business
@@ -379,25 +382,31 @@ DOC_KINDS: dict[str, DocKind] = {
             key_format(literal("o"), HASH),
             key_format(literal("m"), HASH),
             key_format(literal("r"), HASH),
+            key_format(literal("g"), HASH),
+            key_format(
+                literal("s"),
+                external_id("inv_created", "[0-9]{10}", "1800000000"),
+                external_id("inv_seq", "[0-9]{20}", "0" * 20),
+                HASH,
+            ),
         ),
         ttl_days=30,
         writes_per_second=20,
         burst=100,
+        project_total_cap=40_000,
+    ),
+    # Projects with channel work, so a restart boot scan finds pending rows
+    # without waiting for the next webhook. Keyed by hash of project id.
+    "channel_registry": DocKind(
+        code=133, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=30
     ),
     # GitLab OAuth application credentials for one instance, keyed by a hash
     # of the instance URL; client secret lives only in the sealed payload.
-    "gitlab_oauth_app": DocKind(code=131, cap=50, key=key_format(HASH)),
+    "gitlab_oauth_app": DocKind(code=131, cap=50, key=key_format(HASH), project_total_cap=40_000),
     # One pending GitLab OAuth setup, keyed by a hash of its state nonce;
     # single-use and short-lived, the payload carries the PKCE verifier.
-    "gitlab_oauth_state": DocKind(code=132, cap=1_000, key=key_format(HASH), ttl_days=1),
-    # One Channels reply draft or send, keyed by a hash of its stable id.
-    "channel_outbox": DocKind(
-        code=130,
-        cap=20_000,
-        key=key_format(HASH),
-        ttl_days=90,
-        writes_per_second=20,
-        burst=100,
+    "gitlab_oauth_state": DocKind(
+        code=132, cap=1_000, key=key_format(HASH), ttl_days=1, project_total_cap=40_000
     ),
     "gitlab_msg": DocKind(
         code=125,
@@ -407,6 +416,7 @@ DOC_KINDS: dict[str, DocKind] = {
             key_format(HOUR, HASH, REPLY_ID),
         ),
         ttl_days=30,
+        project_total_cap=40_000,
     ),
 }
 
