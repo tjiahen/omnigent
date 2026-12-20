@@ -1251,11 +1251,19 @@ export interface GitLabSubgroup {
   webhook_configured: boolean;
   allow_private_instance?: boolean;
   detail?: string | null;
+  oauth_available?: boolean;
+  oauth_app_source?: "group" | "env" | null;
+  identity_linked?: boolean;
+  identity_username?: string | null;
 }
 
 export interface GitLabSubgroups {
   data: GitLabSubgroup[];
-  env: { default_instance_url: string | null };
+  env: {
+    configured?: boolean;
+    instance_url?: string | null;
+    default_instance_url: string | null;
+  };
   is_admin?: boolean;
   admin_breadcrumb?: string;
 }
@@ -1275,6 +1283,33 @@ export function connectGitLabSubgroup(change: {
   allow_private_instance?: boolean;
 }): Promise<GitLabSubgroup> {
   return send("/v1/gitlab/subgroups", "POST", change, true);
+}
+
+export function startGitLabSubgroupOAuth(change: {
+  instance_url: string;
+  group_id: number;
+  group_path: string;
+  min_access_level?: 30 | 40 | 50;
+  allow_private_instance?: boolean;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+}): Promise<{ authorize_url: string; app_source: string; scope: string }> {
+  return send("/v1/gitlab/subgroups/oauth/start", "POST", change, true);
+}
+
+export function startGitLabIdentityOAuth(
+  projectId: string,
+  subgroupId: string,
+): Promise<{ authorize_url: string; app_source: string; scope: string }> {
+  return send(
+    projectPath(
+      projectId,
+      `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/identity/oauth/start`,
+    ),
+    "POST",
+    {},
+    true,
+  );
 }
 
 export function disconnectGitLabSubgroup(id: string): Promise<GitLabSubgroup> {

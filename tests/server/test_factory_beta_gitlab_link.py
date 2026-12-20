@@ -1422,7 +1422,7 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
             "group_path": "innersource",
         },
     )
-    assert oauth_start.status_code in (404, 405)  # subgroup setup is paste-only
+    assert oauth_start.status_code == 400 and "paste" in oauth_start.text.lower()
     invalid_floor = await client.post(
         "/v1/gitlab/subgroups",
         json={
@@ -1583,3 +1583,138 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         json={"maintainer_token": "maintainer-secret"},
     )
     assert refused_select.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_subgroup_oauth_group_app_and_identity_proof(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner OAuth auto-creates bot+webhook; read proof lists/selects repos."""
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlparse
+
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
+    seen: list[tuple[str, str, str | None]] = []
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        auth = request.headers.get("authorization")
+        token = request.headers.get("private-token")
+        seen.append((request.method, path, auth))
+        if path == "/oauth/token":
+            form = parse_qs(request.content.decode())
+            assert form["client_id"] == ["group-client"]
+            assert form["client_secret"] == ["group-secret"]
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "oauth-proof-secret",
+                    "refresh_token": "must-not-store-refresh",
+                    "expires_in": 7200,
+                },
+            )
+        if path == "/api/v4/groups/7":
+            assert auth == "Bearer oauth-proof-secret"
+            return httpx.Response(200, json={"id": 7, "full_path": "innersource"})
+        if path == "/api/v4/groups/7/access_tokens":
+            assert auth == "Bearer oauth-proof-secret"
+            payload = json.loads(request.content)
+            assert payload["scopes"] == ["api"] and payload["access_level"] == 30
+            return httpx.Response(201, json={"id": 9, "token": "group-bot-secret"})
+        if path == "/api/v4/user":
+            if auth == "Bearer oauth-proof-secret":
+                return httpx.Response(200, json={"username": "alice"})
+            assert token == "group-bot-secret"
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path == "/api/v4/groups/7/hooks":
+            assert auth == "Bearer oauth-proof-secret"
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            payload = json.loads(request.content)
+            assert payload["signing_token"].startswith("whsec_")
+            return httpx.Response(201, json={"id": 99})
+        if path == "/api/v4/projects":
+            assert auth == "Bearer oauth-proof-secret"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 42,
+                        "path_with_namespace": "innersource/project",
+                        "permissions": {"project_access": {"access_level": 40}},
+                    }
+                ],
+            )
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 7,
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    assert start.status_code == 200, start.text
+    assert start.json()["app_source"] == "group" and start.json()["scope"] == "api"
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    assert query["scope"] == ["api"]
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "owner-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert done.status_code == 302 and "gitlab_oauth=ok" in done.headers["location"]
+    assert "oauth-proof-secret" not in done.headers["location"]
+    subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    subgroup = subgroups[0]
+    assert subgroup["state"] == "connected" and subgroup["oauth_app_source"] == "group"
+    assert subgroup["identity_linked"] is False
+
+    identity = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/identity/oauth/start",
+        json={},
+    )
+    assert identity.status_code == 200, identity.text
+    assert identity.json()["scope"] == "read_api read_user"
+    query = parse_qs(urlparse(identity.json()["authorize_url"]).query)
+    assert query["scope"] == ["read_api read_user"]
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "user-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert "gitlab_oauth=ok" in done.headers["location"]
+    subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    assert subgroups[0]["identity_linked"] is True
+    assert subgroups[0]["identity_username"] == "alice"
+
+    repos = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list", json={}
+    )
+    assert repos.status_code == 200, repos.text
+    assert [r["gitlab_project_id"] for r in repos.json()["data"]] == [42]
+    selected = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"gitlab_project_ids": [42]},
+    )
+    assert selected.status_code == 200, selected.text
+    store = app.state.factory.beta
+    proof_docs = store.list_docs(
+        gitlab_link.WORKSPACE_SCOPE, gitlab_link.SUBGROUP_PROOF_KIND, limit=10
+    ).items
+    assert len(proof_docs) == 1
+    assert proof_docs[0].payload["scope"] == "read_api read_user"
+    assert "must-not-store-refresh" not in str(proof_docs[0].payload)
+    assert (
+        store.list_docs(
+            gitlab_link.WORKSPACE_SCOPE, gitlab_link.WORKSPACE_OAUTH_STATE_KIND, limit=10
+        ).items
+        == []
+    )

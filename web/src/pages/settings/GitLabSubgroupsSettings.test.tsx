@@ -28,6 +28,11 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     last_delivery_at: null,
     webhook_configured: true,
   })),
+  startGitLabSubgroupOAuth: vi.fn(async () => ({
+    authorize_url: "https://gitlab.example.com/oauth/authorize?state=x",
+    app_source: "group",
+    scope: "api",
+  })),
   connectGitLabSubgroup: vi.fn(async () => ({
     id: "subgroup-1",
     instance_url: "https://gitlab.example.com",
@@ -56,7 +61,9 @@ describe("GitLabSubgroupsSettings", () => {
       env: { default_instance_url: null },
     } as never);
     render(<GitLabSubgroupsSettings />);
-    expect(await screen.findByText(/Connect a subgroup once/)).toBeTruthy();
+    expect(await screen.findByText(/Connect a subgroup once with GitLab OAuth/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connect subgroup with GitLab" })).toBeTruthy();
+    expect(screen.getByLabelText("Group OAuth client ID")).toBeTruthy();
     // GitLab.com default: no URL or private-network checkbox.
     expect(screen.getByLabelText("GitLab.com (default)")).toBeChecked();
     expect(screen.queryByLabelText("Subgroup instance URL")).not.toBeTruthy();

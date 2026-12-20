@@ -12,6 +12,7 @@ import {
   connectGitLabSubgroup,
   disconnectGitLabSubgroup,
   listGitLabSubgroupsAdmin,
+  startGitLabSubgroupOAuth,
   updateGitLabSubgroup,
   writeErrorMessage,
   type GitLabSubgroup,
@@ -28,6 +29,8 @@ export function GitLabSubgroupsSettings() {
   const [groupId, setGroupId] = useState("");
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
   const [allowPrivate, setAllowPrivate] = useState(false);
@@ -59,6 +62,9 @@ export function GitLabSubgroupsSettings() {
     }
   };
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const message = params.get("gitlab_oauth_message");
+    if (message) setNotice(message);
     if (isAdmin) void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin]);
@@ -98,9 +104,10 @@ export function GitLabSubgroupsSettings() {
       <div>
         <p className="text-lg font-semibold">GitLab subgroups</p>
         <p className="text-muted-foreground mt-1">
-          Connect a subgroup once with its service-account token.
+          Connect a subgroup once with GitLab OAuth. Bot and signed webhook are created
+          automatically.
           <br />
-          Factory users can then pick repos from it.
+          Factory users connect GitLab, then pick repos — no maintainer token.
         </p>
       </div>
       {notice && <p role="status">{notice}</p>}
@@ -371,73 +378,134 @@ export function GitLabSubgroupsSettings() {
         urlLabel="Subgroup instance URL"
         privateLabel="Allow private GitLab instance"
       />
-      <div className="flex flex-col gap-4">
-        <label className="flex flex-col gap-1">
-          Service-account token
-          <Input
-            aria-label="Subgroup service-account token"
-            type="password"
-            value={token}
-            onChange={(event) => setToken(event.target.value)}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          Signing secret (optional)
-          <Input
-            aria-label="Subgroup webhook signing secret"
-            type="password"
-            value={webhookSecret}
-            onChange={(event) => setWebhookSecret(event.target.value)}
-            placeholder="whsec_…"
-          />
-          <span className="text-muted-foreground text-xs">
-            Signing secret: leave blank — we create the webhook. Paste only if an existing GitLab
-            webhook already uses this secret.
-          </span>
-        </label>
-        <label className="flex flex-col gap-1">
-          Token expiry (optional)
-          <Input
-            aria-label="Subgroup token expiry"
-            type="date"
-            value={expiresAt}
-            onChange={(event) => setExpiresAt(event.target.value)}
-          />
-        </label>
+      <div className="border-border flex flex-col gap-3 rounded-lg border p-3">
+        <p className="font-medium">Connect with GitLab OAuth</p>
+        <p className="text-muted-foreground">
+          Owner consent creates the subgroup bot and signed group webhook automatically.
+          {data?.env.configured
+            ? " Using the env OAuth app."
+            : " Paste a group-owned OAuth app client id/secret, or use token paste below."}
+        </p>
+        {!data?.env.configured && (
+          <>
+            <label className="flex flex-col gap-1">
+              Group OAuth client ID
+              <Input
+                aria-label="Group OAuth client ID"
+                value={oauthClientId}
+                onChange={(e) => setOauthClientId(e.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              Group OAuth client secret
+              <Input
+                aria-label="Group OAuth client secret"
+                type="password"
+                value={oauthClientSecret}
+                onChange={(e) => setOauthClientSecret(e.target.value)}
+              />
+            </label>
+          </>
+        )}
         <Button
           size="sm"
-          variant="outline"
           disabled={
             busy ||
             !groupId ||
             !groupPath ||
-            !token ||
-            (instanceKind === "self-managed" && !selfManagedUrl.trim())
+            (instanceKind === "self-managed" && !selfManagedUrl.trim()) ||
+            (!data?.env.configured && (!oauthClientId.trim() || !oauthClientSecret.trim()))
           }
           onClick={() =>
             void run(async () => {
-              const result = await connectGitLabSubgroup({
+              const result = await startGitLabSubgroupOAuth({
                 ...body(),
-                token: token.trim(),
-                ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
-                ...(expiresAt
-                  ? { expires_at: Math.floor(new Date(`${expiresAt}T23:59:59`).getTime() / 1000) }
+                ...(oauthClientId.trim()
+                  ? {
+                      oauth_client_id: oauthClientId.trim(),
+                      oauth_client_secret: oauthClientSecret.trim(),
+                    }
                   : {}),
               });
-              setToken("");
-              setWebhookSecret("");
-              setNotice(
-                result.state === "connected"
-                  ? `Connected ${result.group_path}. Factory users can now pick ${result.min_access_label ?? "Maintainer"} repos.`
-                  : (result.detail ?? "Subgroup needs repair."),
-              );
-              await refresh();
+              window.location.assign(result.authorize_url);
             })
           }
         >
-          Connect subgroup
+          Connect subgroup with GitLab
         </Button>
       </div>
+      <details>
+        <summary className="cursor-pointer font-medium">
+          Paste service-account token instead
+        </summary>
+        <div className="mt-3 flex flex-col gap-4">
+          <label className="flex flex-col gap-1">
+            Service-account token
+            <Input
+              aria-label="Subgroup service-account token"
+              type="password"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            Signing secret (optional)
+            <Input
+              aria-label="Subgroup webhook signing secret"
+              type="password"
+              value={webhookSecret}
+              onChange={(event) => setWebhookSecret(event.target.value)}
+              placeholder="whsec_…"
+            />
+            <span className="text-muted-foreground text-xs">
+              Signing secret: leave blank — we create the webhook. Paste only if an existing GitLab
+              webhook already uses this secret.
+            </span>
+          </label>
+          <label className="flex flex-col gap-1">
+            Token expiry (optional)
+            <Input
+              aria-label="Subgroup token expiry"
+              type="date"
+              value={expiresAt}
+              onChange={(event) => setExpiresAt(event.target.value)}
+            />
+          </label>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={
+              busy ||
+              !groupId ||
+              !groupPath ||
+              !token ||
+              (instanceKind === "self-managed" && !selfManagedUrl.trim())
+            }
+            onClick={() =>
+              void run(async () => {
+                const result = await connectGitLabSubgroup({
+                  ...body(),
+                  token: token.trim(),
+                  ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+                  ...(expiresAt
+                    ? { expires_at: Math.floor(new Date(`${expiresAt}T23:59:59`).getTime() / 1000) }
+                    : {}),
+                });
+                setToken("");
+                setWebhookSecret("");
+                setNotice(
+                  result.state === "connected"
+                    ? `Connected ${result.group_path}. Factory users can now pick ${result.min_access_label ?? "Maintainer"} repos.`
+                    : (result.detail ?? "Subgroup needs repair."),
+                );
+                await refresh();
+              })
+            }
+          >
+            Connect subgroup
+          </Button>
+        </div>
+      </details>
     </div>
   );
 }

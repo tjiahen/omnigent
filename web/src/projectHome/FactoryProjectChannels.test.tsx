@@ -155,11 +155,18 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
         expires_at: null,
         last_delivery_at: null,
         webhook_configured: true,
+        oauth_available: true,
+        identity_linked: false,
       },
     ],
     env: { default_instance_url: null },
     is_admin: false,
     admin_breadcrumb: "Ask an Omnigent admin to connect the GitLab subgroup.",
+  })),
+  startGitLabIdentityOAuth: vi.fn(async () => ({
+    authorize_url: "https://gitlab.example.com/oauth/authorize?state=x",
+    app_source: "group",
+    scope: "read_api read_user",
   })),
   listMaintainerRepos: vi.fn(async () => ({
     data: [
@@ -219,6 +226,7 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByRole("dialog", { name: "Add repo" })).toBeTruthy();
     expect(screen.getByText(/1 Repo/)).toBeTruthy();
     expect(await screen.findByText(/Connected · innersource/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connect GitLab" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect a single repo →" })).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Developer token for subgroup repos"), {
       target: { value: "maintainer-secret" },

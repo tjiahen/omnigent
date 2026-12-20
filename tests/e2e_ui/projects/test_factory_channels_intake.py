@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 import pytest
@@ -61,6 +61,30 @@ def channels_server(
         health_timeout=180.0,
     ) as base_url:
         yield base_url, server_tmp
+
+
+@pytest.fixture()
+def oauth_channels_server(
+    built_spa: None, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[str, Path, Any]]:
+    """Server with env GitLab OAuth app pinned to the mock instance."""
+    server_tmp = tmp_path_factory.mktemp("oauth_channels_server")
+    with _MockGitLab() as gitlab:
+        with isolated_local_server(
+            server_tmp,
+            env={
+                "OMNIGENT_FEATURES": "factory,project_kanban",
+                "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
+                "PYTHONPATH": server_pythonpath(_REPO_ROOT),
+                "OMNIGENT_GITLAB_INSTANCE": gitlab.base_url,
+                "OMNIGENT_GITLAB_OAUTH_CLIENT_ID": "env-client",
+                "OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET": "env-secret",
+            },
+            executable=server_executable(),
+            cwd=compat_server_cwd(),
+            health_timeout=180.0,
+        ) as base_url:
+            yield base_url, server_tmp, gitlab
 
 
 def _post(base_url: str, path: str, body: dict[str, Any], **kw: Any) -> dict[str, Any]:
@@ -275,6 +299,33 @@ class _MockGitLab:
                     outer.requests.append(
                         {"method": self.command, "path": path, "token": token, "body": payload}
                     )
+                auth = self.headers.get("Authorization") or ""
+                if path == "/oauth/authorize" and self.command == "GET":
+                    query = parse_qs(urlparse(self.path).query)
+                    redirect = query["redirect_uri"][0]
+                    location = (
+                        redirect
+                        + "?"
+                        + urlencode({"code": "mock-code", "state": query["state"][0]})
+                    )
+                    self.send_response(302)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                    return None
+                if path == "/oauth/token" and self.command == "POST":
+                    return self._reply(
+                        200,
+                        {
+                            "access_token": "oauth-user-token",
+                            "refresh_token": "oauth-refresh",
+                            "expires_in": 7200,
+                        },
+                    )
+                if path == "/api/v4/groups/100/access_tokens" and self.command == "POST":
+                    assert auth == "Bearer oauth-user-token"
+                    return self._reply(201, {"id": 12, "token": _SERVICE_TOKEN, "user_id": 98})
+                if path == "/api/v4/user" and auth == "Bearer oauth-user-token":
+                    return self._reply(200, {"id": 7, "username": "alice"})
                 if path == "/api/v4/user":
                     username = {
                         _BOT_TOKEN: "factory-bot",
@@ -293,7 +344,7 @@ class _MockGitLab:
                     outer.hooks.append(hook)
                     return self._reply(201, {"id": 6, "url": payload.get("url")})
                 if path == "/api/v4/projects" and self.command == "GET":
-                    if token != _MAINTAINER_TOKEN:
+                    if token != _MAINTAINER_TOKEN and auth != "Bearer oauth-user-token":
                         return self._reply(401, {"message": "401 Unauthorized"})
                     return self._reply(
                         200,
@@ -842,7 +893,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
             trust_env=False,
         ).raise_for_status()
 
-        # 1. Admin → Channels: subgroup paste service token + whsec.
+        # 1. Admin → Channels: subgroup OAuth auto-creates bot + webhook.
         page.set_default_timeout(30_000)
         page.goto(f"{base_url}/settings/admin-channels", wait_until="domcontentloaded")
         expect(page.get_by_role("heading", name="Channels")).to_be_visible(timeout=60_000)
@@ -859,18 +910,20 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.get_by_label("Subgroup path").fill("innersource")
         page.get_by_label("Subgroup ID").fill("100")
         page.get_by_label("Allow private GitLab instance").click()
-        page.get_by_label("Subgroup service-account token").fill(_SERVICE_TOKEN)
-        page.get_by_label("Subgroup webhook signing secret").fill(signing_token)
+        page.get_by_label("Group OAuth client ID").fill("group-client")
+        page.get_by_label("Group OAuth client secret").fill("group-secret")
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Connect subgroup").click()
+        page.get_by_role("button", name="Connect subgroup with GitLab").click()
         expect(page.get_by_text("Connected · innersource", exact=False).first).to_be_visible(
             timeout=30_000
         )
         expect(page.get_by_text("Bot factory-bot", exact=False).first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         hooks = gitlab.captured("POST", "/groups/100/hooks")
-        assert len(hooks) == 1 and hooks[0]["token"] == _SERVICE_TOKEN
-        assert hooks[0]["body"]["signing_token"] == signing_token
+        assert len(hooks) == 1
+        signing_token = hooks[0]["body"]["signing_token"]
+        assert signing_token.startswith("whsec_")
+        assert gitlab.captured("POST", "/groups/100/access_tokens")
         receiver_path = urlparse(hooks[0]["body"]["url"]).path
         assert _SERVICE_TOKEN not in page.content()
 
@@ -880,6 +933,12 @@ def test_channel_onboarding_admin_subgroup_to_live(
             wait_until="domcontentloaded",
         )
         add_repo = page.get_by_role("button", name="Add repo")
+        for _attempt in range(4):
+            try:
+                expect(add_repo).to_be_visible(timeout=20_000)
+                break
+            except AssertionError:
+                page.reload(wait_until="domcontentloaded")
         expect(add_repo).to_be_visible(timeout=60_000)
         add_repo.scroll_into_view_if_needed()
         add_repo.click()
@@ -887,8 +946,24 @@ def test_channel_onboarding_admin_subgroup_to_live(
         expect(page.get_by_text("1 Repo", exact=False).first).to_be_visible()
         expect(page.get_by_role("button", name="Connect a single repo →")).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_label("Maintainer token for subgroup repos").fill(_MAINTAINER_TOKEN)
-        # Maintainer repos auto-load after token entry; no List button.
+        page.get_by_role("button", name="Connect GitLab").click()
+        page.wait_for_url("**gitlab_oauth=ok**", timeout=30_000)
+        assert "GitLab+connected+as+alice" in page.url
+        page.goto(
+            f"{base_url}/projects/{name}?projectId={project_id}&tab=channels",
+            wait_until="domcontentloaded",
+        )
+        add_repo = page.get_by_role("button", name="Add repo")
+        for _attempt in range(4):
+            try:
+                expect(add_repo).to_be_visible(timeout=20_000)
+                break
+            except AssertionError:
+                page.reload(wait_until="domcontentloaded")
+        expect(add_repo).to_be_visible(timeout=60_000)
+        add_repo.click()
+        expect(page.get_by_role("dialog", name="Add repo")).to_be_visible(timeout=30_000)
+        # Identity proof auto-loads repos; no maintainer token entered.
         expect(page.get_by_text("innersource/payments-api")).to_be_visible(timeout=30_000)
         expect(page.get_by_text("innersource/payments-web")).to_be_visible()
         page.get_by_label("Search repos you maintain").fill("payments-api")

@@ -10,6 +10,7 @@ import {
   listProjectGitLabSubgroups,
   recheckMaintainerRepos,
   selectSubgroupRepos,
+  startGitLabIdentityOAuth,
   writeErrorMessage,
   type MaintainerRepo,
 } from "@/lib/factoryApi";
@@ -58,9 +59,7 @@ export function FactorySubgroupPicker({
         new Set(result.data.filter((repo) => repo.selected).map((repo) => repo.gitlab_project_id)),
       );
       setNotice(
-        result.data.length
-          ? `Only repos where you are ${accessLabel} or above are listed. Your token is not stored.`
-          : null,
+        result.data.length ? `Only repos where you are ${accessLabel} or above are listed.` : null,
       );
     },
     onError: (error, vars) => {
@@ -74,8 +73,8 @@ export function FactorySubgroupPicker({
   useEffect(() => {
     const selectedId = selectedSubgroup?.id;
     const entered = token.trim();
-    if (!selectedId || entered.length < 8) return;
-    const key = `${selectedId}:${entered}`;
+    if (!selectedId || (entered.length < 8 && !selectedSubgroup?.identity_linked)) return;
+    const key = `${selectedId}:${entered || "identity"}`;
     if (listedFor.current === key) return;
     const timer = setTimeout(() => {
       listedFor.current = key;
@@ -85,7 +84,7 @@ export function FactorySubgroupPicker({
     return () => clearTimeout(timer);
     // list identity changes each render; key guards repeat calls.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedSubgroup?.id, token]);
+  }, [selectedSubgroup?.id, selectedSubgroup?.identity_linked, token]);
   const recheck = useMutation({
     mutationFn: () => recheckMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token.trim()),
     onSuccess: (result) => {
@@ -196,39 +195,63 @@ export function FactorySubgroupPicker({
               Connected · {selectedSubgroup?.group_path} · {accessLabel}+
             </p>
           )}
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="flex min-w-64 flex-1 flex-col gap-1">
-              Your {accessLabel} token (checked once, not stored)
-              <Input
-                aria-label={`${accessLabel} token for subgroup repos`}
-                type="password"
-                value={token}
-                onChange={(event) => {
-                  setToken(event.target.value);
-                  setRepos([]);
-                  setChecked(new Set());
-                  setEmptyDetail(null);
-                  listedFor.current = "";
-                  listSeq.current += 1;
-                }}
-              />
-            </label>
+          {selectedSubgroup?.oauth_available && !selectedSubgroup.identity_linked && (
             <Button
               size="sm"
-              variant="ghost"
-              disabled={!token || recheck.isPending}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    "Recheck access? Channels you selected whose access was revoked will be disabled.",
-                  )
-                )
-                  recheck.mutate();
-              }}
+              onClick={() =>
+                void startGitLabIdentityOAuth(projectId, selectedSubgroup.id)
+                  .then((result) => window.location.assign(result.authorize_url))
+                  .catch((error) => setNotice(writeErrorMessage(error)))
+              }
             >
-              Recheck access
+              Connect GitLab
             </Button>
-          </div>
+          )}
+          {selectedSubgroup?.identity_linked && (
+            <p className="text-muted-foreground">
+              GitLab connected
+              {selectedSubgroup.identity_username
+                ? ` as ${selectedSubgroup.identity_username}`
+                : ""}
+              . Your repos load automatically.
+            </p>
+          )}
+          <details>
+            <summary className="cursor-pointer font-medium">Paste maintainer token instead</summary>
+            <div className="mt-2 flex flex-wrap items-end gap-2">
+              <label className="flex min-w-64 flex-1 flex-col gap-1">
+                Your {accessLabel} token (checked once, not stored)
+                <Input
+                  aria-label={`${accessLabel} token for subgroup repos`}
+                  type="password"
+                  value={token}
+                  onChange={(event) => {
+                    setToken(event.target.value);
+                    setRepos([]);
+                    setChecked(new Set());
+                    setEmptyDetail(null);
+                    listedFor.current = "";
+                    listSeq.current += 1;
+                  }}
+                />
+              </label>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!token || recheck.isPending}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      "Recheck access? Channels you selected whose access was revoked will be disabled.",
+                    )
+                  )
+                    recheck.mutate();
+                }}
+              >
+                Recheck access
+              </Button>
+            </div>
+          </details>
           <label className="flex flex-col gap-1">
             <span className="sr-only">Search repos you maintain</span>
             <Input

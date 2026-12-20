@@ -224,21 +224,23 @@ before raising caps.
 
 Admin setup and factory selection are separate:
 
-1. No GitLab OAuth app is needed for subgroup setup. (The env OAuth app
-   above is only for single-repo fallback.)
-2. Omnigent admin opens **Settings → Admin → Channels** and connects each root subgroup once by pasting
-   its service-account token, plus an optional webhook signing secret
-   (`whsec_…`; blank generates one), and sets the minimum GitLab access needed
-   to select a repo: Developer, Maintainer (default), or Owner. The
-   floor is per subgroup and only an admin can change it. Omnigent
-   installs a signed group webhook and one service-account bot per
-   subgroup, shared by every factory and selected repo; repo channels
-   reference that bot instead of copying its token or minting their own.
-3. Factory owner opens **Channels**, chooses **Connected subgroup** or
-   **Single repo fallback**, then selects the repo. For a
-   subgroup, they enter a token once (checked against the admin-set
-   floor, never stored) and select from the eligible-repo list.
-   Channels start in observe mode.
+1. Register a GitLab OAuth application (group-owned, or the env app
+   above) with redirect URI `<public-url>/v1/gitlab/oauth/callback`.
+   Admin subgroup consent uses scope `api`; factory-user identity
+   linking uses only `read_api read_user`.
+2. Omnigent admin opens **Settings → Admin → Channels**, enters the
+   subgroup, and clicks **Connect subgroup with GitLab** (paste a
+   group-owned app client id/secret, or use the env app). Owner consent
+   auto-creates the one subgroup bot (group access token, Developer)
+   and the signed group webhook; the owner OAuth token is discarded.
+   Paste service-account token + optional signing secret remains the
+   fallback. The admin sets the minimum access to select a repo:
+   Developer, Maintainer (default), or Owner.
+3. Factory owner opens **Channels → Add repo → Connect GitLab**.
+   The resulting short-lived identity proof (sealed, bound to that
+   user + subgroup, no refresh token stored) lists eligible repos via
+   Bearer auth automatically — no maintainer token. Paste maintainer
+   token remains the fallback. Channels start in observe mode.
 4. Single-repo fallback (A) still works for repos outside a connected
    subgroup. One repo has one active ingress: selecting a repo through
    a subgroup (C) disables its per-repo webhook first, and deliveries
@@ -250,7 +252,7 @@ request. Expired subgroup tokens and missing group webhooks show
 **Recheck access** in the picker after access changes: repos below
 the subgroup floor are disabled and their deliveries ignored.
 
-**Tracer MVP.** The supported path is subgroup paste → select eligible
+**Tracer MVP.** The supported path is subgroup OAuth → Connect GitLab → select eligible
 repo → observe stream → flip `pipeline_failed` live → Lead envelope.
 Channels UI keeps only Stream and Intake rules; health/repair, mapper
 preset, rollback and outbox are deferred (APIs remain, UI returns on
