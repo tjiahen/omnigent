@@ -61,15 +61,16 @@ describe("GitLabSubgroupsSettings", () => {
       env: { default_instance_url: null },
     } as never);
     render(<GitLabSubgroupsSettings />);
-    expect(await screen.findByText(/Connect a subgroup once with GitLab OAuth/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Connect subgroup with GitLab" })).toBeTruthy();
+    expect(await screen.findByText(/1 Setup GitLab app/)).toBeTruthy();
+    expect(screen.getByText(/2 Connected/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Setup GitLab app" })).toBeTruthy();
+    expect(screen.getByText(/\/v1\/gitlab\/oauth\/callback/)).toBeTruthy();
+    expect(screen.queryByLabelText("Subgroup service-account token")).not.toBeTruthy();
     expect(screen.getByLabelText("Group OAuth client ID")).toBeTruthy();
     // GitLab.com default: no URL or private-network checkbox.
     expect(screen.getByLabelText("GitLab.com (default)")).toBeChecked();
     expect(screen.queryByLabelText("Subgroup instance URL")).not.toBeTruthy();
     expect(screen.queryByLabelText("Allow private GitLab instance")).not.toBeTruthy();
-    expect(screen.getByText(/Signing secret: leave blank — we create the webhook/)).toBeTruthy();
-    expect(screen.getByText(/Paste only if an existing GitLab webhook/)).toBeTruthy();
     fireEvent.click(screen.getByLabelText("Self-managed GitLab"));
     expect(screen.getByLabelText("Subgroup instance URL")).toHaveValue("");
     expect(screen.getByText("Allow private/internal network address")).toBeTruthy();
@@ -82,6 +83,8 @@ describe("GitLabSubgroupsSettings", () => {
     fireEvent.change(screen.getByLabelText("Minimum access to select a repo"), {
       target: { value: "30" },
     });
+    fireEvent.click(screen.getByRole("button", { name: "Paste token instead" }));
+    expect(screen.getByText(/Signing secret: leave blank — we create the webhook/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Subgroup service-account token"), {
       target: { value: "group-secret" },
     });
@@ -89,7 +92,7 @@ describe("GitLabSubgroupsSettings", () => {
       target: { value: "whsec_test-secret" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Connect subgroup" }));
-    expect(await screen.findByText(/Connected innersource/)).toBeTruthy();
+    expect(await screen.findByText(/Connected · innersource/)).toBeTruthy();
     expect(factoryApi.connectGitLabSubgroup).toHaveBeenCalledWith(
       expect.objectContaining({
         group_id: 7,
@@ -123,8 +126,10 @@ describe("GitLabSubgroupsSettings", () => {
       env: { default_instance_url: null },
     } as never);
     render(<GitLabSubgroupsSettings />);
-    expect(await screen.findByText("Connected · innersource")).toBeTruthy();
-    expect(screen.getByText(/innersource is the GitLab subgroup path/)).toBeTruthy();
+    expect(await screen.findByText("innersource")).toBeTruthy();
+    expect(screen.getByText(/● Connected/)).toBeTruthy();
+    expect(screen.getByText(/Maintainer\+ · bot factory-bot/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connect subgroup with GitLab" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Edit connection" }));
     expect(screen.getByLabelText("Edit subgroup instance URL")).toHaveValue(
       "https://gitlab.example.com",
@@ -134,7 +139,7 @@ describe("GitLabSubgroupsSettings", () => {
       target: { value: "rotated-token" },
     });
     fireEvent.change(screen.getByLabelText("Edit minimum access"), { target: { value: "30" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/Webhook revalidated/)).toBeTruthy();
     expect(factoryApi.updateGitLabSubgroup).toHaveBeenCalledWith(
       "subgroup-1",

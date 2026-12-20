@@ -229,12 +229,12 @@ Admin setup and factory selection are separate:
    Admin subgroup consent uses scope `api`; factory-user identity
    linking uses only `read_api read_user`.
 2. Omnigent admin opens **Settings → Admin → Channels**, enters the
-   subgroup, and clicks **Connect subgroup with GitLab** (paste a
+   subgroup, and clicks **Setup GitLab app** (paste a
    group-owned app client id/secret, or use the env app). Owner consent
    auto-creates the one subgroup bot (group access token, Developer)
    and the signed group webhook; the owner OAuth token is discarded.
-   Paste service-account token + optional signing secret remains the
-   fallback. The admin sets the minimum access to select a repo:
+   **Paste token instead** (service-account token + optional signing
+   secret) remains the fallback. The admin sets the minimum access to select a repo:
    Developer, Maintainer (default), or Owner.
 3. Factory owner opens **Channels → Add repo → Connect GitLab**.
    The resulting short-lived identity proof (sealed, bound to that

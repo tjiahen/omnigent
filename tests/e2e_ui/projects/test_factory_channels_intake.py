@@ -900,6 +900,8 @@ def test_channel_onboarding_admin_subgroup_to_live(
         heading = page.get_by_text("GitLab subgroups", exact=True).first
         expect(heading).to_be_visible(timeout=60_000)
         heading.scroll_into_view_if_needed()
+        expect(page.get_by_text("1 Setup GitLab app", exact=False).first).to_be_visible()
+        expect(page.get_by_text("Paste token instead", exact=False).first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         # GitLab.com is the default radio: no URL/private fields shown.
         expect(page.get_by_label("GitLab.com (default)")).to_be_checked()
@@ -913,11 +915,11 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.get_by_label("Group OAuth client ID").fill("group-client")
         page.get_by_label("Group OAuth client secret").fill("group-secret")
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Connect subgroup with GitLab").click()
-        expect(page.get_by_text("Connected · innersource", exact=False).first).to_be_visible(
+        page.get_by_role("button", name="Setup GitLab app").click()
+        expect(page.get_by_text("● Connected", exact=False).first).to_be_visible(
             timeout=30_000
         )
-        expect(page.get_by_text("Bot factory-bot", exact=False).first).to_be_visible()
+        expect(page.get_by_text("bot factory-bot", exact=False).first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         hooks = gitlab.captured("POST", "/groups/100/hooks")
         assert len(hooks) == 1
