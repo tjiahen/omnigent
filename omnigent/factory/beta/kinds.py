@@ -322,9 +322,7 @@ DOC_KINDS: dict[str, DocKind] = {
     # Code 121 was briefly shared with mandate_outcome in an unreleased
     # prototype; bindings written then are unreadable as bindings and must
     # be re-linked. Never reuse 121 for a binding again.
-    "gitlab_binding": DocKind(
-        code=128, cap=50, key=key_format(ID), project_total_cap=40_000
-    ),
+    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID), project_total_cap=40_000),
     # Hash of instance URL + GitLab project id, so each GitLab project is linked
     # to one Factory project in the workspace. The URL itself is in the payload.
     "gitlab_project": DocKind(
@@ -347,11 +345,11 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # GitLab work item to Factory ticket, keyed by a hash of instance, project,
     # kind and iid; the mapping itself is in the payload.
-    "gitlab_ticket": DocKind(
-        code=124, cap=20_000, key=key_format(HASH), project_total_cap=40_000
-    ),
+    "gitlab_ticket": DocKind(code=124, cap=20_000, key=key_format(HASH), project_total_cap=40_000),
     # Two documents per outbound action, enough for 20 an hour over 30 days.
     # One observed channel event decision, keyed by a hash of source + external id.
+    # TTL 30d is the dedupe/replay and observe-history window (as
+    # slack_thread/slack_msg); shorter would reopen duplicate deliveries.
     "channel_event": DocKind(
         code=126,
         cap=20_000,
@@ -364,9 +362,11 @@ DOC_KINDS: dict[str, DocKind] = {
     # One pending Channels batch per rule + entity, keyed by their hash.
     "channel_batch": DocKind(
         code=127,
-        cap=20_000,
+        # Pending-only (deleted on flush, window at most 24h): a small
+        # cap and a week of TTL are ample; 20k/30d only hid stuck rows.
+        cap=5_000,
         key=key_format(HASH),
-        ttl_days=30,
+        ttl_days=7,
         writes_per_second=20,
         burst=100,
         project_total_cap=40_000,
@@ -377,7 +377,8 @@ DOC_KINDS: dict[str, DocKind] = {
     # r:<hash> ticket -> GitLab destination reverse index.
     "channel_index": DocKind(
         code=129,
-        cap=60_000,
+        # At most the shared 40k channel total these rows insert under.
+        cap=40_000,
         key=one_of(
             key_format(literal("q"), external_id("due", "[0-9]{10}", "1800000000"), HASH),
             key_format(literal("f"), external_id("due", "[0-9]{10}", "1800000000"), HASH),
@@ -406,9 +407,7 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # GitLab OAuth application credentials for one instance, keyed by a hash
     # of the instance URL; client secret lives only in the sealed payload.
-    "gitlab_oauth_app": DocKind(
-        code=131, cap=50, key=key_format(HASH), project_total_cap=40_000
-    ),
+    "gitlab_oauth_app": DocKind(code=131, cap=50, key=key_format(HASH), project_total_cap=40_000),
     # One pending GitLab OAuth setup, keyed by a hash of its state nonce;
     # single-use and short-lived, the payload carries the PKCE verifier.
     "gitlab_oauth_state": DocKind(
@@ -449,7 +448,10 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
 
 check_doc_kinds(DOC_KINDS)
 
-#: Feature event streams by name. Code 101 is retired; never reuse it.
+#: Retired stream codes. Never reuse one for another stream.
+RESERVED_STREAM_CODES = frozenset({101})
+
+#: Feature event streams by name.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
@@ -458,3 +460,22 @@ EVENT_STREAMS: dict[str, EventStream] = {
     "gitlab_audit": EventStream(code=105, ttl_days=90),
     "channel_audit": EventStream(code=106, ttl_days=90),
 }
+
+
+def check_event_streams(registry: Mapping[str, EventStream]) -> None:
+    """Refuse *registry* on duplicate or reserved stream codes.
+
+    :raises ValueError: Naming the first duplicate or reserved code.
+    """
+    seen: dict[int, str] = {}
+    for name, stream in registry.items():
+        if stream.code < FEATURE_CODE_MIN or stream.code in RESERVED_STREAM_CODES:
+            raise ValueError(f"stream code {stream.code} is reserved ({name!r} may not use it)")
+        if stream.code in seen:
+            raise ValueError(
+                f"stream code {stream.code} is shared by {seen[stream.code]!r} and {name!r}"
+            )
+        seen[stream.code] = name
+
+
+check_event_streams(EVENT_STREAMS)

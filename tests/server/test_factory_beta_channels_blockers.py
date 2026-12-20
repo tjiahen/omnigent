@@ -656,3 +656,147 @@ def test_stream_index_newest_first_past_1000() -> None:
         f"e{index}" for index in range(1004, 904, -1)
     ]
     assert events[-1]["external_id"] == "e5"
+
+
+def test_delivery_id_is_stored_only_as_sha256() -> None:
+    """The raw delivery header never lands in a document or the stream view."""
+    import hashlib
+    from types import SimpleNamespace
+
+    store = _FakeStore()
+    event = {
+        "source": "gitlab",
+        "type": "issue_opened",
+        "entity_kind": "issue",
+        "entity_number": 7,
+        "actor": "dev",
+    }
+    raw = "delivery-" + "x" * 500
+    claim = channels.enqueue_delivery(store, SimpleNamespace(id="p1"), "b1", event, raw)
+    assert claim is not None and claim["inserted"]
+    expected = hashlib.sha256(raw.encode()).hexdigest()
+    assert claim["payload"]["external_id"] == expected
+    assert claim["payload"]["delivery_id"] == expected
+    assert raw not in str(store.docs)
+    again = channels.enqueue_delivery(store, SimpleNamespace(id="p1"), "b1", event, raw)
+    assert again is not None and not again["inserted"]
+
+
+def test_batch_append_stops_at_max() -> None:
+    """A full pending batch refuses more events; the caller retries later."""
+    from types import SimpleNamespace
+
+    store = _FakeStore()
+    rule = channels.Rule(
+        event_type="pipeline_failed",
+        name="factory-ci",
+        mode="live",
+        when=None,
+        do="Fix",
+        batch_window=300,
+        batch_max=2,
+    )
+    project = SimpleNamespace(id="p1", config={})
+    event = gitlab_forwarding.normalize_gitlab_event(_pipeline(9))
+    for index in (1, 2):
+        store.put_doc("p1", channels.EVENT_KIND, f"event-{index}", {"v": 1, "state": "processing"})
+        claim = {
+            "key": f"event-{index}",
+            "entity_key": "e9",
+            "version": 1,
+            "payload": {"type": "pipeline_failed"},
+        }
+        batch = channels.join_batch(store, project, "b1", rule, event, claim)
+        assert batch is not None and len(batch["events"]) == index
+    store.put_doc("p1", channels.EVENT_KIND, "event-3", {"v": 1, "state": "processing"})
+    claim = {
+        "key": "event-3",
+        "entity_key": "e9",
+        "version": 1,
+        "payload": {"type": "pipeline_failed"},
+    }
+    assert channels.join_batch(store, project, "b1", rule, event, claim) is None
+    batches = [doc for (kind, _), doc in store.docs.items() if kind == channels.BATCH_KIND]
+    assert len(batches) == 1 and len(batches[0]["events"]) == 2
+    assert not store.get_doc("p1", channels.EVENT_KIND, "event-3").payload.get("batch_id")
+
+
+def test_observe_proof_is_bound_to_the_rule_fingerprint() -> None:
+    """Observe evidence covers event+name+when+do+batch, not just the name."""
+    from dataclasses import replace
+
+    store = _FakeStore()
+    rule = channels.Rule(
+        event_type="pipeline_failed",
+        name="factory-ci",
+        mode="observe",
+        when="mr.tracked",
+        do="Fix it",
+        batch_window=300,
+        batch_max=3,
+    )
+    channels._bump_observe_count(store, "p1", rule)
+    assert channels.observe_count(store, "p1", rule) == 1
+    # Going live with the identical rule keeps the proof (mode excluded).
+    assert channels.observe_count(store, "p1", replace(rule, mode="live")) == 1
+    for changed in (
+        replace(rule, event_type="issue_opened"),
+        replace(rule, name="other"),
+        replace(rule, when="mr.draft"),
+        replace(rule, when=None),
+        replace(rule, do="Something else"),
+        replace(rule, batch_window=60),
+        replace(rule, batch_window=None),
+        replace(rule, batch_max=4),
+    ):
+        assert channels.observe_count(store, "p1", changed) == 0, changed
+
+
+def test_escalation_comments_before_marking_escalated() -> None:
+    """The mapped ticket gets one comment per cap episode, then the mark."""
+    from types import SimpleNamespace
+
+    store = _FakeStore()
+    binding = {"instance_url": "https://gitlab.example.com", "gitlab_project_id": 42}
+    event = {"entity_kind": "issue", "entity_number": 7}
+    key = gitlab_forwarding._ticket_key(binding, "issue", 7)
+    store.put_doc("p1", gitlab_forwarding.TICKET_KIND, key, {"v": 1, "ticket_id": "t1"})
+    comments: list[dict[str, Any]] = []
+
+    def append_event(project_id: str, ticket_id: str, **kwargs: Any) -> Any:
+        # The mark must not be set yet when the comment lands.
+        assert not channels.escalated_since_success(store, "p1", "factory-ci", "e7")
+        comments.append({"ticket_id": ticket_id, **kwargs})
+        return SimpleNamespace(id="ev1")
+
+    factory = SimpleNamespace(
+        beta=store,
+        tickets=SimpleNamespace(append_event=append_event),
+        ticket_events_written=lambda appended: None,
+    )
+    project = SimpleNamespace(id="p1", user_id="alice")
+    outcome = gitlab_forwarding._escalate(
+        factory,
+        project,
+        binding,
+        event,
+        rule_name="factory-ci",
+        entity_key="e7",
+        cap=3,
+        attempts=[{"run_id": 1, "commit": "abc", "failed_jobs": ["test"]}],
+    )
+    assert outcome["decision"] == "escalated"
+    assert len(comments) == 1 and comments[0]["ticket_id"] == "t1"
+    assert channels.escalated_since_success(store, "p1", "factory-ci", "e7")
+    # Same episode again: no second comment.
+    gitlab_forwarding._escalate(
+        factory,
+        project,
+        binding,
+        event,
+        rule_name="factory-ci",
+        entity_key="e7",
+        cap=3,
+        attempts=[],
+    )
+    assert len(comments) == 1
