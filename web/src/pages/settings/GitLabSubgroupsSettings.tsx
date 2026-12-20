@@ -8,6 +8,7 @@ import {
   disconnectGitLabSubgroup,
   listGitLabSubgroupsAdmin,
   startGitLabSubgroupOAuth,
+  updateGitLabSubgroup,
   writeErrorMessage,
   type GitLabSubgroups,
 } from "@/lib/factoryApi";
@@ -21,6 +22,7 @@ export function GitLabSubgroupsSettings() {
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
   const [allowPrivate, setAllowPrivate] = useState(false);
+  const [minAccessLevel, setMinAccessLevel] = useState<30 | 40 | 50>(40);
   const [busy, setBusy] = useState(false);
   const isAdmin = getCurrentIsAdmin();
 
@@ -49,7 +51,8 @@ export function GitLabSubgroupsSettings() {
         <p className="font-medium">GitLab subgroups</p>
         <p className="text-muted-foreground mt-1">
           Only an Omnigent admin can connect a subgroup. Ask an admin to connect it here; then
-          factory users pick repos they maintain in Channels. Per-repo setup still works.
+          factory users pick repos at the admin-set access level in Channels. Instance-level
+          per-repo setup still works.
         </p>
       </div>
     );
@@ -59,6 +62,7 @@ export function GitLabSubgroupsSettings() {
     instance_url: instanceUrl.trim(),
     group_id: Number(groupId),
     group_path: groupPath.trim(),
+    min_access_level: minAccessLevel,
     ...(allowPrivate ? { allow_private_instance: true } : {}),
   });
   const run = async (action: () => Promise<void>) => {
@@ -78,9 +82,10 @@ export function GitLabSubgroupsSettings() {
       <div>
         <p className="font-medium">GitLab subgroups (admin)</p>
         <p className="text-muted-foreground mt-1">
-          Connect each root subgroup once. Factory installs a signed group webhook and service
-          account bot; factory users then select repos they maintain. Multiple subgroups are
-          allowed.
+          Connect each root subgroup once. Factory installs a signed group webhook and one
+          service-account bot for the whole subgroup — shared by every factory and repo, never
+          minted per repo. Factory users then select repos at the minimum access you set. Multiple
+          subgroups are allowed.
         </p>
       </div>
       {notice && <p role="status">{notice}</p>}
@@ -98,14 +103,39 @@ export function GitLabSubgroupsSettings() {
             />
             <span className="font-medium">{subgroup.group_path}</span>
             <span className="text-muted-foreground">
-              {subgroup.state.replace("_", " ")} · bot {subgroup.bot_username ?? "not named"} ·
-              webhook {subgroup.webhook_configured ? "signed" : "missing"}
+              {subgroup.state.replace("_", " ")} · one subgroup bot{" "}
+              {subgroup.bot_username ?? "not named"} · webhook{" "}
+              {subgroup.webhook_configured ? "signed" : "missing"} · select repos:{" "}
+              {subgroup.min_access_label ?? "Maintainer"}+
               {subgroup.expires_at
                 ? ` · token expires ${new Date(subgroup.expires_at * 1000).toLocaleDateString()}`
                 : ""}
             </span>
             {subgroup.detail && <span className="w-full">{subgroup.detail}</span>}
             <span className="flex-1" />
+            <label className="flex items-center gap-1">
+              Minimum access
+              <select
+                aria-label={`Minimum access for ${subgroup.group_path}`}
+                className="border-border bg-background rounded-md border px-2 py-1"
+                value={subgroup.min_access_level ?? 40}
+                disabled={busy}
+                onChange={(event) =>
+                  void run(async () => {
+                    const level = Number(event.target.value) as 30 | 40 | 50;
+                    await updateGitLabSubgroup(subgroup.id, level);
+                    setNotice(
+                      `Factory users now need ${level === 30 ? "Developer" : level === 50 ? "Owner" : "Maintainer"} access to select repos in ${subgroup.group_path}.`,
+                    );
+                    await refresh();
+                  })
+                }
+              >
+                <option value={30}>Developer</option>
+                <option value={40}>Maintainer</option>
+                <option value={50}>Owner</option>
+              </select>
+            </label>
             {subgroup.state !== "disconnected" && (
               <Button
                 size="sm"
@@ -157,6 +187,19 @@ export function GitLabSubgroupsSettings() {
             value={groupId}
             onChange={(event) => setGroupId(event.target.value)}
           />
+        </label>
+        <label className="flex flex-col gap-1">
+          Minimum access to select a repo
+          <select
+            aria-label="Minimum access to select a repo"
+            className="border-border bg-background rounded-md border px-2 py-1.5"
+            value={minAccessLevel}
+            onChange={(event) => setMinAccessLevel(Number(event.target.value) as 30 | 40 | 50)}
+          >
+            <option value={30}>Developer</option>
+            <option value={40}>Maintainer (default)</option>
+            <option value={50}>Owner</option>
+          </select>
         </label>
         <label className="flex items-center gap-2 pt-6">
           <Checkbox
@@ -211,7 +254,7 @@ export function GitLabSubgroupsSettings() {
               setToken("");
               setNotice(
                 result.state === "connected"
-                  ? `Connected ${result.group_path}. Factory users can now pick Maintainer repos.`
+                  ? `Connected ${result.group_path}. Factory users can now pick ${result.min_access_label ?? "Maintainer"} repos.`
                   : (result.detail ?? "Subgroup needs repair."),
               );
               await refresh();

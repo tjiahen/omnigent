@@ -622,13 +622,18 @@ def delete_project_webhook(binding: dict[str, Any], hook_id: int) -> ApiResult:
     )
 
 
-def maintainer_projects(
-    instance_url: str, token: str, *, allow_private: bool = False, page: int = 1
+def member_projects(
+    instance_url: str,
+    token: str,
+    *,
+    min_access_level: int = 40,
+    allow_private: bool = False,
+    page: int = 1,
 ) -> ApiResult:
-    """Projects token owner maintains (access >=40); token never stored by caller."""
+    """Projects token owner can select at the admin-set access floor."""
     return _call(
         "GET",
-        f"{instance_url}/api/v4/projects?membership=true&min_access_level=40&per_page=100&page={page}&order_by=path_with_namespace&sort=asc",
+        f"{instance_url}/api/v4/projects?membership=true&min_access_level={min_access_level}&per_page=100&page={page}&order_by=path_with_namespace&sort=asc",
         token,
         allow_private=allow_private,
     )

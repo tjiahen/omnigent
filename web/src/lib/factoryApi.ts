@@ -678,6 +678,7 @@ export interface GitLabLink {
   subgroup_id?: string | null;
   subgroup_path?: string | null;
   repo_state?: string;
+  bot_scope?: "repo" | "subgroup";
   linked_at: number | null;
   last_delivery_at: number | null;
   linked_by?: string | null;
@@ -690,6 +691,7 @@ export interface GitLabLink {
     bot_username: string | null;
     expires_at: number | null;
     token_state: "ok" | "needs_repair" | null;
+    scope?: "repo" | "subgroup";
   };
   webhook_path?: string;
   triggers?: string[];
@@ -1241,6 +1243,9 @@ export interface GitLabSubgroup {
   group_path: string;
   state: "disconnected" | "connecting" | "connected" | "needs_repair";
   bot_username: string | null;
+  bot_scope?: "subgroup";
+  min_access_level: 30 | 40 | 50;
+  min_access_label: "Developer" | "Maintainer" | "Owner";
   expires_at: number | null;
   last_delivery_at: number | null;
   webhook_configured: boolean;
@@ -1263,6 +1268,7 @@ export function connectGitLabSubgroup(change: {
   instance_url: string;
   group_id: number;
   group_path: string;
+  min_access_level?: 30 | 40 | 50;
   token: string;
   expires_at?: number;
   allow_private_instance?: boolean;
@@ -1274,10 +1280,23 @@ export function disconnectGitLabSubgroup(id: string): Promise<GitLabSubgroup> {
   return request(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
+export function updateGitLabSubgroup(
+  id: string,
+  minAccessLevel: 30 | 40 | 50,
+): Promise<GitLabSubgroup> {
+  return send(
+    `/v1/gitlab/subgroups/${encodeURIComponent(id)}`,
+    "PATCH",
+    { min_access_level: minAccessLevel },
+    true,
+  );
+}
+
 export function startGitLabSubgroupOAuth(change: {
   instance_url: string;
   group_id: number;
   group_path: string;
+  min_access_level?: 30 | 40 | 50;
   allow_private_instance?: boolean;
 }): Promise<{ authorize_url: string }> {
   return send("/v1/gitlab/subgroups/oauth/start", "POST", change, true);

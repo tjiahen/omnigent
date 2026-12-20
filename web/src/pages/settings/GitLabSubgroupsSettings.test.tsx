@@ -18,6 +18,20 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
       default_instance_url: "https://gitlab.example.com",
     },
   })),
+  updateGitLabSubgroup: vi.fn(async () => ({
+    id: "subgroup-1",
+    instance_url: "https://gitlab.example.com",
+    group_id: 7,
+    group_path: "innersource",
+    state: "connected",
+    bot_username: "factory-bot",
+    bot_scope: "subgroup",
+    min_access_level: 30,
+    min_access_label: "Developer",
+    expires_at: null,
+    last_delivery_at: null,
+    webhook_configured: true,
+  })),
   connectGitLabSubgroup: vi.fn(async () => ({
     id: "subgroup-1",
     instance_url: "https://gitlab.example.com",
@@ -25,6 +39,9 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     group_path: "innersource",
     state: "connected",
     bot_username: "factory-bot",
+    bot_scope: "subgroup",
+    min_access_level: 40,
+    min_access_label: "Maintainer",
     expires_at: null,
     last_delivery_at: null,
     webhook_configured: true,
@@ -44,13 +61,16 @@ describe("GitLabSubgroupsSettings", () => {
       target: { value: "innersource" },
     });
     fireEvent.change(screen.getByLabelText("Subgroup ID"), { target: { value: "7" } });
+    fireEvent.change(screen.getByLabelText("Minimum access to select a repo"), {
+      target: { value: "30" },
+    });
     fireEvent.change(screen.getByLabelText("Subgroup token"), {
       target: { value: "group-secret" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Connect with token" }));
     expect(await screen.findByText(/Connected innersource/)).toBeTruthy();
     expect(factoryApi.connectGitLabSubgroup).toHaveBeenCalledWith(
-      expect.objectContaining({ group_id: 7, group_path: "innersource" }),
+      expect.objectContaining({ group_id: 7, group_path: "innersource", min_access_level: 30 }),
     );
   });
 

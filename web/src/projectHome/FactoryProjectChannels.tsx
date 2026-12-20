@@ -347,7 +347,12 @@ export function FactoryProjectChannels({
       </div>
       {oauthMessage && <p className="mt-2 text-sm">{oauthMessage}</p>}
       {canManage && (
-        <FactorySubgroupPicker projectId={projectId} active={active} onCreated={setSelectedId} />
+        <FactorySubgroupPicker
+          projectId={projectId}
+          active={active}
+          onCreated={setSelectedId}
+          onInstanceSetup={() => setWizardOpen(true)}
+        />
       )}
       {notice && !editorOpen && <p className="mt-2 text-sm">{notice}</p>}
 

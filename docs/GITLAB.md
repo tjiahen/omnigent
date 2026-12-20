@@ -228,12 +228,18 @@ Admin setup and factory selection are separate:
    token paste.
 2. Omnigent admin opens **Settings → Sandbox Integrations → Connections
    → GitLab subgroups** and connects each root subgroup once, with OAuth
-   or a group/service token. Omnigent installs a signed group webhook
-   and service-account bot. Multiple subgroups can be connected.
-3. Factory owner opens **Channels**, picks a connected subgroup, enters
-   a Maintainer token once (checked, never stored), and selects repos
-   from the Maintainer-only list. Channels start in observe mode.
-4. Per-repo setup (A) still works for repos outside a connected
+   or a group/service token, and sets the minimum GitLab access needed
+   to select a repo: Developer, Maintainer (default), or Owner. The
+   floor is per subgroup and only an admin can change it. Omnigent
+   installs a signed group webhook and one service-account bot per
+   subgroup, shared by every factory and selected repo; repo channels
+   reference that bot instead of copying its token or minting their own.
+3. Factory owner opens **Channels**, chooses **Connected subgroup** or
+   **Instance-level factory setup**, then selects the repo. For a
+   subgroup, they enter a token once (checked against the admin-set
+   floor, never stored) and select from the eligible-repo list.
+   Channels start in observe mode.
+4. Instance-level per-repo setup (A) still works for repos outside a connected
    subgroup. One repo has one active ingress: selecting a repo through
    a subgroup (C) disables its per-repo webhook first, and deliveries
    to the wrong ingress are ignored.
@@ -241,5 +247,5 @@ Admin setup and factory selection are separate:
 Non-admins cannot connect subgroups; Channels shows a copyable admin
 request. Expired subgroup tokens and missing group webhooks show
 `needs_repair` and block selection until an admin reconnects. Use
-**Recheck access** in the picker after Maintainer access changes:
-revoked repos are disabled and their deliveries ignored.
+**Recheck access** in the picker after access changes: repos below
+the subgroup floor are disabled and their deliveries ignored.

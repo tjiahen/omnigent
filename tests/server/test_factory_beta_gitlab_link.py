@@ -1299,11 +1299,12 @@ def test_onboarding_statechart_refuses_impossible_transitions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
+async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import httpx
     from types import SimpleNamespace
+
+    import httpx
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     # Non-admin cannot use admin subgroup setup; breadcrumb is available.
@@ -1314,6 +1315,7 @@ async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
     app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
 
     deleted_hooks: list[str] = []
+    project_queries: list[str] = []
     a_binding_id = ""
 
     def handler(request: Any) -> Any:
@@ -1334,7 +1336,7 @@ async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
                 return httpx.Response(200, json=[])
             return httpx.Response(201, json={"id": 99})
         if path == "/api/v4/projects":
-            assert "min_access_level=40" in str(request.url)
+            project_queries.append(str(request.url))
             return httpx.Response(
                 200,
                 json=[
@@ -1376,19 +1378,35 @@ async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
         return httpx.Response(200, json={})
 
     _mock_gitlab(monkeypatch, handler)
-    for group_id, group_path in ((7, "innersource"), (8, "other-root")):
-        connected = await client.post(
-            "/v1/gitlab/subgroups",
-            json={
-                "instance_url": "https://gitlab.example.com",
-                "group_id": group_id,
-                "group_path": group_path,
-                "token": "group-secret-token",
-            },
-        )
+    for group_id, group_path, min_access in (
+        (7, "innersource", 30),
+        (8, "other-root", None),
+    ):
+        body = {
+            "instance_url": "https://gitlab.example.com",
+            "group_id": group_id,
+            "group_path": group_path,
+            "token": "group-secret-token",
+        }
+        if min_access is not None:
+            body["min_access_level"] = min_access
+        connected = await client.post("/v1/gitlab/subgroups", json=body)
         assert connected.status_code == 200, connected.text
         assert connected.json()["state"] == "connected"
+        assert connected.json()["bot_scope"] == "subgroup"
+        assert connected.json()["min_access_level"] == (min_access or 40)
         assert "group-secret-token" not in connected.text
+    invalid_floor = await client.post(
+        "/v1/gitlab/subgroups",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 9,
+            "group_path": "bad-floor",
+            "token": "group-secret-token",
+            "min_access_level": 35,
+        },
+    )
+    assert invalid_floor.status_code == 422
     subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
     assert len(subgroups) == 2
     subgroup = next(item for item in subgroups if item["group_path"] == "innersource")
@@ -1398,7 +1416,8 @@ async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
         json={"maintainer_token": "maintainer-secret"},
     )
     assert repos.status_code == 200, repos.text
-    assert [repo["gitlab_project_id"] for repo in repos.json()["data"]] == [42, 43]
+    assert [repo["gitlab_project_id"] for repo in repos.json()["data"]] == [42, 43, 44]
+    assert "min_access_level=30" in project_queries[-1]
     assert "maintainer-secret" not in repos.text
 
     selected = await client.post(
@@ -1408,6 +1427,14 @@ async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
     assert selected.status_code == 200, selected.text
     assert selected.json()["data"][0]["ingress"] == "subgroup"
     assert selected.json()["data"][0]["repo_state"] == "selected_observe"
+    assert selected.json()["data"][0]["bot_scope"] == "subgroup"
+    assert selected.json()["data"][0]["service_account"]["scope"] == "subgroup"
+    assert selected.json()["data"][0]["service_account"]["configured"] is True
+    stored_binding = app.state.factory.beta.get_doc(
+        project, gitlab_link.BINDING_KIND, selected.json()["data"][0]["id"]
+    )
+    assert stored_binding is not None
+    assert stored_binding.payload["service_token"] is None  # one bot, on subgroup only
 
     # Existing per-repo channel switches only after its webhook is disabled.
     a_binding = (
@@ -1427,6 +1454,17 @@ async def test_subgroup_onboarding_maintainer_select_and_one_ingress(
     assert switched.status_code == 200, switched.text
     assert switched.json()["data"][0]["ingress"] == "subgroup"
     assert deleted_hooks == ["/api/v4/projects/43/hooks/5"]
+
+    raised = await client.patch(
+        f"/v1/gitlab/subgroups/{subgroup['id']}", json={"min_access_level": 50}
+    )
+    assert raised.status_code == 200 and raised.json()["min_access_label"] == "Owner"
+    owner_repos = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert [repo["gitlab_project_id"] for repo in owner_repos.json()["data"]] == [43]
+    assert "min_access_level=50" in project_queries[-1]
 
     store = app.state.factory.beta
     subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])

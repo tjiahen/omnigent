@@ -149,6 +149,9 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
         group_path: "innersource",
         state: "connected",
         bot_username: "factory-bot",
+        bot_scope: "subgroup",
+        min_access_level: 30,
+        min_access_label: "Developer",
         expires_at: null,
         last_delivery_at: null,
         webhook_configured: true,
@@ -211,16 +214,22 @@ describe("FactoryProjectChannels", () => {
     expect(switcher.textContent).toContain("group/project");
     expect(switcher.textContent).toContain("active");
     expect(screen.getByRole("button", { name: "+ New channel" })).toBeTruthy();
-    expect(await screen.findByText("Add repos from a connected subgroup")).toBeTruthy();
+    expect(await screen.findByText("Add repos")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Connected subgroup" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Instance-level factory setup" })).toBeTruthy();
     expect(screen.getByLabelText("Connected subgroup")).toHaveValue("subgroup-1");
-    fireEvent.change(screen.getByLabelText("Maintainer token for subgroup repos"), {
+    fireEvent.change(screen.getByLabelText("Developer token for subgroup repos"), {
       target: { value: "maintainer-secret" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "List my Maintainer repos" }));
+    fireEvent.click(screen.getByRole("button", { name: "List my Developer repos" }));
     expect(await screen.findByText("innersource/new-repo")).toBeTruthy();
     fireEvent.click(screen.getByLabelText("Select innersource/new-repo"));
     fireEvent.click(screen.getByRole("button", { name: "Select repos (observe)" }));
     expect(await screen.findByText(/Selected 1 repo channel/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Instance-level factory setup" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select repo on this instance" }));
+    expect(await screen.findByText("New channel")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
     expect(screen.queryByText(/Slack/)).not.toBeTruthy();
     // Readable stream: plain event, pipeline id + MR, would-wake decision.

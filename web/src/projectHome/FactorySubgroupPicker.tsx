@@ -1,4 +1,4 @@
-// Pick Maintainer repos from an admin-connected GitLab subgroup.
+// Pick eligible repos: connected subgroup, or instance-level per-repo setup.
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -18,10 +18,12 @@ export function FactorySubgroupPicker({
   projectId,
   active,
   onCreated,
+  onInstanceSetup,
 }: {
   projectId: string;
   active: boolean;
   onCreated?: (linkId: string) => void;
+  onInstanceSetup?: () => void;
 }) {
   const queryClient = useQueryClient();
   const [subgroupId, setSubgroupId] = useState("");
@@ -30,6 +32,7 @@ export function FactorySubgroupPicker({
   const [emptyDetail, setEmptyDetail] = useState<string | null>(null);
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
+  const [source, setSource] = useState<"subgroup" | "instance">("subgroup");
   const subgroups = useQuery({
     queryKey: [...factoryKeys.channels(projectId), "subgroups"],
     queryFn: () => listProjectGitLabSubgroups(projectId),
@@ -38,6 +41,7 @@ export function FactorySubgroupPicker({
   });
   const connected = (subgroups.data?.data ?? []).filter((item) => item.state === "connected");
   const selectedSubgroup = connected.find((item) => item.id === subgroupId) ?? connected[0];
+  const accessLabel = selectedSubgroup?.min_access_label ?? "Maintainer";
 
   const list = useMutation({
     mutationFn: () => listMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token),
@@ -49,7 +53,7 @@ export function FactorySubgroupPicker({
       );
       setNotice(
         result.data.length
-          ? "Only repos where you are Maintainer are listed. Your token is not stored."
+          ? `Only repos where you are ${accessLabel} or above are listed. Your token is not stored.`
           : null,
       );
     },
@@ -60,8 +64,8 @@ export function FactorySubgroupPicker({
     onSuccess: (result) => {
       setNotice(
         result.data.length
-          ? `Disabled ${result.data.length} channel(s): Maintainer access was revoked.`
-          : "Maintainer access still valid for selected repos.",
+          ? `Disabled ${result.data.length} channel(s): required access was revoked.`
+          : `${accessLabel} access still valid for selected repos.`,
       );
       void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
     },
@@ -89,14 +93,43 @@ export function FactorySubgroupPicker({
   return (
     <div className="border-border mt-4 flex flex-col gap-3 rounded-lg border p-4 text-sm">
       <div>
-        <p className="font-medium">Add repos from a connected subgroup</p>
+        <p className="font-medium">Add repos</p>
         <p className="text-muted-foreground mt-0.5">
-          Admin connects the subgroup once. You select repos you maintain; channels start in observe
-          mode.
+          Choose a connected subgroup (admin setup, one bot per subgroup) or instance-level factory
+          setup for one repo. Channels start in observe mode.
         </p>
+        <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label="Repo source">
+          <Button
+            size="sm"
+            variant={source === "subgroup" ? "default" : "outline"}
+            aria-pressed={source === "subgroup"}
+            onClick={() => setSource("subgroup")}
+          >
+            Connected subgroup
+          </Button>
+          <Button
+            size="sm"
+            variant={source === "instance" ? "default" : "outline"}
+            aria-pressed={source === "instance"}
+            onClick={() => setSource("instance")}
+          >
+            Instance-level factory setup
+          </Button>
+        </div>
       </div>
       {notice && <p role="status">{notice}</p>}
-      {connected.length === 0 ? (
+      {source === "instance" ? (
+        <div className="flex flex-col items-start gap-2">
+          <p className="text-muted-foreground">
+            Use the deployment GitLab instance setup for a single repo — for repos outside a
+            connected subgroup, or a subgroup an admin has not connected yet. Then select the repo
+            in the wizard.
+          </p>
+          <Button size="sm" onClick={() => onInstanceSetup?.()}>
+            Select repo on this instance
+          </Button>
+        </div>
+      ) : connected.length === 0 ? (
         <div className="flex flex-col items-start gap-2">
           <p>{breadcrumb}</p>
           <Button
@@ -132,16 +165,17 @@ export function FactorySubgroupPicker({
             >
               {connected.map((subgroup) => (
                 <option key={subgroup.id} value={subgroup.id}>
-                  {subgroup.group_path} · connected
+                  {subgroup.group_path} · connected · {subgroup.min_access_label ?? "Maintainer"}+ ·
+                  bot {subgroup.bot_username ?? "subgroup"}
                 </option>
               ))}
             </select>
           </label>
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex min-w-64 flex-1 flex-col gap-1">
-              Your Maintainer token (checked once, not stored)
+              Your {accessLabel} token (checked once, not stored)
               <Input
-                aria-label="Maintainer token for subgroup repos"
+                aria-label={`${accessLabel} token for subgroup repos`}
                 type="password"
                 value={token}
                 onChange={(event) => setToken(event.target.value)}
@@ -153,7 +187,7 @@ export function FactorySubgroupPicker({
               disabled={!token || list.isPending}
               onClick={() => list.mutate()}
             >
-              List my Maintainer repos
+              List my {accessLabel} repos
             </Button>
             <Button
               size="sm"
@@ -167,7 +201,7 @@ export function FactorySubgroupPicker({
           {emptyDetail && <p>{emptyDetail}</p>}
           {repos.length > 0 && (
             <>
-              <ul className="flex flex-col gap-1" aria-label="Maintainer repos">
+              <ul className="flex flex-col gap-1" aria-label="Eligible repos">
                 {repos.map((repo) => (
                   <li key={repo.gitlab_project_id}>
                     <label className="hover:bg-muted flex items-center gap-2 rounded-md px-2 py-1.5">
@@ -185,7 +219,12 @@ export function FactorySubgroupPicker({
                       />
                       <span className="font-medium">{repo.project_path}</span>
                       <span className="text-muted-foreground">
-                        Maintainer{repo.selected ? " · already selected" : ""}
+                        {repo.access_level >= 50
+                          ? "Owner"
+                          : repo.access_level >= 40
+                            ? "Maintainer"
+                            : "Developer"}
+                        {repo.selected ? " · already selected" : ""}
                       </span>
                     </label>
                   </li>
