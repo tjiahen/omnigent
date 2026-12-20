@@ -495,12 +495,27 @@ async def test_events_read_does_not_register_project_and_worker_respects_gate(
     assert (await client.get(_events(project))).status_code == 200
     assert project not in channels.registered_projects()
 
+    from types import SimpleNamespace
+
     boot_calls: list[int] = []
     monkeypatch.setattr(channels, "boot_scan", lambda _store: boot_calls.append(1) or [])
     monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
+    gate_open = False
+    other_factory = SimpleNamespace(
+        beta=app.state.factory.beta, may_be_enabled=lambda: True, beta_ready=lambda: True
+    )
     try:
-        assert gitlab_link.ensure_worker(app.state.factory, enabled=lambda: False) is None
+        assert gitlab_link.ensure_worker(app.state.factory, enabled=lambda: gate_open) is None
+        # Subsequent webhook calls without enabled= must still obey the saved gate.
+        assert gitlab_link.ensure_worker(app.state.factory) is None
         assert boot_calls == []
+        gate_open = True
+        task1 = gitlab_link.ensure_worker(app.state.factory)
+        task2 = gitlab_link.ensure_worker(other_factory, enabled=lambda: True)  # type: ignore[arg-type]
+        assert task1 is not None and task2 is not None and task1 is not task2
+        assert getattr(app.state.factory, "_channel_worker_task", None) is task1
+        assert getattr(other_factory, "_channel_worker_task", None) is task2
     finally:
-        await gitlab_link.stop_worker()
-        monkeypatch.setattr(gitlab_link, "_worker_enabled", None)
+        await gitlab_link.stop_worker(app.state.factory)
+        await gitlab_link.stop_worker(other_factory)  # type: ignore[arg-type]
+        monkeypatch.setattr(app.state.factory, "_channel_worker_enabled", None)

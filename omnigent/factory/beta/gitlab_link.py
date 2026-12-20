@@ -58,8 +58,6 @@ _logger = logging.getLogger(__name__)
 WORKER_AUTOSTART: bool = True
 WORKER_TICK_SECONDS = 2.0
 WORKER_MAX_PROJECTS = 4
-_worker_task: asyncio.Task[None] | None = None
-_worker_enabled: Callable[[], bool] | None = None
 
 BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
 LINK_LOOKUP_LIMIT = 100
@@ -462,14 +460,14 @@ def ensure_worker(
     concurrency across projects; per-project order is preserved in
     ``drain_project``.
     """
-    global _worker_task, _worker_enabled
     if enabled is not None:
-        _worker_enabled = enabled
-    gate = enabled if enabled is not None else _worker_enabled
+        factory._channel_worker_enabled = enabled  # type: ignore[attr-defined]
+    gate = enabled if enabled is not None else getattr(factory, "_channel_worker_enabled", None)
     if not WORKER_AUTOSTART:
         return None
-    if _worker_task is not None and not _worker_task.done():
-        return _worker_task
+    existing = getattr(factory, "_channel_worker_task", None)
+    if existing is not None and not existing.done():
+        return existing
     if gate is not None and not gate():
         return None
     if not factory.may_be_enabled() or not factory.beta_ready():
@@ -520,14 +518,15 @@ def ensure_worker(
             )
             await asyncio.sleep(WORKER_TICK_SECONDS)
 
-    _worker_task = loop.create_task(run())
-    return _worker_task
+    task = loop.create_task(run())
+    factory._channel_worker_task = task  # type: ignore[attr-defined]
+    return task
 
 
-async def stop_worker() -> None:
-    """Cancel the in-process intake worker on shutdown."""
-    global _worker_task
-    task, _worker_task = _worker_task, None
+async def stop_worker(factory: FactoryRuntime) -> None:
+    """Cancel *factory*'s in-process intake worker on shutdown."""
+    task = getattr(factory, "_channel_worker_task", None)
+    factory._channel_worker_task = None  # type: ignore[attr-defined]
     if task is not None and not task.done():
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
