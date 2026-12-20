@@ -833,9 +833,10 @@ def test_channel_onboarding_admin_subgroup_to_live(
             trust_env=False,
         ).raise_for_status()
 
-        # 1. Admin: Settings subgroup paste service token + whsec.
+        # 1. Admin: Administration subgroup paste service token + whsec.
         page.set_default_timeout(30_000)
-        page.goto(f"{base_url}/settings/integrations", wait_until="domcontentloaded")
+        page.goto(f"{base_url}/settings/admin", wait_until="domcontentloaded")
+        expect(page.get_by_role("heading", name="Admin settings")).to_be_visible(timeout=60_000)
         heading = page.get_by_text("GitLab subgroups (admin)")
         expect(heading).to_be_visible(timeout=60_000)
         heading.scroll_into_view_if_needed()
@@ -867,10 +868,16 @@ def test_channel_onboarding_admin_subgroup_to_live(
         expect(page.get_by_text("Add repos")).to_be_visible(timeout=60_000)
         page.get_by_text("Add repos").scroll_into_view_if_needed()
         page.wait_for_timeout(_BEAT_MS)
-        expect(page.get_by_role("button", name="Connected subgroup")).to_be_visible()
-        page.get_by_label("Maintainer token for subgroup repos").fill(_MAINTAINER_TOKEN)
+        expect(
+            page.get_by_role("button", name="Connected subgroup (recommended)")
+        ).to_be_visible()
+        expect(page.get_by_role("button", name="Single repo fallback")).to_be_visible()
+        page.get_by_role("button", name="Single repo fallback").click()
+        expect(page.get_by_role("button", name="Add single repo")).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="List my Maintainer repos").click()
+        page.get_by_role("button", name="Connected subgroup (recommended)").click()
+        page.get_by_label("Maintainer token for subgroup repos").fill(_MAINTAINER_TOKEN)
+        # Maintainer repos auto-load after token entry; no List button.
         expect(page.get_by_text("innersource/payments-api")).to_be_visible(timeout=30_000)
         expect(page.get_by_text("innersource/payments-web")).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
