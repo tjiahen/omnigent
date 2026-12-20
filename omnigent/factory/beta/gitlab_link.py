@@ -456,20 +456,26 @@ def _update(
     return _binding(store, project_id, binding_id)
 
 
-def _ensure_worker(request: Request, factory: FactoryRuntime) -> None:
+def ensure_worker(app: Any, factory: FactoryRuntime) -> None:
     """Start the in-process intake worker once; it drains registered projects.
 
     Bounded concurrency across projects (per-project order preserved in
     ``drain_project``); every outbound call inside carries its own timeout,
-    so one slow project cannot hold the queue head forever. Multi-replica:
-    row claims make concurrent drainers safe, but only replicas that have
-    seen a project (delivery or stream read) drain it.
+    so one slow project cannot hold the queue head forever. Boot scan
+    re-registers projects with durable channel work, so pending rows
+    drain after a restart without waiting for the next webhook.
     """
     global _worker_task
     if not WORKER_AUTOSTART or (_worker_task is not None and not _worker_task.done()):
         return
+    try:
+        found = channels.boot_scan(factory.beta)
+        if found:
+            _logger.info("Channels boot scan registered %d project(s)", len(found))
+    except Exception:
+        _logger.warning("Channels boot scan failed", exc_info=True)
     loop = asyncio.get_running_loop()
-    turn_delivery = getattr(request.app.state, "turn_delivery", None)
+    turn_delivery = getattr(app.state, "turn_delivery", None)
 
     def make_lead_deliver(project_id: str, owner_id: str | None) -> Any:
         def lead_deliver(session_id: str, text: str, stable_id: str) -> bool | None:
@@ -505,6 +511,9 @@ def _ensure_worker(request: Request, factory: FactoryRuntime) -> None:
                 def work() -> None:
                     project = factory.project(project_id)
                     if project is None or not factory.project_active(project):
+                        _logger.info(
+                            "Channels drain skipped inactive/deleted project %s", project_id
+                        )
                         return
                     drain_project(
                         factory,
@@ -1265,7 +1274,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 {
                     "service_token": None,
                     "service_token_expires_at": None,
-                    "token_state": None,
+                    # Explicit removal revokes pending live actions at act
+                    # time; never-configured links keep token_state None.
+                    "token_state": "removed",
                 },
             )
             record(
@@ -1805,5 +1816,5 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return result
 
         result = await asyncio.to_thread(process)
-        _ensure_worker(request, factory)
+        ensure_worker(request.app, factory)
         return result

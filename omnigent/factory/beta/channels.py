@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
-from omnigent.factory.beta.store import PAGE_MAX
+from omnigent.factory.beta.store import PAGE_MAX, WORKSPACE_SCOPE
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
 from omnigent.server.auth import LEVEL_MANAGE
@@ -51,17 +51,51 @@ BATCH_LEASE_SECONDS = 180
 DUE_PAGE = 200
 INDEX_SCAN_MAX = 1_000
 # Projects with pending work this process has seen; the worker drains these.
-# Pending rows are durable, so a restart re-registers on the next delivery
-# or stream read for that project.
+# A durable workspace registry mirrors the set, so a restart boot scan
+# re-registers projects with pending rows without the next webhook.
 _registered_projects: set[str] = set()
+REGISTRY_KIND = "channel_registry"
 
 
-def register_project(project_id: str) -> None:
+def register_project(project_id: str, store: Any = None) -> None:
     _registered_projects.add(project_id)
+    if store is not None:
+        try:
+            store.put_doc(
+                WORKSPACE_SCOPE, REGISTRY_KIND, _hash(project_id),
+                {"v": 1, "project_id": project_id}, insert_only=True,
+            )
+        except Exception:
+            _logger.warning("Couldn't write channel registry entry", exc_info=True)
 
 
 def registered_projects() -> list[str]:
     return sorted(_registered_projects)
+
+
+def boot_scan(store: Any) -> list[str]:
+    """Register every project with channel work; returns project ids found.
+
+    Called at worker startup after a restart. Inactive/deleted projects
+    are reported by the caller when their drain is skipped; their rows
+    stay durable and terminal handling is the drain's job.
+    """
+    found: list[str] = []
+    after = None
+    while True:
+        page = store.list_docs(WORKSPACE_SCOPE, REGISTRY_KIND, after=after, limit=100)
+        for doc in page.items:
+            project_id = doc.payload.get("project_id")
+            if isinstance(project_id, str) and project_id:
+                _registered_projects.add(project_id)
+                found.append(project_id)
+        if page.next_cursor is None:
+            return sorted(set(found))
+        after = page.next_cursor
+
+
+def _hash(*parts: object) -> str:
+    return hashlib.sha256("|".join(str(part) for part in parts).encode()).hexdigest()[:32]
 
 
 def now_seconds() -> int:
@@ -235,7 +269,7 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
         raise ValueError(f"Intake YAML does not parse: {error}") from error
     if not isinstance(document, dict):
         raise ValueError("Intake YAML must be a mapping")
-    unknown = set(document) - {"version", "intake", "outbound"}
+    unknown = set(document) - {"version", "intake", "outbound", "budget"}
     if unknown:
         raise _unknown(text, "Intake YAML", unknown)
     outbound = document.get("outbound", "draft")
@@ -243,6 +277,13 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
         outbound = "off"
     if outbound not in OUTBOUND_MODES:
         raise ValueError("outbound must be draft, auto or off")
+    budget = document.get("budget")
+    if budget is not None:
+        if not isinstance(budget, dict) or set(budget) - {"wakes_per_day"}:
+            raise ValueError("budget must be {wakes_per_day: N}")
+        wakes = budget.get("wakes_per_day")
+        if type(wakes) is not int or not 1 <= wakes <= 10_000:
+            raise ValueError("budget.wakes_per_day must be 1 to 10000")
     if document.get("version") != 1:
         raise ValueError("Intake YAML version must be 1")
     intake = document.get("intake")
@@ -362,6 +403,64 @@ def outbound_mode(project: Any) -> str:
         return "draft"
 
 
+def budget_wakes_per_day(project: Any) -> int | None:
+    """Hard daily Lead-wake cap from intake YAML, or None when unset."""
+    text, _, _ = current_config(project)
+    try:
+        document = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return None
+    budget = document.get("budget") if isinstance(document, dict) else None
+    wakes = budget.get("wakes_per_day") if isinstance(budget, dict) else None
+    return wakes if type(wakes) is int and wakes >= 1 else None
+
+
+def _budget_key(day: int) -> str:
+    return f"g:{_hash('wakes', day)}"
+
+
+def reserve_wake(store: Any, project_id: str, cap: int) -> bool:
+    """Atomically count one Lead wake today; False when the cap is spent."""
+    key = _budget_key(now_seconds() // 86_400)
+    for _ in range(10):
+        captured: dict[str, Any] = {}
+
+        def bump(
+            payload: dict[str, Any], captured: dict[str, Any] = captured
+        ) -> dict[str, Any] | None:
+            captured.clear()
+            used = int(payload.get("used") or 0)
+            if used >= cap:
+                return None
+            captured.update(used=used + 1)
+            return {"v": 1, "used": used + 1}
+
+        if store.update_doc(project_id, INDEX_KIND, key, bump) and captured:
+            return True
+        doc = store.get_doc(project_id, INDEX_KIND, key)
+        if doc is not None:
+            if int(doc.payload.get("used") or 0) >= cap:
+                return False
+            continue
+        if store.put_doc(project_id, INDEX_KIND, key, {"v": 1, "used": 1}, insert_only=True):
+            return cap >= 1
+    return False
+
+
+def refund_wake(store: Any, project_id: str) -> None:
+    """Give back a reserved wake that provably never landed."""
+    key = _budget_key(now_seconds() // 86_400)
+    store.update_doc(
+        project_id, INDEX_KIND, key,
+        lambda payload: {"v": 1, "used": max(0, int(payload.get("used") or 0) - 1)},
+    )
+
+
+def wakes_used_today(store: Any, project_id: str) -> int:
+    doc = store.get_doc(project_id, INDEX_KIND, _budget_key(now_seconds() // 86_400))
+    return int(doc.payload.get("used") or 0) if doc is not None else 0
+
+
 def event_type(event: dict[str, Any]) -> str:
     """Factory event type of a normalised Factory event."""
     return str(event.get("type") or "unmapped_event")
@@ -465,10 +564,6 @@ def event_summary(event: dict[str, Any], type_name: str) -> dict[str, Any]:
         "commit": (event.get("commit") or "")[:12],
         "run_id": event.get("run_id"),
     }
-
-
-def _hash(*parts: object) -> str:
-    return hashlib.sha256("|".join(str(part) for part in parts).encode()).hexdigest()[:32]
 
 
 def _event_key(binding_id: str, source: str, external_id: str) -> str:
@@ -794,7 +889,7 @@ def enqueue_delivery(
             store.update_doc(project.id, EVENT_KIND, key, count_duplicate)
             if captured:
                 payload = captured
-        register_project(project.id)
+        register_project(project.id, store)
         return {
             "key": key,
             "inserted": bool(inserted),

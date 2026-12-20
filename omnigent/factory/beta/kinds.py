@@ -379,6 +379,13 @@ DOC_KINDS: dict[str, DocKind] = {
             key_format(literal("o"), HASH),
             key_format(literal("m"), HASH),
             key_format(literal("r"), HASH),
+            key_format(literal("g"), HASH),
+            key_format(
+                literal("s"),
+                external_id("inv_created", "[0-9]{10}", "1800000000"),
+                external_id("inv_seq", "[0-9]{20}", "0" * 20),
+                HASH,
+            ),
         ),
         ttl_days=30,
         writes_per_second=20,
@@ -393,6 +400,11 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=90,
         writes_per_second=20,
         burst=100,
+    ),
+    # Projects with channel work, so a restart boot scan finds pending rows
+    # without waiting for the next webhook. Keyed by hash of project id.
+    "channel_registry": DocKind(
+        code=133, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=30
     ),
     # GitLab OAuth application credentials for one instance, keyed by a hash
     # of the instance URL; client secret lives only in the sealed payload.

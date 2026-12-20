@@ -245,3 +245,22 @@ async def test_approved_reply_destination_pinned_against_remap(
     assert approved.json()["state"] == "sent", approved.text
     notes = _notes(requests)
     assert len(notes) == 1 and "/issues/7/notes" in notes[0].url.path
+
+
+@pytest.mark.asyncio
+async def test_approved_queued_suppressed_on_unlink(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, binding, ticket, requests, _ = await _setup(
+        make, monkeypatch, token=False
+    )
+    queued = _call(app, project, ticket.id, "Queued reply")
+    base = f"/v1/projects/{project}/factory/channels"
+    approved = await client.post(base + f"/outbox/{queued['outbox_id']}/approve", json={})
+    assert approved.status_code == 409  # no bot token; row stays approved+queued
+    unlinked = await client.delete(f"/v1/projects/{project}/gitlab/links/{binding['id']}")
+    assert unlinked.status_code == 200, unlinked.text
+    factory = app.state.factory
+    row = channel_outbox.send_row(factory.beta, factory.project(project), queued["outbox_id"])
+    assert row["state"] == "suppressed"
+    assert _notes(requests) == []
