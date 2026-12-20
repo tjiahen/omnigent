@@ -11,6 +11,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     items: [
       {
         source: "gitlab",
+        binding_id: "binding-1",
         external_id: "delivery-1",
         entity_key: "gitlab:pipeline:9",
         type: "pipeline_failed",
@@ -58,6 +59,21 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
           bot_username: "factory-bot",
           expires_at: null,
           token_state: "ok",
+        },
+      },
+      {
+        id: "binding-2",
+        instance_url: "https://gitlab.example.com",
+        gitlab_project_id: 43,
+        project_path: "group/other",
+        state: "starting",
+        linked_at: 1797000000,
+        last_delivery_at: null,
+        service_account: {
+          configured: false,
+          bot_username: null,
+          expires_at: null,
+          token_state: null,
         },
       },
     ],
@@ -139,16 +155,20 @@ afterEach(() => {
 });
 
 describe("FactoryProjectChannels", () => {
-  it("shows one channel with section rail and readable stream", async () => {
+  it("shows channel switcher, section rail and readable stream", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
         <FactoryProjectChannels projectId="project-1" active canManage />
       </QueryClientProvider>,
     );
-    // Repo header, no selector, no New channel while linked.
-    expect(await screen.findByText("group/project")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "+ New channel" })).not.toBeTruthy();
+    // Top switcher (repo + status) and New channel stay available with
+    // multiple GitLab channels linked.
+    const switcher = await screen.findByLabelText("Switch channel");
+    expect(switcher.textContent).toContain("group/project");
+    expect(switcher.textContent).toContain("active");
+    expect(screen.getByRole("button", { name: "+ New channel" })).toBeTruthy();
+    expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
     expect(screen.queryByText(/Slack/)).not.toBeTruthy();
     // Readable stream: plain event, pipeline id + MR, would-wake decision.
     expect(await screen.findByText("Pipeline failed")).toBeTruthy();

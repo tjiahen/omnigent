@@ -1,6 +1,6 @@
 // New channel wizard: link a GitLab repo, connect bot/webhook, preview
 // observe-first intake defaults, and prove a signed delivery lands.
-// GitLab only for now: one channel per Factory project.
+// GitLab only for now; multiple GitLab channels per Factory project.
 
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -46,7 +46,9 @@ intake:
     issue_opened:
       mode: observe
       when: "'factory' in issue.labels"
-      do: ticket
+      do: |
+        Triage this GitLab issue from its external_ref. Lead decides
+        whether to create a ticket.
 `;
 
 const STEPS = ["Source", "Repo", "Connect", "Intake defaults", "Test delivery"] as const;
@@ -108,10 +110,12 @@ export function FactoryNewChannelWizard({
   projectId,
   open,
   onOpenChange,
+  onCreated,
 }: {
   projectId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCreated?: (linkId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const [step, setStep] = useState(0);
@@ -140,6 +144,22 @@ export function FactoryNewChannelWizard({
     enabled: open,
     retry: false,
   });
+  // Each open starts a fresh channel, so adding a second repo never
+  // reuses the previous link or step.
+  useEffect(() => {
+    if (!open) return;
+    setStep(0);
+    setGitlabProjectId("");
+    setProjectPath("");
+    setAllowPrivate(false);
+    setLink(null);
+    setMaintainerToken("");
+    setBotToken("");
+    setNotice(null);
+    setTested(false);
+    setShowPaste(false);
+    setOauthFailed(false);
+  }, [open]);
   // Prefill the service owner's default instance; user override wins.
   useEffect(() => {
     const fallback = apps.data?.env.default_instance_url;
@@ -164,6 +184,7 @@ export function FactoryNewChannelWizard({
       }),
     onSuccess: (created) => {
       setLink(created);
+      onCreated?.(created.id);
       setNotice(null);
       setStep(2);
       invalidate();
@@ -303,8 +324,8 @@ export function FactoryNewChannelWizard({
               </span>
             </button>
             <p className="text-muted-foreground text-xs">
-              One channel per Factory project. To link a different repo later, unlink this channel
-              in Connections first.
+              Multiple GitLab channels are allowed. Intake rules are shared across channels;
+              live rules pipe events to Lead, who decides whether to create a ticket.
             </p>
           </div>
         )}

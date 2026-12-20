@@ -68,6 +68,7 @@ _logger = logging.getLogger(__name__)
 WORKER_AUTOSTART = True
 WORKER_TICK_SECONDS = 2.0
 WORKER_MAX_PROJECTS = 4
+_worker_task: asyncio.Task[None] | None = None
 
 BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
 OAUTH_APP_KIND, OAUTH_STATE_KIND = "gitlab_oauth_app", "gitlab_oauth_state"
@@ -407,18 +408,6 @@ def _claim_link(
     existing = _link_for(store, project_id, key)
     if existing is not None:
         return existing
-    # v0: one channel (one linked repo) per Factory project. A second
-    # repo is refused until the first is unlinked (replace flow);
-    # subgroup/multi-repo channels come later.
-    others = list_links(store, project_id, limit=LINK_LOOKUP_LIMIT, owner=True).items
-    if others:
-        raise OmnigentError(
-            "This Factory project already has a channel for "
-            f"{others[0].get('project_path') or 'another repo'}. "
-            "One channel per project for now: unlink it in Connections "
-            "to replace it with a different repo.",
-            code=ErrorCode.CONFLICT,
-        )
     binding_id = uuid.uuid4().hex
     secret = gitlab_forwarding.new_signing_secret()
     payload = {
@@ -522,13 +511,10 @@ def ensure_worker(
     the task so the server can cancel it on shutdown; None when the
     gate is closed or the worker is already running.
     """
-    if enabled is not None:
-        factory._channel_worker_enabled = enabled  # type: ignore[attr-defined]
-    gate = enabled if enabled is not None else getattr(factory, "_channel_worker_enabled", None)
-    if not _channels_worker_enabled() or not _worker_gate_open(factory, gate):
+    global _worker_task
+    if not _channels_worker_enabled() or not _worker_gate_open(factory, enabled):
         return None
-    existing = getattr(factory, "_channel_worker_task", None)
-    if not WORKER_AUTOSTART or (existing is not None and not existing.done()):
+    if not WORKER_AUTOSTART or (_worker_task is not None and not _worker_task.done()):
         return None
     try:
         found = channels.boot_scan(factory.beta)
@@ -589,7 +575,7 @@ def ensure_worker(
                 except Exception:
                     _logger.warning("Channels worker drain failed", exc_info=True)
 
-        while _channels_worker_enabled() and _worker_gate_open(factory, gate):
+        while _channels_worker_enabled() and _worker_gate_open(factory, enabled):
             await asyncio.gather(
                 *(drain_one(project_id) for project_id in channels.registered_projects())
             )
@@ -597,19 +583,8 @@ def ensure_worker(
         # Gate closed or kill switch off: exit instead of spinning; the
         # next webhook/startup with the gate open starts a fresh worker.
 
-    task = loop.create_task(run())
-    factory._channel_worker_task = task  # type: ignore[attr-defined]
-    return task
-
-
-async def stop_worker(factory: FactoryRuntime) -> None:
-    """Cancel *factory*'s channel intake worker on shutdown, if running."""
-    task = getattr(factory, "_channel_worker_task", None)
-    factory._channel_worker_task = None  # type: ignore[attr-defined]
-    if task is not None and not task.done():
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+    _worker_task = loop.create_task(run())
+    return _worker_task
 
 
 def _hash_key(value: str) -> str:
@@ -1613,7 +1588,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "binding_id": binding_id,
                 "app_source": app.get("source"),
                 "instance_url": binding["instance_url"],
-                "allow_private_instance": gitlab_api.binding_allows_private(binding),
                 "user_id": caller.user_id,
                 "code_verifier": verifier,
                 "redirect_uri": redirect_uri,
@@ -1694,7 +1668,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             code=code,
             redirect_uri=pending["redirect_uri"],
             code_verifier=pending["code_verifier"],
-            allow_private=gitlab_api.binding_allows_private(pending),
+            allow_private=gitlab_api.binding_allows_private(
+                {"instance_url": pending["instance_url"]}
+            ),
         )
         user_token = (
             exchanged.data.get("access_token") if isinstance(exchanged.data, dict) else None

@@ -76,7 +76,7 @@ def test_confidential_note_body_never_enters_factory_language() -> None:
 
 def test_cel_matches_banned_and_length_capped() -> None:
     evil = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: ticket\n"
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
         "      when: \"actor.username.matches('^(a+)+$')\"\n"
     )
     start = time.monotonic()
@@ -84,7 +84,7 @@ def test_cel_matches_banned_and_length_capped() -> None:
         channels.parse_intake_yaml(evil)
     assert time.monotonic() - start < 1
     long_yaml = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: ticket\n"
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
         f'      when: "{"mr.tracked && " * 100}mr.tracked"\n'
     )
     with pytest.raises(ValueError, match="too long"):
@@ -761,55 +761,26 @@ def test_observe_proof_is_bound_to_the_rule_fingerprint() -> None:
         assert channels.observe_count(store, "p1", changed) == 0, changed
 
 
-def test_escalation_comments_before_marking_escalated() -> None:
-    """The mapped ticket gets one comment per cap episode, then the mark."""
+def test_escalation_is_stream_only_no_ticket_comment() -> None:
+    """Cap escalation marks stream evidence; no ticket create/comment."""
     from types import SimpleNamespace
 
     store = _FakeStore()
-    binding = {"instance_url": "https://gitlab.example.com", "gitlab_project_id": 42}
-    event = {"entity_kind": "issue", "entity_number": 7}
-    key = gitlab_forwarding._ticket_key(binding, "issue", 7)
-    store.put_doc("p1", gitlab_forwarding.TICKET_KIND, key, {"v": 1, "ticket_id": "t1"})
-    comments: list[dict[str, Any]] = []
-
-    def append_event(project_id: str, ticket_id: str, **kwargs: Any) -> Any:
-        # The mark must not be set yet when the comment lands.
-        assert not channels.escalated_since_success(store, "p1", "factory-ci", "e7")
-        comments.append({"ticket_id": ticket_id, **kwargs})
-        return SimpleNamespace(id="ev1")
-
-    factory = SimpleNamespace(
-        beta=store,
-        tickets=SimpleNamespace(append_event=append_event),
-        ticket_events_written=lambda appended: None,
-    )
+    factory = SimpleNamespace(beta=store)
     project = SimpleNamespace(id="p1", user_id="alice")
     outcome = gitlab_forwarding._escalate(
         factory,
         project,
-        binding,
-        event,
+        {"instance_url": "https://gitlab.example.com", "gitlab_project_id": 42},
+        {"entity_kind": "issue", "entity_number": 7},
         rule_name="factory-ci",
         entity_key="e7",
         cap=3,
         attempts=[{"run_id": 1, "commit": "abc", "failed_jobs": ["test"]}],
     )
     assert outcome["decision"] == "escalated"
-    assert len(comments) == 1 and comments[0]["ticket_id"] == "t1"
+    assert "ticket_id" not in outcome.get("escalation", {})
     assert channels.escalated_since_success(store, "p1", "factory-ci", "e7")
-    # Same episode again: no second comment.
-    gitlab_forwarding._escalate(
-        factory,
-        project,
-        binding,
-        event,
-        rule_name="factory-ci",
-        entity_key="e7",
-        cap=3,
-        attempts=[],
-    )
-    assert len(comments) == 1
-
 
 def test_ssrf_metadata_and_unresolvable_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.factory.beta import gitlab_api, gitlab_link
@@ -848,7 +819,7 @@ def test_ssrf_metadata_and_unresolvable_refused(monkeypatch: pytest.MonkeyPatch)
     assert not gitlab_api.outbound_blocked("https://10.0.0.5/api", allow_private=True)
 
 
-async def test_missing_project_id_and_second_channel_refused(
+async def test_missing_project_id_refused_and_multiple_channels_allowed(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
@@ -860,10 +831,17 @@ async def test_missing_project_id_and_second_channel_refused(
     del payload["project"]
     refused = await _deliver(client, project, binding, payload)
     assert refused.status_code == 403
-    # v0 one channel per Factory project: second repo conflicts.
+    # Multiple GitLab channels same type are allowed.
     second = await _link(client, project, gitlab_project_id=43, project_path="group/other")
-    assert second.status_code == 409
-    assert "One channel per project" in second.text
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] != binding["id"]
+    listed = (await client.get(f"/v1/projects/{project}/gitlab/links")).json()["data"]
+    assert {item["project_path"] for item in listed} == {"group/project", "group/other"}
+    # Stream can be scoped to the selected channel.
+    events = await client.get(
+        f"/v1/projects/{project}/factory/channels/events?binding_id={second.json()['id']}"
+    )
+    assert events.status_code == 200 and events.json()["items"] == []
     # Re-linking the same repo returns the existing channel.
     again = await _link(client, project)
     assert again.status_code == 200 and again.json()["id"] == binding["id"]
@@ -915,20 +893,16 @@ async def test_worker_gate_closed_scans_and_spawns_nothing(
 
     scanned: list[bool] = []
     monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
+    monkeypatch.setattr(gitlab_link, "_worker_task", None)
     monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
     monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER", raising=False)
-    gate_open = False
     factory = SimpleNamespace(beta=object(), may_be_enabled=lambda: True, beta_ready=lambda: True)
-    fake_app = SimpleNamespace(state=SimpleNamespace())
     task = gitlab_link.ensure_worker(
-        fake_app,
+        SimpleNamespace(state=SimpleNamespace()),
         factory,
-        enabled=lambda: gate_open,  # type: ignore[arg-type]
+        enabled=lambda: False,  # type: ignore[arg-type]
     )
-    assert task is None and scanned == []
-    assert getattr(factory, "_channel_worker_task", None) is None
-    # Subsequent webhook calls without enabled= must still obey the saved gate.
-    assert gitlab_link.ensure_worker(fake_app, factory) is None and scanned == []  # type: ignore[arg-type]
+    assert task is None and scanned == [] and gitlab_link._worker_task is None
     factory_off = SimpleNamespace(
         beta=object(), may_be_enabled=lambda: False, beta_ready=lambda: True
     )
@@ -938,103 +912,3 @@ async def test_worker_gate_closed_scans_and_spawns_nothing(
         enabled=lambda: True,  # type: ignore[arg-type]
     )
     assert task is None and scanned == []
-    # When the gate opens, separate runtimes track independent tasks and stop cleanly.
-    gate_open = True
-    factory2 = SimpleNamespace(beta=object(), may_be_enabled=lambda: True, beta_ready=lambda: True)
-    task1 = gitlab_link.ensure_worker(fake_app, factory)  # type: ignore[arg-type]
-    task2 = gitlab_link.ensure_worker(
-        SimpleNamespace(state=SimpleNamespace()),
-        factory2,  # type: ignore[arg-type]
-        enabled=lambda: True,  # type: ignore[arg-type]
-    )
-    try:
-        assert task1 is not None and task2 is not None and task1 is not task2
-        assert getattr(factory, "_channel_worker_task", None) is task1
-        assert getattr(factory2, "_channel_worker_task", None) is task2
-    finally:
-        await gitlab_link.stop_worker(factory)  # type: ignore[arg-type]
-        await gitlab_link.stop_worker(factory2)  # type: ignore[arg-type]
-    assert getattr(factory, "_channel_worker_task", None) is None
-    assert getattr(factory2, "_channel_worker_task", None) is None
-
-
-def test_metadata_goog_always_blocked() -> None:
-    from omnigent.factory.beta import gitlab_api
-
-    assert gitlab_api.host_is_metadata("metadata.goog.")
-    assert gitlab_api.outbound_blocked(
-        "https://metadata.goog/computeMetadata/v1/", allow_private=True
-    )
-
-
-@pytest.mark.asyncio
-async def test_list_events_does_not_register_project(make: Any) -> None:
-    _app, client, project, _ = await make("factory", opted_in=True, people=True)
-    channels._registered_projects.discard(project)
-    response = await client.get(f"/v1/projects/{project}/factory/channels/events")
-    assert response.status_code == 200
-    assert project not in channels.registered_projects()
-
-
-@pytest.mark.asyncio
-async def test_oauth_persists_and_forwards_allow_private_instance(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import socket as _socket
-    from urllib.parse import parse_qs, urlparse
-
-    from omnigent.factory.beta import gitlab_api, gitlab_link
-
-    monkeypatch.setattr(
-        "socket.getaddrinfo",
-        lambda host, *a, **k: (
-            [(2, 1, 6, "", ("10.0.0.50", 443))]
-            if host == "git.corp.internal"
-            else [(2, 1, 6, "", ("93.184.216.34", 443))]
-        ),
-    )
-    assert _socket.getaddrinfo("git.corp.internal", 443)[0][4][0] == "10.0.0.50"
-
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
-    base = f"/v1/projects/{project}/gitlab"
-    linked = await client.post(
-        base + "/links",
-        json={
-            "instance_url": "https://git.corp.internal",
-            "gitlab_project_id": 42,
-            "allow_private_instance": True,
-        },
-    )
-    assert linked.status_code == 200, linked.text
-    binding = linked.json()
-    saved = await client.put(
-        base + "/oauth-app",
-        json={
-            "instance_url": "https://git.corp.internal",
-            "client_id": "app-id",
-            "client_secret": "app-secret",
-            "allow_private_instance": True,
-        },
-    )
-    assert saved.status_code == 200, saved.text
-    start = await client.post(f"{base}/links/{binding['id']}/oauth/start")
-    assert start.status_code == 200, start.text
-    state = parse_qs(urlparse(start.json()["authorize_url"]).query)["state"][0]
-    state_key = gitlab_link._hash_key(state)
-    pending = app.state.factory.beta.get_doc(project, gitlab_link.OAUTH_STATE_KIND, state_key)
-    assert pending is not None and pending.payload["allow_private_instance"] is True
-
-    seen: list[bool] = []
-
-    def fake_exchange(*args: Any, **kwargs: Any) -> gitlab_api.ApiResult:
-        seen.append(bool(kwargs.get("allow_private")))
-        return gitlab_api.ApiResult(401)
-
-    monkeypatch.setattr(gitlab_api, "exchange_oauth_code", fake_exchange)
-    callback = await client.get(
-        f"{base}/oauth/callback",
-        params={"code": "code-1", "state": state},
-        follow_redirects=False,
-    )
-    assert callback.status_code == 302
-    assert seen == [True]

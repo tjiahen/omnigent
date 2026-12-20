@@ -36,17 +36,24 @@ def test_yaml_validation() -> None:
     assert batched["pipeline_failed"].batch_window == 300
     assert batched["pipeline_failed"].batch_max == 3
     assert rules["issue_opened"].mode == "observe"
+    assert rules["issue_opened"].action == "lead_forward"
+    with pytest.raises(
+        ValueError, match=r"do: ticket is not supported.*external_ref.*Lead decides"
+    ):
+        channels.parse_intake_yaml(
+            "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: ticket\n"
+        )
     for bad in (
         "version: 2\nintake: {gitlab: {}}",
-        "version: 1\nintake: {gitlab: {x: {do: ticket, bogus: 1}}}",
-        "version: 1\nintake: {gitlab: {x: {mode: auto, do: ticket}}}",
+        "version: 1\nintake: {gitlab: {x: {do: lead, bogus: 1}}}",
+        "version: 1\nintake: {gitlab: {x: {mode: auto, do: lead}}}",
         "version: 1\nintake: {gitlab: {x: {mode: observe}}}",
-        "version: 1\nintake: {gitlab: {x: {do: ticket, when: 'mr.'}}}",
-        "version: 1\nintake: {slack: {mention: {do: ticket}}}",
+        "version: 1\nintake: {gitlab: {x: {do: lead, when: 'mr.'}}}",
+        "version: 1\nintake: {slack: {mention: {do: lead}}}",
         "not: [valid",
-        "version: 1\nintake: {gitlab: {x: {do: ticket, batch: 5x}}}",
-        "version: 1\nintake: {gitlab: {x: {do: ticket, batch: 25h}}}",
-        "version: 1\nintake: {gitlab: {x: {do: ticket, batch: {window: 5m, max: 101}}}}",
+        "version: 1\nintake: {gitlab: {x: {do: lead, batch: 5x}}}",
+        "version: 1\nintake: {gitlab: {x: {do: lead, batch: 25h}}}",
+        "version: 1\nintake: {gitlab: {x: {do: lead, batch: {window: 5m, max: 101}}}}",
     ):
         with pytest.raises(ValueError):
             channels.parse_intake_yaml(bad)
@@ -87,7 +94,7 @@ def test_gate_decisions() -> None:
     assert channels.decide(rules, _context(green), None)["decision"] == "coalesced"
     # CEL that compiles against the sample but fails on a real context fails closed.
     rules = channels.parse_intake_yaml(
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: ticket\n"
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
         "      when: \"issue.labels[0] == 'factory'\"\n"
     )
     no_labels = {**issue, "labels": []}
@@ -226,20 +233,28 @@ def _live_yaml(extra: str = "") -> str:
 
 
 @pytest.mark.asyncio
-async def test_live_ticket_cel_false_and_lead_failure(
+async def test_live_lead_cel_false_and_lead_failure(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     base = f"/v1/projects/{project}/factory/channels"
 
-    ticket_yaml = (
+    lead_yaml = (
         "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n"
-        "      when: \"'factory' in issue.labels\"\n      do: ticket\n"
+        "      when: \"'factory' in issue.labels\"\n      do: lead\n"
     )
     assert (
-        await client.put(base + "/intake", json={"yaml": ticket_yaml, "confirm_multi_live": True})
+        await client.put(base + "/intake", json={"yaml": lead_yaml, "confirm_multi_live": True})
     ).status_code == 200
     issue = _issue(7)
     issue["labels"] = [{"title": "factory"}]
@@ -247,13 +262,20 @@ async def test_live_ticket_cel_false_and_lead_failure(
     first = await _deliver(client, project, binding, issue, delivery=delivery)
     assert first.json()["status"] == "accepted"
     await _deliver(client, project, binding, issue, delivery=delivery)  # duplicate
-    await _deliver(client, project, binding, issue)  # new delivery: comment, no new ticket
+    await _deliver(client, project, binding, issue)  # new delivery: Lead again, no ticket
     _drain(app, project)
     stream = (await client.get(base + "/events")).json()
     rows = [item for item in stream["items"] if item["type"] == "issue_opened"]
     assert len(rows) == 2
-    assert all(item["decision"] == "routed" and item["action"] == "ticket" for item in rows)
-    assert len({item["ticket_id"] for item in rows}) == 1
+    assert all(item["decision"] == "routed" and item["action"] == "lead_forward" for item in rows)
+    assert all(item["ticket_id"] is None for item in rows)
+    assert len(forwards) == 2
+    assert all(
+        "external_ref: https://gitlab.example.com/group/project/-/issues/7" in text
+        for text in forwards
+    )
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
 
     # CEL false on a live rule does not act; configured intake is
     # authoritative, so legacy forwarding is suppressed too (true shadow).
@@ -269,6 +291,11 @@ async def test_live_ticket_cel_false_and_lead_failure(
     # action_failed only after the attempt cap, never a silent drop.
     clock = [1_800_000_000]
     monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (None, "lead_not_started"),
+    )
     assert (
         await client.put(base + "/intake", json={"yaml": _live_yaml(), "confirm_multi_live": True})
     ).status_code == 200
@@ -504,48 +531,18 @@ async def test_idempotency_and_defined_away_errors(
     assert secret_rows[0]["event"]["url"] == ""
 
 
-def test_stale_ticket_mapping_recreates() -> None:
-    from types import SimpleNamespace
-
-    docs: dict[str, Any] = {}
-
-    class Store:
-        def get_doc(self, project_id: str, kind: str, key: str) -> Any:
-            payload = docs.get(key)
-            return SimpleNamespace(payload=payload) if payload else None
-
-        def put_doc(self, project_id: str, kind: str, key: str, payload: Any) -> bool:
-            docs[key] = payload
-            return True
-
-    binding = {"instance_url": "https://gitlab.example.com", "gitlab_project_id": 42}
+def test_lead_message_carries_external_ref() -> None:
     event = {
-        "source": "gitlab",
-        "type": "issue_opened",
         "entity_kind": "issue",
         "entity_number": 7,
         "title": "Broken",
-        "body": "",
         "url": "https://gitlab.example.com/g/p/-/issues/7",
         "actor": "dev",
-        "labels": [],
     }
-    key = gitlab_forwarding._ticket_key(binding, "issue", 7)
-    docs[key] = {"v": 1, "ticket_id": "gone", "kind": "issue", "entity_number": 7}
-    factory = SimpleNamespace(
-        beta=Store(),
-        tickets=SimpleNamespace(
-            append_event=lambda *args, **kwargs: None,
-            create_ticket=lambda *args, **kwargs: SimpleNamespace(id="fresh"),
-        ),
-        ticket_events_written=lambda ticket: None,
-    )
-    project = SimpleNamespace(id="p1", user_id="owner", config={})
     summary = channels.event_summary(event, "issue_opened")
-    ticket_id = gitlab_forwarding._channels_ticket(factory, project, binding, event, [summary])
-    assert ticket_id == "fresh"
-    assert docs[key]["ticket_id"] == "fresh"
-
+    assert summary["external_ref"] == event["url"]
+    text = channels.lead_message("gitlab.issue_opened", 1, [summary], "lead")
+    assert f"external_ref: {event['url']}" in text
 
 @pytest.mark.asyncio
 async def test_ack_fast_pending_then_drain_and_unmapped(
@@ -768,9 +765,7 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
     two_live = channels.DEFAULT_YAML.replace("mode: observe", "mode: live")
     blocked = await client.put(base + "/intake", json={"yaml": two_live})
     assert blocked.status_code == 409
-    assert (
-        "factory-ci" in blocked.text and "issue_opened" in blocked.text
-    ) or "ticket" in blocked.text
+    assert "factory-ci" in blocked.text and "issue_opened" in blocked.text
     confirmed = await client.put(
         base + "/intake", json={"yaml": two_live, "confirm_multi_live": True}
     )
@@ -787,7 +782,7 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
     # One rule with zero observe decisions warns and needs confirm.
     await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
     issue_live = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
+        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: lead\n"
     )
     warned = await client.put(base + "/intake", json={"yaml": issue_live})
     assert warned.status_code == 409 and "observe decisions: 0" in warned.text
@@ -802,33 +797,33 @@ def test_yaml_rejects_unknown_alias_duplicate_and_matches_tab() -> None:
         return f"version: 1\nintake:\n  gitlab:\n{body}"
 
     with pytest.raises(ValueError, match="unknown event"):
-        channels.parse_intake_yaml(yaml_for("    pipeline_faild:\n      do: ticket\n"))
+        channels.parse_intake_yaml(yaml_for("    pipeline_faild:\n      do: lead\n"))
     with pytest.raises(ValueError, match="duplicate rule for event"):
         channels.parse_intake_yaml(
             yaml_for(
-                "    mr_opened:\n      do: ticket\n    merge_request_opened:\n      do: ticket\n"
+                "    mr_opened:\n      do: lead\n    merge_request_opened:\n      do: lead\n"
             )
         )
     with pytest.raises(ValueError, match="duplicate rule name"):
         channels.parse_intake_yaml(
             yaml_for(
-                "    issue_opened:\n      name: same\n      do: ticket\n"
-                "    mr_opened:\n      name: same\n      do: ticket\n"
+                "    issue_opened:\n      name: same\n      do: lead\n"
+                "    mr_opened:\n      name: same\n      do: lead\n"
             )
         )
     with pytest.raises(ValueError, match="duplicate key"):
         channels.parse_intake_yaml(
-            yaml_for("    issue_opened:\n      do: ticket\n      do: ignore\n")
+            yaml_for("    issue_opened:\n      do: lead\n      do: ignore\n")
         )
     with pytest.raises(ValueError, match="duplicate key"):
         channels.parse_intake_yaml(
-            "version: 1\nversion: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: ticket\n"
+            "version: 1\nversion: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
         )
     for when in ("mr.labels.matches\t('x')", "matches\n('x')", "matches ('x')"):
         with pytest.raises(ValueError, match="matches"):
             channels.parse_intake_yaml(
-                yaml_for(f'    issue_opened:\n      do: ticket\n      when: "{when}"\n')
+                yaml_for(f'    issue_opened:\n      do: lead\n      when: "{when}"\n')
             )
     # The merge_request_ alias alone still works and normalises.
-    rules = channels.parse_intake_yaml(yaml_for("    merge_request_opened:\n      do: ticket\n"))
+    rules = channels.parse_intake_yaml(yaml_for("    merge_request_opened:\n      do: lead\n"))
     assert list(rules) == ["mr_opened"]

@@ -194,7 +194,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     page.wait_for_timeout(_BEAT_MS)
     channels_tab.click()
 
-    # Repo header (one channel per project) + readable stream state:
+    # Channel switcher + readable stream state:
     # tracked red CI matched factory-ci in observe, noise dropped.
     expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=30_000)
     expect(page.get_by_text("Would wake Lead").first).to_be_visible()
@@ -403,7 +403,7 @@ def test_channels_full_process_create_bot_signed_intake(
             },
         )
         assert binding["webhook_secret"].startswith("whsec_")
-        # Intake: red CI observe, factory-labelled issues become tickets,
+        # Intake: red CI observe, factory-labelled issues pipe to Lead,
         # outbound replies draft-first. Seeded via API; the filmed steps
         # are bot creation, signed deliveries, stream, draft approve.
         httpx.put(
@@ -422,7 +422,7 @@ def test_channels_full_process_create_bot_signed_intake(
                     "    issue_opened:\n"
                     "      mode: live\n"
                     "      when: \"'factory' in issue.labels\"\n"
-                    "      do: ticket\n"
+                    "      do: lead\n"
                 ),
                 "confirm_multi_live": True,
             },
@@ -622,6 +622,7 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="+ New channel").click()
         expect(page.get_by_role("dialog", name="New channel")).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("Slack", exact=False)).to_have_count(0)
         page.get_by_role("button", name="GitLab — merge requests, work items, pipelines").click()
         expect(page.locator('input[aria-label="Wizard instance URL"]')).to_be_visible(
             timeout=30_000
@@ -731,6 +732,14 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         expect(page.get_by_text("factory-ci").first).to_be_visible()
         expect(page.get_by_text("Would wake Lead").first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Observe", exact=True).click()
+        expect(page.get_by_text("Pipeline failed").first).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Dropped", exact=True).click()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="All", exact=True).click()
+        expect(page.get_by_text("Issue opened").first).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
 
         # Health section check.
         page.get_by_role("button", name="Health").click()
@@ -755,3 +764,9 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         page.wait_for_timeout(_BEAT_MS)
         intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
         assert intake["version"] == 2 and "mode: live" in intake["yaml"]
+
+        # Setup section: GitLab mapper preset is read-only in v0.
+        page.get_by_role("button", name="Setup").click()
+        expect(page.get_by_text("Edit custom mapper").first).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("not editable yet", exact=False).first).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)

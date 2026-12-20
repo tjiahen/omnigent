@@ -1269,6 +1269,7 @@ export interface ChannelEvent {
     entity_kind: string;
     entity_number: number | null;
     url: string;
+    external_ref?: string;
     title: string;
     status: string;
     failed_jobs: string[];
@@ -1291,6 +1292,7 @@ export interface ChannelIntake {
 export function listChannelEvents(
   projectId: string,
   decision: string | null = null,
+  bindingId: string | null = null,
 ): Promise<{
   items: ChannelEvent[];
   next_offset: number | null;
@@ -1298,7 +1300,10 @@ export function listChannelEvents(
   observe_only: boolean;
 }> {
   return request(
-    projectPath(projectId, `/factory/channels/events${query({ decision, limit: PAGE })}`),
+    projectPath(
+      projectId,
+      `/factory/channels/events${query({ decision, binding_id: bindingId, limit: PAGE })}`,
+    ),
   );
 }
 

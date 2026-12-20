@@ -34,9 +34,6 @@ async def _save_intake(client: Any, project: str, yaml: str) -> None:
     assert response.status_code == 200, response.text
 
 
-LIVE_TICKET = (
-    "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
-)
 LIVE_LEAD = "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: lead\n"
 
 # Tests drain explicitly with an injected clock; no worker races, no sleeps.
@@ -165,13 +162,21 @@ async def test_only_the_owner_changes_links_and_second_claim_conflicts(
 
 
 @pytest.mark.asyncio
-async def test_webhook_creates_one_ticket_and_hard_rules_hold(
+async def test_webhook_pipes_to_lead_and_hard_rules_hold(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
-    await _save_intake(client, project, LIVE_TICKET)
+    await _save_intake(client, project, LIVE_LEAD)
     bad = await _deliver(client, project, binding, _issue(), secret="wrong")
     assert bad.status_code == 403
 
@@ -202,9 +207,11 @@ async def test_webhook_creates_one_ticket_and_hard_rules_hold(
     listed = (await client.get(_links(project))).json()["data"]
     assert listed[0]["state"] == "active" and listed[0]["last_delivery_at"]
 
+    assert len(forwards) == 1
+    assert "external_ref: https://gitlab.example.com/group/project/-/issues/7" in forwards[0]
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
     items = tickets.items if hasattr(tickets, "items") else tickets
-    assert len(items) == 1
+    assert len(items) == 0
 
 
 @pytest.mark.asyncio
@@ -468,11 +475,19 @@ async def test_enrichment_failure_and_no_token_degrade(
     import httpx
 
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
-    await _save_intake(client, project, LIVE_TICKET)
+    await _save_intake(client, project, LIVE_LEAD)
 
-    # No token: ticket from the webhook payload alone.
+    # No token: Lead envelope from the webhook payload alone.
     await _deliver(client, project, binding, _issue())
     _drain(app, project)
 
@@ -483,11 +498,12 @@ async def test_enrichment_failure_and_no_token_degrade(
 
     _mock_gitlab(monkeypatch, handler)
     assert (await _set_token(client, project, binding)).status_code == 200
-    # GraphQL 500: ticket still created from the webhook payload alone.
+    # GraphQL 500: Lead still gets the envelope from the payload alone.
     await _deliver(client, project, binding, _issue(21))
     _drain(app, project)
+    assert len(forwards) == 2
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
-    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 2
+    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
 
 
 @pytest.mark.asyncio
@@ -1254,11 +1270,12 @@ async def test_channels_worker_env_off_starts_nothing(
 
     scanned: list[bool] = []
     monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
+    monkeypatch.setattr(gitlab_link, "_worker_task", None)
     monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
     monkeypatch.setenv("OMNIGENT_CHANNELS_WORKER", "off")
     factory = SimpleNamespace(beta=object())
     gitlab_link.ensure_worker(SimpleNamespace(state=SimpleNamespace()), factory)  # type: ignore[arg-type]
-    assert scanned == [] and getattr(factory, "_channel_worker_task", None) is None
+    assert scanned == [] and gitlab_link._worker_task is None
     assert gitlab_link._channels_worker_enabled() is False
     monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER")
     assert gitlab_link._channels_worker_enabled() is True

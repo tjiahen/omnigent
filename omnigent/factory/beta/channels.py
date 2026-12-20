@@ -2,7 +2,7 @@
 
 Anti-corruption layer: source presets translate external payloads into
 Factory events (``pipeline_failed``, ``mr``, ``failed_jobs``) at the border;
-rules, CEL, the Lead envelope and tickets only see Factory language.
+rules, CEL and the Lead envelope only see Factory language.
 Deliveries are durably recorded as pending and acked fast; a worker drains
 the queue (gate, act, legacy forwarding), retrying known-not-acted failures
 with backoff. Observe rules only record the decision. A live rule that
@@ -39,7 +39,7 @@ SETTING_KEY = "channel_intake"
 EVENT_KIND = "channel_event"
 BATCH_KIND = "channel_batch"
 INDEX_KIND = "channel_index"
-BUILT_IN_ACTIONS = frozenset({"ticket", "lead", "ignore"})
+BUILT_IN_ACTIONS = frozenset({"lead", "ignore"})
 RULE_KEYS = frozenset({"name", "mode", "when", "do", "batch", "max_attempts"})
 #: Factory events a rule may name; anything else is a typo that would
 #: silently never fire. ``merge_request_*`` is an alias for ``mr_*``.
@@ -147,7 +147,9 @@ intake:
     issue_opened:
       mode: observe
       when: "'factory' in issue.labels"
-      do: ticket
+      do: |
+        Triage this GitLab issue from its external_ref. Lead decides
+        whether to create a ticket.
 """
 
 
@@ -164,7 +166,7 @@ class Rule:
 
     @property
     def action(self) -> str:
-        return {"ticket": "ticket", "ignore": "ignore"}.get(self.do, "lead_forward")
+        return "ignore" if self.do == "ignore" else "lead_forward"
 
 
 def _parse_batch(event_type: str, raw: object, text: str = "") -> tuple[int | None, int]:
@@ -355,6 +357,12 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
         do = raw.get("do")
         if not isinstance(do, str) or not do.strip():
             raise ValueError(f"Rule {event_type}: do is required")
+        if do.strip() == "ticket":
+            raise ValueError(
+                f"Rule {event_type}: do: ticket is not supported; live rules pipe the "
+                "event envelope (with external_ref) to Lead — use do: lead or an "
+                "instruction, and Lead decides whether to create a ticket"
+            )
         if "{{" in do or "}}" in do:
             raise ValueError(
                 f"Rule {event_type}: do does not support templating; "
@@ -628,6 +636,7 @@ def event_summary(event: dict[str, Any], type_name: str) -> dict[str, Any]:
         "type": type_name,
         "entity_number": event.get("entity_number"),
         "url": "" if confidential else event.get("url") or "",
+        "external_ref": "" if confidential else event.get("url") or "",
         "title": "" if confidential else (event.get("title") or "")[:200],
         "status": event.get("status") or "",
         "actor": event.get("actor") or "",
@@ -1784,8 +1793,9 @@ def lead_message(
             line += f" at {item['commit']}"
         if item.get("failed_jobs"):
             line += f"; failed jobs: {', '.join(item['failed_jobs'])}"
-        if item.get("url"):
-            line += f" ({item['url']})"
+        external_ref = item.get("external_ref") or item.get("url")
+        if external_ref:
+            line += f"; external_ref: {external_ref}"
         lines.append(defuse_tags(line, WRAPPER_TAGS))
     count = len(summaries)
     header = f"[Channels rule {rule_name}, intake v{version}] " + (
@@ -1883,10 +1893,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         caller: reader,
         decision: str | None = None,
         type: str | None = None,
+        binding_id: str | None = None,
         limit: int = Query(default=50, ge=1, le=PAGE_MAX),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         def load() -> dict[str, Any]:
+            register_project(caller.project.id)
             events = _all_events(request.app.state.factory.beta, caller.project.id)
             if caller.level < LEVEL_MANAGE:
                 # Draft bodies/destinations are manage-level (outbox queue);
@@ -1912,6 +1924,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0),
                 reverse=True,
             )
+            if binding_id is not None:
+                events = [item for item in events if item.get("binding_id") == binding_id]
             dropped = sum(1 for item in events if item.get("decision") == "dropped")
             filtered = [
                 item
