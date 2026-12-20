@@ -83,6 +83,7 @@ export function FactoryProjectChannels({
     queryKey: [...factoryKeys.channels(projectId), decision],
     queryFn: () => listChannelEvents(projectId, decision === "all" ? null : decision),
     enabled: active,
+    refetchInterval: active ? 5_000 : false,
   });
   const links = useQuery({
     queryKey: factoryKeys.gitlabLinks(projectId),

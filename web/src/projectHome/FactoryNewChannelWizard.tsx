@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -119,6 +120,7 @@ export function FactoryNewChannelWizard({
   const instanceTouched = useRef(false);
   const [gitlabProjectId, setGitlabProjectId] = useState("");
   const [projectPath, setProjectPath] = useState("");
+  const [allowPrivate, setAllowPrivate] = useState(false);
   const [link, setLink] = useState<GitLabLink | null>(null);
   const [maintainerToken, setMaintainerToken] = useState("");
   const [botToken, setBotToken] = useState("");
@@ -159,6 +161,7 @@ export function FactoryNewChannelWizard({
         instance_url: instanceUrl.trim(),
         gitlab_project_id: Number(gitlabProjectId),
         ...(projectPath.trim() ? { project_path: projectPath.trim() } : {}),
+        ...(allowPrivate ? { allow_private_instance: true } : {}),
       }),
     onSuccess: (created) => {
       setLink(created);
@@ -184,7 +187,7 @@ export function FactoryNewChannelWizard({
       }),
     onSuccess: (result) => {
       setMaintainerToken("");
-      setLink(result);
+      setLink((prev) => ({ ...result, webhook_secret: result.webhook_secret ?? prev?.webhook_secret }));
       setNotice(
         `Bot token created; webhook ${result.webhook_created_by}. Your maintainer token was not stored.`,
       );
@@ -202,7 +205,7 @@ export function FactoryNewChannelWizard({
     },
     onSuccess: (saved) => {
       setBotToken("");
-      setLink(saved);
+      setLink((prev) => ({ ...saved, webhook_secret: saved.webhook_secret ?? prev?.webhook_secret }));
       setNotice("Bot token saved; webhook creation attempted.");
       invalidate();
     },
@@ -343,6 +346,14 @@ export function FactoryNewChannelWizard({
                 placeholder="group/project"
                 aria-label="Wizard repo path"
               />
+            </label>
+            <label className="flex items-center gap-2 sm:col-span-2">
+              <Checkbox
+                checked={allowPrivate}
+                onCheckedChange={(checked) => setAllowPrivate(checked === true)}
+                aria-label="Wizard allow private instance"
+              />
+              <span>Allow a private or self-hosted instance on a local network</span>
             </label>
           </div>
         )}
