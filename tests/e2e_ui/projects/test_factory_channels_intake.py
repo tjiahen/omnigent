@@ -845,6 +845,10 @@ def test_channel_onboarding_admin_subgroup_to_live(
         expect(heading).to_be_visible(timeout=60_000)
         heading.scroll_into_view_if_needed()
         page.wait_for_timeout(_BEAT_MS)
+        # GitLab.com is the default radio: no URL/private fields shown.
+        expect(page.get_by_label("GitLab.com (default)")).to_be_checked()
+        expect(page.get_by_label("Subgroup instance URL")).to_have_count(0)
+        page.wait_for_timeout(_BEAT_MS)
         page.get_by_label("Self-managed GitLab").click()
         page.get_by_label("Subgroup instance URL").fill(gitlab.base_url)
         page.get_by_label("Subgroup path").fill("innersource")
