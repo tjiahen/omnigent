@@ -438,6 +438,7 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
                 f"kind code {kind.code} is shared by {seen[kind.code]!r} and {name!r}"
             )
         seen[kind.code] = name
+    for name, kind in registry.items():
         holder = kind.held_by
         if holder is not None and (
             holder.kind not in registry or registry[holder.kind].scope is not Scope.PROJECT

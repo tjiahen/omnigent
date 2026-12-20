@@ -838,6 +838,47 @@ async def test_observe_default_has_zero_side_effects(
     assert ("issue_opened", "would_route", "mode_observe") in decisions
     # Untracked pipeline is recorded and dropped by the default when: clause.
     assert any(item["type"] == "pipeline_failed" for item in stream["items"])
+    page = app.state.factory.beta.list_docs(project, channels.EVENT_KIND, limit=20)
+    observe_rows = [doc.payload for doc in page.items if doc.payload.get("mode") == "observe"]
+    assert observe_rows and all(row.get("suppress_legacy") is True for row in observe_rows)
+    _drain(app, project)
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert items == []
+    assert forwards == []
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_corrupt_stored_yaml_can_be_repaired(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    base = f"/v1/projects/{project}/factory/channels"
+    saved = await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
+    assert saved.status_code == 200, saved.text
+    real_parse = channels.parse_intake_yaml
+
+    def accept_corrupt(text: str) -> dict[str, channels.Rule]:
+        if text.startswith("version: 2"):
+            return {}
+        return real_parse(text)
+
+    monkeypatch.setattr(channels, "parse_intake_yaml", accept_corrupt)
+    corrupt = await client.put(base + "/intake", json={"yaml": "version: 2\nintake: {}\n"})
+    assert corrupt.status_code == 200, corrupt.text
+    monkeypatch.setattr(channels, "parse_intake_yaml", real_parse)
+    loaded = await client.get(base + "/intake")
+    assert loaded.status_code == 200, loaded.text
+    assert loaded.json()["yaml"].startswith("version: 2")
+    stored = app.state.factory.project(project)
+    assert channels.outbound_mode(stored) == "off"
+    assert channels.budget_wakes_per_day(stored) is None
+    repaired = await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
+    assert repaired.status_code == 200, repaired.text
+    current = await client.get(base + "/intake")
+    assert current.json()["yaml"] == channels.DEFAULT_YAML
+    assert current.json()["has_previous"] is False
 
 
 @pytest.mark.asyncio
@@ -901,6 +942,7 @@ def test_standard_webhooks_signature_verification() -> None:
     expired["webhook-signature"] = "v1," + base64.b64encode(expired_digest).decode()
     assert gitlab_forwarding.verify_delivery(secret, expired, body) is False
     assert gitlab_forwarding.verify_delivery("s3cret", {"x-gitlab-token": "s3cret"}, body) is True
+    assert gitlab_forwarding.verify_delivery("s3cret", {"X-Gitlab-Token": "s3cret"}, body) is True
     assert gitlab_forwarding.verify_delivery("s3cret", {"x-gitlab-token": "nope!!"}, body) is False
 
 

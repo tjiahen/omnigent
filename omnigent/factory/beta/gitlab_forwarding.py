@@ -115,7 +115,7 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
             "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
         )
         return any(_signatures_match(expected, candidate) for candidate in signature.split())
-    token = headers.get("x-gitlab-token") or ""
+    token = headers.get("x-gitlab-token") or headers.get("X-Gitlab-Token") or ""
     if not token or len(token) != len(secret):
         return False
     return hmac.compare_digest(secret, token)
@@ -896,23 +896,41 @@ def _channels_stage(
             store, project.id, claim["key"], channels_done=True, legacy_done=True
         )
         return True
-    # Observe records the gate decision and must not fall through to legacy
-    # ticket creation, MR comments, labels, or latest_update mutations.
-    if payload.get("mode") == "observe" or payload.get("reason") == "invalid_config":
-        channels.update_event(store, project.id, claim["key"], channels_done=True)
+    # Default and saved observe must not create tickets or write to GitLab.
+    # Persist suppress_legacy so a retry after channels_done stays suppressed.
+    # Bot MR open/reopen may still do tracking-only mapping maintenance.
+    bot = binding.get("bot_username")
+    tracking_only = bool(
+        bot
+        and event.get("actor") == bot
+        and event.get("entity_kind") == "mr"
+        and event.get("action") in ("opened", "reopened")
+    )
+    if payload.get("reason") == "invalid_config" or (
+        payload.get("mode") == "observe" and not tracking_only
+    ):
+        channels.update_event(
+            store,
+            project.id,
+            claim["key"],
+            channels_done=True,
+            suppress_legacy=True,
+        )
         return True
+    if payload.get("mode") == "observe" and tracking_only:
+        channels.update_event(
+            store,
+            project.id,
+            claim["key"],
+            channels_done=True,
+            suppress_legacy=False,
+        )
+        return False
     if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
         # True shadow: configured intake is authoritative, so observe /
         # dropped / coalesced suppress legacy. Tracking-only bot MR opens
         # still run legacy mapping maintenance (not admission), and
         # unconfigured projects keep legacy forwarding entirely.
-        bot = binding.get("bot_username")
-        tracking_only = bool(
-            bot
-            and event.get("actor") == bot
-            and event.get("entity_kind") == "mr"
-            and event.get("action") in ("opened", "reopened")
-        )
         suppress = (
             channels.intake_configured(project) or bool(event.get("synthetic_test"))
         ) and not tracking_only

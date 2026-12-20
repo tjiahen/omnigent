@@ -695,6 +695,57 @@ async def test_ssrf_hosts_are_rejected(make: Any, monkeypatch: pytest.MonkeyPatc
     assert allowed.status_code == 200
 
 
+def test_ssrf_trailing_dot_and_mapped_metadata_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def resolve(host: str) -> list[str]:
+        if host == "metadata.google.internal":
+            return ["169.254.169.254"]
+        raise ValueError(f"The GitLab host {host!r} could not be resolved")
+
+    monkeypatch.setattr(gitlab_api, "resolve_host", resolve)
+    with pytest.raises(ValueError, match="not allowed"):
+        gitlab_api.assert_safe_instance_url("https://metadata.google.internal.")
+    with pytest.raises(ValueError, match="blocked"):
+        gitlab_api.assert_safe_instance_url(
+            "https://[::ffff:169.254.169.254]", allow_private=True
+        )
+
+
+def test_oauth_exchange_allows_private_instance_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setattr(gitlab_api, "resolve_host", lambda host: ["10.0.0.8"])
+    seen: list[str] = []
+
+    def handler(request: Any) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"access_token": "tok"})
+
+    monkeypatch.setattr(gitlab_api, "transport_factory", lambda: httpx.MockTransport(handler))
+    refused = gitlab_api.exchange_oauth_code(
+        "https://gitlab.internal.example",
+        client_id="id",
+        client_secret="secret",
+        code="code",
+        redirect_uri="https://factory.example/callback",
+        code_verifier="verifier",
+    )
+    assert refused.status == 0 and seen == []
+    allowed = gitlab_api.exchange_oauth_code(
+        "https://gitlab.internal.example",
+        client_id="id",
+        client_secret="secret",
+        code="code",
+        redirect_uri="https://factory.example/callback",
+        code_verifier="verifier",
+        allow_private=True,
+    )
+    assert allowed.ok and seen
+
+
 def test_signed_webhook_standard_vector_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     """Standard Webhooks documented vector; tamper/stale/no-fallback fail."""
     secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"

@@ -112,7 +112,7 @@ def assert_safe_instance_url(instance_url: str, *, allow_private: bool = False) 
     :raises ValueError: When the host is missing, unresolvable, or unsafe.
     """
     parsed = urlparse(instance_url)
-    host = parsed.hostname
+    host = (parsed.hostname or "").rstrip(".")
     if not host:
         raise ValueError("The GitLab instance URL has no host")
     if host in _METADATA_HOSTS:
@@ -124,6 +124,9 @@ def assert_safe_instance_url(instance_url: str, *, allow_private: bool = False) 
     addresses = [str(literal)] if literal is not None else resolved_addresses(host)
     for raw in addresses:
         address = ipaddress.ip_address(raw)
+        mapped = getattr(address, "ipv4_mapped", None)
+        if mapped is not None:
+            address = mapped
         if address in _METADATA_IPS:
             raise ValueError("That GitLab host resolves to a blocked address")
         if address.is_multicast or address.is_unspecified or address.is_reserved:
@@ -496,6 +499,7 @@ def exchange_oauth_code(
     code: str,
     redirect_uri: str,
     code_verifier: str,
+    allow_private: bool = False,
 ) -> ApiResult:
     """Trade an OAuth authorization code for a short-lived user token.
 
@@ -503,7 +507,7 @@ def exchange_oauth_code(
     then discards it; nothing here stores or logs it.
     """
     try:
-        assert_safe_instance_url(instance_url)
+        assert_safe_instance_url(instance_url, allow_private=allow_private)
     except ValueError:
         _logger.warning("GitLab OAuth token exchange refused an unsafe instance URL")
         return ApiResult(0)

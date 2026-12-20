@@ -459,19 +459,19 @@ def current_rule(project: Any, event_type: str) -> Rule | None:
 
 def outbound_mode(project: Any) -> str:
     """Current outbound reply mode; draft unless saved YAML says otherwise."""
-    text, _, _ = current_config(project)
     try:
+        text, _, _ = current_config(project)
         return parse_intake_config(text)[1]
     except ValueError:
-        return "draft"
+        return "off"
 
 
 def budget_wakes_per_day(project: Any) -> int | None:
     """Hard daily Lead-wake cap from intake YAML, or None when unset."""
-    text, _, _ = current_config(project)
     try:
+        text, _, _ = current_config(project)
         document = yaml.safe_load(text) or {}
-    except yaml.YAMLError:
+    except (ValueError, yaml.YAMLError):
         return None
     budget = document.get("budget") if isinstance(document, dict) else None
     wakes = budget.get("wakes_per_day") if isinstance(budget, dict) else None
@@ -1915,10 +1915,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     @router.get(base + "/intake")
     async def get_intake(caller: reader) -> dict[str, Any]:
         setting = factory_settings(caller.project.config).get(SETTING_KEY) or {}
-        try:
+        # Return stored text even when it no longer parses, so the editor can repair it.
+        if isinstance(setting, dict) and isinstance(setting.get("yaml"), str):
+            text = setting["yaml"]
+            version = int(setting.get("version") or 0)
+        else:
             text, version, _ = current_config(caller.project)
-        except ValueError as error:
-            raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
         return {
             "yaml": text,
             "version": version,
@@ -1935,9 +1937,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 new_rules = parse_intake_yaml(body.yaml)
             except ValueError as error:
                 raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
+            prior_valid = True
             try:
                 current_text, version, old_rules = current_config(caller.project)
             except ValueError:
+                prior_valid = False
                 setting = factory_settings(caller.project.config).get(SETTING_KEY) or {}
                 current_text = str(setting.get("yaml") or "")
                 version = int(setting.get("version") or 0)
@@ -1969,7 +1973,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "version": version + 1,
                 "updated_by": caller.user_id,
                 "updated_at": int(time.time()),
-                "previous_yaml": current_text if version else None,
+                "previous_yaml": current_text if version and prior_valid else None,
             }
             project = request.app.state.factory.settings.update(
                 caller.project.id,
@@ -2017,7 +2021,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 new_rules = parse_intake_yaml(previous)
             except ValueError as error:
                 raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
-            _, version, old_rules = current_config(caller.project)
+            prior_valid = True
+            try:
+                current_text, version, old_rules = current_config(caller.project)
+            except ValueError:
+                prior_valid = False
+                current_text = str(setting.get("yaml") or "")
+                version = int(setting.get("version") or 0)
+                old_rules = {}
             newly_live = [
                 rule
                 for event_type, rule in new_rules.items()
@@ -2044,7 +2055,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "version": version + 1,
                 "updated_by": caller.user_id,
                 "updated_at": int(time.time()),
-                "previous_yaml": setting.get("yaml"),
+                "previous_yaml": current_text if prior_valid else None,
             }
             request.app.state.factory.settings.update(
                 caller.project.id,

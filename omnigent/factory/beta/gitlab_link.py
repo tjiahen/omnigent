@@ -866,7 +866,12 @@ async def _channel_health(
     elif gitlab_api.token_expired(binding):
         check("bot_token", False, "Bot token expired; reconnect or rotate it.")
     else:
-        who = await asyncio.to_thread(gitlab_api.validate_token, binding["instance_url"], token)
+        who = await asyncio.to_thread(
+            gitlab_api.validate_token,
+            binding["instance_url"],
+            token,
+            allow_private=bool(binding.get("allow_private_instance")),
+        )
         username = who.data.get("username") if isinstance(who.data, dict) else None
         if who.ok and username:
             bot_ok = True
@@ -1642,6 +1647,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "error",
                 "The GitLab OAuth app is no longer configured; paste a maintainer token instead.",
             )
+        try:
+            binding = _binding(store, project_id, pending["binding_id"])
+        except OmnigentError:
+            return back("error", "The GitLab link for this Connect attempt is gone.")
         exchanged = await asyncio.to_thread(
             gitlab_api.exchange_oauth_code,
             pending["instance_url"],
@@ -1650,6 +1659,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             code=code,
             redirect_uri=pending["redirect_uri"],
             code_verifier=pending["code_verifier"],
+            allow_private=bool(binding.get("allow_private_instance")),
         )
         user_token = (
             exchanged.data.get("access_token") if isinstance(exchanged.data, dict) else None
