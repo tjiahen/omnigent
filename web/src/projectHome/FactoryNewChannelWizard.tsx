@@ -5,7 +5,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -15,6 +14,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import {
+  GitLabInstancePicker,
+  PUBLIC_GITLAB_URL,
+  gitLabInstanceKindForUrl,
+  type GitLabInstanceKind,
+} from "@/components/GitLabInstancePicker";
 import { getApiBasePath } from "@/lib/basePath";
 import { authenticatedFetch } from "@/lib/identity";
 import { FactoryGitLabOwnerBreadcrumb } from "./FactoryGitLabOwnerBreadcrumb";
@@ -40,15 +45,11 @@ intake:
     pipeline_failed:
       name: factory-ci
       mode: observe
-      do: |
-        Keep factory MRs green. Read the failed jobs, fix within
-        mandate scope, push, comment evidence. Human merges.
+      when: "mr.tracked && !mr.draft"
+      do: Keep factory MRs green. Human merges.
     issue_opened:
       mode: observe
-      when: "'factory' in issue.labels"
-      do: |
-        Triage this GitLab issue from its external_ref. Lead decides
-        whether to create a ticket.
+      do: Triage with external_ref. Lead decides ticket.
 `;
 
 const STEPS = ["Source", "Repo", "Connect", "Intake defaults", "Test delivery"] as const;
@@ -111,15 +112,18 @@ export function FactoryNewChannelWizard({
   open,
   onOpenChange,
   onCreated,
+  onFinished,
 }: {
   projectId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated?: (linkId: string) => void;
+  onFinished?: (linkId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const [step, setStep] = useState(0);
-  const [instanceUrl, setInstanceUrl] = useState("");
+  const [instanceKind, setInstanceKind] = useState<GitLabInstanceKind>("public");
+  const [selfManagedUrl, setSelfManagedUrl] = useState("");
   const instanceTouched = useRef(false);
   const [gitlabProjectId, setGitlabProjectId] = useState("");
   const [projectPath, setProjectPath] = useState("");
@@ -152,6 +156,9 @@ export function FactoryNewChannelWizard({
     setGitlabProjectId("");
     setProjectPath("");
     setAllowPrivate(false);
+    instanceTouched.current = false;
+    setInstanceKind("public");
+    setSelfManagedUrl("");
     setLink(null);
     setMaintainerToken("");
     setBotToken("");
@@ -163,8 +170,12 @@ export function FactoryNewChannelWizard({
   // Prefill the service owner's default instance; user override wins.
   useEffect(() => {
     const fallback = apps.data?.env.default_instance_url;
-    if (fallback && !instanceTouched.current) setInstanceUrl(fallback);
+    if (fallback && !instanceTouched.current) {
+      setInstanceKind(gitLabInstanceKindForUrl(fallback));
+      if (gitLabInstanceKindForUrl(fallback) === "self-managed") setSelfManagedUrl(fallback);
+    }
   }, [apps.data?.env.default_instance_url]);
+  const instanceUrl = instanceKind === "public" ? PUBLIC_GITLAB_URL : selfManagedUrl.trim();
   const oauthSource = gitlabOAuthSource(apps.data, instanceUrl);
   const oauthReady = oauthSource !== "none";
   const pasteVisible = !oauthReady || showPaste || oauthFailed;
@@ -177,10 +188,12 @@ export function FactoryNewChannelWizard({
   const createLink = useMutation({
     mutationFn: () =>
       linkGitLabProject(projectId, {
-        instance_url: instanceUrl.trim(),
+        instance_url: instanceUrl,
         gitlab_project_id: Number(gitlabProjectId),
         ...(projectPath.trim() ? { project_path: projectPath.trim() } : {}),
-        ...(allowPrivate ? { allow_private_instance: true } : {}),
+        ...(instanceKind === "self-managed" && allowPrivate
+          ? { allow_private_instance: true }
+          : {}),
       }),
     onSuccess: (created) => {
       setLink(created);
@@ -324,52 +337,51 @@ export function FactoryNewChannelWizard({
               </span>
             </button>
             <p className="text-muted-foreground text-xs">
-              Multiple GitLab channels are allowed. Intake rules are shared across channels;
-              live rules pipe events to Lead, who decides whether to create a ticket.
+              Multiple GitLab channels are allowed. Intake rules are shared across channels; live
+              rules pipe events to Lead, who decides whether to create a ticket.
             </p>
           </div>
         )}
 
         {step === 1 && (
-          <div className="grid gap-2 text-sm sm:grid-cols-2">
-            <label className="flex flex-col gap-1">
-              <span>Instance URL</span>
-              <Input
-                value={instanceUrl}
-                onChange={(event) => {
-                  instanceTouched.current = true;
-                  setInstanceUrl(event.target.value);
-                }}
-                placeholder="https://gitlab.com"
-                aria-label="Wizard instance URL"
-              />
-            </label>
-            <label className="flex flex-col gap-1">
-              <span>GitLab project ID</span>
-              <Input
-                value={gitlabProjectId}
-                onChange={(event) => setGitlabProjectId(event.target.value)}
-                inputMode="numeric"
-                aria-label="Wizard GitLab project ID"
-              />
-            </label>
-            <label className="flex flex-col gap-1 sm:col-span-2">
-              <span>Repo path group/project (optional)</span>
-              <Input
-                value={projectPath}
-                onChange={(event) => setProjectPath(event.target.value)}
-                placeholder="group/project"
-                aria-label="Wizard repo path"
-              />
-            </label>
-            <label className="flex items-center gap-2 sm:col-span-2">
-              <Checkbox
-                checked={allowPrivate}
-                onCheckedChange={(checked) => setAllowPrivate(checked === true)}
-                aria-label="Wizard allow private instance"
-              />
-              <span>Allow a private or self-hosted instance on a local network</span>
-            </label>
+          <div className="flex flex-col gap-3 text-sm">
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="flex flex-col gap-1">
+                <span>GitLab project ID</span>
+                <Input
+                  value={gitlabProjectId}
+                  onChange={(event) => setGitlabProjectId(event.target.value)}
+                  inputMode="numeric"
+                  aria-label="Wizard GitLab project ID"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span>Repo path group/project (optional)</span>
+                <Input
+                  value={projectPath}
+                  onChange={(event) => setProjectPath(event.target.value)}
+                  placeholder="group/project"
+                  aria-label="Wizard repo path"
+                />
+              </label>
+            </div>
+            <GitLabInstancePicker
+              name="wizard-instance-kind"
+              kind={instanceKind}
+              onKindChange={(kind) => {
+                instanceTouched.current = true;
+                setInstanceKind(kind);
+              }}
+              selfManagedUrl={selfManagedUrl}
+              onSelfManagedUrlChange={(url) => {
+                instanceTouched.current = true;
+                setSelfManagedUrl(url);
+              }}
+              allowPrivate={allowPrivate}
+              onAllowPrivateChange={setAllowPrivate}
+              urlLabel="Wizard instance URL"
+              privateLabel="Wizard allow private instance"
+            />
           </div>
         )}
 
@@ -378,6 +390,9 @@ export function FactoryNewChannelWizard({
             <p>
               Linked {link.project_path ?? `project ${link.gitlab_project_id}`}. Connect the bot and
               signed webhook:
+            </p>
+            <p className="text-muted-foreground text-xs">
+              Signing secret: we create the webhook and its secret for you.
             </p>
             {oauthReady && (
               <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
@@ -415,6 +430,10 @@ export function FactoryNewChannelWizard({
               <>
                 <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
                   <p className="font-medium">Paste maintainer token (one-time)</p>
+                  <p className="text-muted-foreground text-xs">
+                    Used once to create the bot + webhook; your maintainer token is not stored.
+                    The bot stays a Developer on the repo.
+                  </p>
                   <Input
                     type="password"
                     value={maintainerToken}
@@ -431,7 +450,7 @@ export function FactoryNewChannelWizard({
                       loading={createBot.isPending}
                       onClick={() => createBot.mutate()}
                     >
-                      Create bot token for me
+                      Create bot + webhook
                     </Button>
                   </div>
                 </div>
@@ -468,8 +487,8 @@ export function FactoryNewChannelWizard({
         {step === 3 && (
           <div className="flex flex-col gap-2 text-sm">
             <p>
-              Observe-first defaults: factory-ci on red pipelines, ticket on factory-labelled
-              issues. Nothing acts until you flip a rule live.
+              Observe-first defaults: factory-ci on tracked red pipelines, issue triage by Lead.
+              Nothing acts until you flip a rule live.
             </p>
             <pre className="max-h-64 overflow-auto rounded-md border p-3 font-mono text-xs">
               {DEFAULT_INTAKE_YAML}
@@ -547,7 +566,16 @@ export function FactoryNewChannelWizard({
           {step > 1 && step < STEPS.length - 1 && (
             <Button onClick={() => setStep(step + 1)}>Next</Button>
           )}
-          {step === STEPS.length - 1 && <Button onClick={() => onOpenChange(false)}>Done</Button>}
+          {step === STEPS.length - 1 && (
+            <Button
+              onClick={() => {
+                onOpenChange(false);
+                if (link) onFinished?.(link.id);
+              }}
+            >
+              Done
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

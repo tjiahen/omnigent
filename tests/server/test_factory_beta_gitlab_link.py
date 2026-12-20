@@ -171,11 +171,19 @@ async def test_only_the_owner_changes_links_and_second_claim_conflicts(
     conflict = await _link(client, other)
     assert conflict.status_code == 409, conflict.text
 
-    # Repair rotates the secret and returns to starting; unlink frees the claim.
+    # Repair rotates the secret and returns to starting; unlink disables
+    # the binding (kept, with history) and frees the claim.
     repaired = (await client.post(f"{_links(project)}/{binding['id']}/repair")).json()
     assert repaired["webhook_secret"] != binding["webhook_secret"]
     assert repaired["state"] == "starting"
-    assert (await client.delete(f"{_links(project)}/{binding['id']}")).json()["deleted"]
+    unlinked = (await client.delete(f"{_links(project)}/{binding['id']}")).json()
+    assert unlinked["disabled"] is True and unlinked["deleted"] is False
+    assert unlinked["claim_released"] is True
+    # No bot token was configured, so no webhook could be removed.
+    assert unlinked["webhook_removed"] is False
+    assert unlinked["webhook_removal_reason"] == "no_bot_token"
+    kept = (await client.get(_links(project))).json()["data"]
+    assert kept[0]["id"] == binding["id"] and kept[0]["state"] == "disabled"
     assert (await _link(client, other)).status_code == 200
 
 
@@ -908,6 +916,7 @@ async def test_create_bot_token_flow_and_fallback(
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     state = {"access_status": 403, "bot_hook_status": 403}
+    hook_payloads: list[dict[str, Any]] = []
 
     def handler(request: Any) -> Any:
         path = request.url.path
@@ -931,6 +940,7 @@ async def test_create_bot_token_flow_and_fallback(
                 return httpx.Response(state["bot_hook_status"], json={"message": "403"})
             assert token == "glpat-maintainer-secret"
             payload = _json.loads(request.content)
+            hook_payloads.append(payload)
             assert payload["signing_token"] == binding["webhook_secret"]
             return httpx.Response(201, json={"id": 5})
         return httpx.Response(200, json={})
@@ -952,11 +962,20 @@ async def test_create_bot_token_flow_and_fallback(
     assert body["service_account"]["bot_username"] == "factory-bot-99"
     assert "glpat-maintainer-secret" not in created.text
     assert "glpat-bot-token" not in created.text
-    # Stored doc: bot token sealed, maintainer token nowhere.
+    # Webhook was created at this binding's receiver with all triggers.
+    assert len(hook_payloads) == 1
+    assert hook_payloads[0]["url"] == body["webhook_url"]
+    assert hook_payloads[0]["url"].endswith(f"/gitlab/webhooks/{binding['id']}")
+    assert hook_payloads[0]["issues_events"] and hook_payloads[0]["note_events"]
+    # Stored doc: bot token sealed, maintainer token nowhere — not in the
+    # binding, the list response, or the audit stream.
     store = app.state.factory.beta
     docs = store.list_docs(project, "gitlab_binding", limit=10).items
     assert docs and docs[0].payload["service_token"] == "glpat-bot-token"
     assert "glpat-maintainer-secret" not in str(docs[0].payload)
+    listed = await client.get(_links(project))
+    audit = await client.get(f"/v1/projects/{project}/gitlab/audit")
+    assert "glpat-maintainer-secret" not in listed.text + audit.text
 
 
 @pytest.mark.asyncio
@@ -1151,7 +1170,11 @@ async def test_env_oauth_app_precedence_and_fixed_callback(
     )
     assert saved.status_code == 200, saved.text
     listed = (await client.get(f"{base}/oauth-app")).json()
-    assert listed["env"] == {"default_instance_url": "https://gitlab.example.com"}
+    assert listed["env"] == {
+        "configured": True,
+        "instance_url": "https://gitlab.example.com",
+        "default_instance_url": "https://gitlab.example.com",
+    }
     assert "env-client-secret" not in str(listed)
     assert "env-client-id" not in str(listed)
 
@@ -1314,9 +1337,9 @@ async def test_channel_repair_dead_bot_needs_consent(
     assert checks["bot_token"]["ok"] is False
     assert health["oauth_available"] is False
 
-    repaired = (await client.post(f"{health_url}/repair")).json()
+    repaired = (await client.post(f"{health_url}/repair", json={})).json()
     assert repaired["steps"][0]["ok"] is False
-    assert repaired["steps"][0]["action"] == "paste_token"
+    assert repaired["steps"][0]["action"] == "paste_maintainer_token"
 
 
 def test_normalize_coerces_malformed_border_types() -> None:
@@ -1515,8 +1538,8 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
             return httpx.Response(
                 200, json={"username": "alice" if token == "maintainer-secret" else "factory-bot"}
             )
-        if path in ("/api/v4/groups/7", "/api/v4/groups/8"):
-            group_id = int(path.rsplit("/", 1)[1])
+        if path in ("/api/v4/groups/innersource", "/api/v4/groups/other-root"):
+            group_id = 7 if path.endswith("innersource") else 8
             return httpx.Response(
                 200,
                 json={
@@ -1575,13 +1598,12 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         return httpx.Response(200, json={})
 
     _mock_gitlab(monkeypatch, handler)
-    for group_id, group_path, min_access in (
-        (7, "innersource", 30),
-        (8, "other-root", None),
+    for group_path, min_access in (
+        ("innersource", 30),
+        ("other-root", None),
     ):
         body = {
             "instance_url": "https://gitlab.example.com",
-            "group_id": group_id,
             "group_path": group_path,
             "token": "group-secret-token",
             "webhook_secret": "whsec_" + "A" * 43 + "=",
@@ -1591,6 +1613,7 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         connected = await client.post("/v1/gitlab/subgroups", json=body)
         assert connected.status_code == 200, connected.text
         assert connected.json()["state"] == "connected"
+        assert connected.json()["group_id"] == (7 if group_path == "innersource" else 8)
         assert connected.json()["bot_scope"] == "subgroup"
         assert connected.json()["min_access_level"] == (min_access or 40)
         assert "group-secret-token" not in connected.text
@@ -1600,16 +1623,14 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         "/v1/gitlab/subgroups/oauth/start",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
         },
     )
-    assert oauth_start.status_code in (404, 405)  # subgroup setup is paste-only
+    assert oauth_start.status_code == 400 and "paste" in oauth_start.text.lower()
     invalid_floor = await client.post(
         "/v1/gitlab/subgroups",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 9,
             "group_path": "bad-floor",
             "token": "group-secret-token",
             "min_access_level": 35,
@@ -1653,7 +1674,6 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         "/v1/gitlab/subgroups",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
             "token": "group-secret-token",
             "webhook_secret": "short",
@@ -1664,7 +1684,6 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         "/v1/gitlab/subgroups",
         json={
             "instance_url": "https://gitlab.example.com",
-            "group_id": 7,
             "group_path": "innersource",
             "token": "read-only-token",
         },
@@ -1727,6 +1746,28 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
     )
     assert ignored.json()["status"] == "ignored_unselected"
 
+    edited = await client.patch(
+        f"/v1/gitlab/subgroups/{subgroup['id']}",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "min_access_level": 40,
+            "token": "rotated-group-token",
+            "webhook_secret": "whsec_" + "B" * 43 + "=",
+            "expires_at": 4102444800,
+            "allow_private_instance": False,
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["id"] == subgroup["id"] and edited.json()["state"] == "connected"
+    assert edited.json()["min_access_label"] == "Maintainer"
+    assert "rotated-group-token" not in edited.text
+    assert "whsec_" + "B" * 43 + "=" not in edited.text
+    assert group_hook_payloads[-1]["signing_token"] == "whsec_" + "B" * 43 + "="
+    subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    assert subgroup_payload["service_token"] == "rotated-group-token"
+    assert subgroup_payload["service_token_expires_at"] == 4102444800
+
     # Expired subgroup token is needs-repair and picker refuses selection.
     gitlab_link._save_subgroup(
         store,
@@ -1742,3 +1783,577 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
         json={"maintainer_token": "maintainer-secret"},
     )
     assert refused_select.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_subgroup_oauth_group_app_and_identity_proof(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner OAuth auto-creates bot+webhook; read proof lists/selects repos."""
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlparse
+
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
+    seen: list[tuple[str, str, str | None]] = []
+    fail_hooks = {"on": False}
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        auth = request.headers.get("authorization")
+        token = request.headers.get("private-token")
+        seen.append((request.method, path, auth))
+        if path == "/oauth/token":
+            form = parse_qs(request.content.decode())
+            assert form["client_id"] == ["group-client"]
+            assert form["client_secret"] == ["group-secret"]
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "oauth-proof-secret",
+                    "refresh_token": "must-not-store-refresh",
+                    "expires_in": 7200,
+                },
+            )
+        if path == "/api/v4/groups/innersource":
+            assert token == "group-bot-secret" or auth == "Bearer oauth-proof-secret"
+            return httpx.Response(200, json={"id": 7, "full_path": "innersource"})
+        if path == "/api/v4/groups/7/access_tokens":
+            assert auth == "Bearer oauth-proof-secret"
+            payload = json.loads(request.content)
+            assert payload["scopes"] == ["api"] and payload["access_level"] == 30
+            return httpx.Response(201, json={"id": 9, "token": "group-bot-secret"})
+        if path == "/api/v4/user":
+            if auth == "Bearer oauth-proof-secret":
+                return httpx.Response(200, json={"username": "alice"})
+            assert token == "group-bot-secret"
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path == "/api/v4/groups/7/hooks":
+            if fail_hooks["on"]:
+                return httpx.Response(403, json={"message": "403 Forbidden"})
+            assert token == "group-bot-secret" or auth == "Bearer oauth-proof-secret"
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            payload = json.loads(request.content)
+            assert payload["signing_token"].startswith("whsec_")
+            return httpx.Response(201, json={"id": 99})
+        if path == "/api/v4/projects":
+            assert auth == "Bearer oauth-proof-secret"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 42,
+                        "path_with_namespace": "innersource/project",
+                        "permissions": {"project_access": {"access_level": 40}},
+                    }
+                ],
+            )
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    assert start.status_code == 200, start.text
+    assert start.json()["app_source"] == "group" and start.json()["scope"] == "api"
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    assert query["scope"] == ["api"]
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "owner-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert done.status_code == 302 and "gitlab_oauth=ok" in done.headers["location"]
+    assert "oauth-proof-secret" not in done.headers["location"]
+    subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    subgroup = subgroups[0]
+    assert subgroup["state"] == "connected" and subgroup["oauth_app_source"] == "group"
+    assert subgroup["group_id"] == 7  # derived from subgroup path, not entered
+    assert subgroup["identity_linked"] is False
+
+    identity = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/identity/oauth/start",
+        json={},
+    )
+    assert identity.status_code == 200, identity.text
+    assert identity.json()["scope"] == "read_api read_user"
+    query = parse_qs(urlparse(identity.json()["authorize_url"]).query)
+    assert query["scope"] == ["read_api read_user"]
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "user-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert "gitlab_oauth=ok" in done.headers["location"]
+    subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
+    assert subgroups[0]["identity_linked"] is True
+    assert subgroups[0]["identity_username"] == "alice"
+
+    repos = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos/list", json={}
+    )
+    assert repos.status_code == 200, repos.text
+    assert [r["gitlab_project_id"] for r in repos.json()["data"]] == [42]
+    selected = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"gitlab_project_ids": [42]},
+    )
+    assert selected.status_code == 200, selected.text
+    store = app.state.factory.beta
+    proof_docs = store.list_docs(
+        gitlab_link.WORKSPACE_SCOPE, gitlab_link.SUBGROUP_PROOF_KIND, limit=10
+    ).items
+    assert len(proof_docs) == 1
+    assert proof_docs[0].payload["scope"] == "read_api read_user"
+    assert "must-not-store-refresh" not in str(proof_docs[0].payload)
+    assert (
+        store.list_docs(
+            gitlab_link.WORKSPACE_SCOPE, gitlab_link.WORKSPACE_OAUTH_STATE_KIND, limit=10
+        ).items
+        == []
+    )
+
+    # QA: consent cancel returns to Admin Channels with a reason.
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    cancelled = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"error": "access_denied", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert cancelled.status_code == 302
+    assert "/settings/admin-channels" in cancelled.headers["location"]
+    assert "denied" in cancelled.headers["location"]
+
+    # QA: duplicate reconnect reuses the bot, mints no orphan token.
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "owner-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    assert "gitlab_oauth=ok" in done.headers["location"]
+    assert [item for item in seen if item[1] == "/api/v4/groups/7/access_tokens"].__len__() == 1
+
+    # QA: webhook partial failure on a connected subgroup redirects with
+    # the reason and leaves it connected, never a bare 500.
+    fail_hooks["on"] = True
+    start = await client.post(
+        "/v1/gitlab/subgroups/oauth/start",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "oauth_client_id": "group-client",
+            "oauth_client_secret": "group-secret",
+        },
+    )
+    query = parse_qs(urlparse(start.json()["authorize_url"]).query)
+    done = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "owner-code", "state": query["state"][0]},
+        follow_redirects=False,
+    )
+    fail_hooks["on"] = False
+    assert done.status_code == 302 and "gitlab_oauth=error" in done.headers["location"]
+    subgroups = (await client.get("/v1/gitlab/subgroups")).json()["data"]
+    assert subgroups[0]["state"] == "connected"
+
+    # QA: paste reconnect keeps the group OAuth app for identity connect.
+    pasted = await client.post(
+        "/v1/gitlab/subgroups",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "token": "group-bot-secret",
+        },
+    )
+    assert pasted.status_code == 200, pasted.text
+    assert pasted.json()["oauth_app_source"] == "group"
+
+
+@pytest.mark.asyncio
+async def test_unlink_removes_webhook_disables_keeps_history_releases_claim(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DELETE removes the matching per-repo hook with the bot token,
+    disables (not deletes) the binding, releases the claim, ignores
+    later deliveries, and is idempotent. Relink reactivates in place."""
+    import httpx
+
+    from omnigent.factory.beta.store import WORKSPACE_SCOPE
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    receiver = f"http://test/v1/projects/{project}/gitlab/webhooks/{binding['id']}"
+    deleted: list[tuple[str, str | None]] = []
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        token = request.headers.get("private-token")
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path.endswith("/hooks") and request.method == "GET":
+            assert token == "glpat-test-token"  # bot token lists hooks
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 5, "url": receiver},
+                    {"id": 6, "url": "https://example.com/other-receiver"},
+                ],
+            )
+        if "/hooks/" in path and request.method == "DELETE":
+            deleted.append((path, token))
+            return httpx.Response(204)
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    assert (await _set_token(client, project, binding)).status_code == 200
+    delivered = await _deliver(client, project, binding, _issue())
+    assert delivered.json()["status"] == "accepted"
+
+    unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert unlinked.status_code == 200, unlinked.text
+    body = unlinked.json()
+    assert body["disabled"] is True and body["deleted"] is False
+    assert body["state"] == "disabled" and body["token_state"] == "removed"
+    assert body["webhook_removed"] is True
+    assert body["webhook_removal_reason"] == "removed"
+    assert body["claim_released"] is True
+    # Only the matching hook, deleted with the bot token.
+    assert deleted == [("/api/v4/projects/42/hooks/5", "glpat-test-token")]
+
+    store = app.state.factory.beta
+    doc = store.get_doc(project, gitlab_link.BINDING_KIND, binding["id"])
+    assert doc is not None  # binding kept
+    assert doc.payload["state"] == "disabled"
+    assert doc.payload["repo_state"] == "disabled"
+    assert doc.payload["token_state"] == "removed"
+    assert doc.payload["service_token"] is None
+    claim_key = gitlab_forwarding.claim_key("https://gitlab.example.com", 42)
+    assert store.get_doc(WORKSPACE_SCOPE, gitlab_link.CLAIM_KIND, claim_key) is None
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["state"] == "disabled"
+    assert listed["service_account"]["configured"] is False
+    assert listed["service_account"]["token_state"] == "removed"
+    audit = (await client.get(f"/v1/projects/{project}/gitlab/audit")).json()["data"]
+    unlink_events = [event for event in audit if event["action"] == "unlinked"]
+    assert len(unlink_events) == 1
+    assert unlink_events[0]["webhook_removed"] is True
+    assert unlink_events[0]["claim_released"] is True
+
+    # A delivery that still arrives is ignored, never reactivates.
+    late = await _deliver(client, project, binding, _issue(11))
+    assert late.status_code == 200 and late.json()["status"] == "ignored_disabled"
+    assert (await client.get(_links(project))).json()["data"][0]["state"] == "disabled"
+
+    # Idempotent: same outcome, no second hook delete, no second audit.
+    again = (await client.delete(f"{_links(project)}/{binding['id']}")).json()
+    assert again["disabled"] is True and again["webhook_removed"] is True
+    assert len(deleted) == 1
+    audit = (await client.get(f"/v1/projects/{project}/gitlab/audit")).json()["data"]
+    assert len([event for event in audit if event["action"] == "unlinked"]) == 1
+
+    # Relink reactivates the same binding and reclaims the repo.
+    relinked = (await _link(client, project)).json()
+    assert relinked["id"] == binding["id"] and relinked["state"] == "starting"
+    assert relinked["webhook_secret"] != binding["webhook_secret"]
+    assert relinked["service_account"]["configured"] is False
+    claim = store.get_doc(WORKSPACE_SCOPE, gitlab_link.CLAIM_KIND, claim_key)
+    assert claim is not None and claim.payload["holder_key"] == binding["id"]
+
+
+@pytest.mark.asyncio
+async def test_unlink_webhook_failure_still_disables_and_ignores_deliveries(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Developer bot refused hook deletion: local disable still happens,
+    webhook_removed is false with a reason, deliveries are ignored."""
+    import httpx
+
+    from omnigent.factory.beta.store import WORKSPACE_SCOPE
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    receiver = f"http://test/v1/projects/{project}/gitlab/webhooks/{binding['id']}"
+    deletes: list[str] = []
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path.endswith("/hooks") and request.method == "GET":
+            return httpx.Response(200, json=[{"id": 5, "url": receiver}])
+        if "/hooks/" in path and request.method == "DELETE":
+            deletes.append(path)
+            return httpx.Response(403, json={"message": "403 Forbidden"})
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    assert (await _set_token(client, project, binding)).status_code == 200
+
+    unlinked = (await client.delete(f"{_links(project)}/{binding['id']}")).json()
+    assert unlinked["disabled"] is True and unlinked["deleted"] is False
+    assert unlinked["webhook_removed"] is False
+    assert unlinked["webhook_removal_reason"] == "gitlab_delete_failed_403"
+    assert "Settings" in unlinked["detail"]
+    store = app.state.factory.beta
+    doc = store.get_doc(project, gitlab_link.BINDING_KIND, binding["id"])
+    assert doc is not None and doc.payload["service_token"] is None
+    claim_key = gitlab_forwarding.claim_key("https://gitlab.example.com", 42)
+    assert store.get_doc(WORKSPACE_SCOPE, gitlab_link.CLAIM_KIND, claim_key) is None
+
+    late = await _deliver(client, project, binding, _issue(12))
+    assert late.json()["status"] == "ignored_disabled"
+
+    again = (await client.delete(f"{_links(project)}/{binding['id']}")).json()
+    assert again["webhook_removed"] is False
+    assert again["webhook_removal_reason"] == "gitlab_delete_failed_403"
+    assert len(deletes) == 1  # token is gone; outcome is stored, not retried
+
+
+@pytest.mark.asyncio
+async def test_channel_repair_maintainer_token_recreates_bot_and_webhook(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dead bot and missing webhook: without a token repair asks for a
+    maintainer token; with one it recreates the Developer bot + webhook
+    via create-bot and discards the maintainer token."""
+    import httpx
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    dead = (await _link(client, project)).json()
+    missing_hook = (
+        await _link(client, project, gitlab_project_id=43, project_path="group/other")
+    ).json()
+    hooks: dict[int, list[dict[str, Any]]] = {42: [], 43: []}
+    access_payloads: list[dict[str, Any]] = []
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        token = request.headers.get("private-token")
+        if path == "/api/v4/user":
+            return httpx.Response(200, json={"username": "factory-bot"})
+        if path.endswith("/protected_branches"):
+            return httpx.Response(200, json=[])
+        if path.endswith("/access_tokens"):
+            assert token == "glpat-maintainer-secret"
+            access_payloads.append(json.loads(request.content))
+            return httpx.Response(201, json={"id": 7, "token": "glpat-new-bot"})
+        if "/hooks" in path:
+            gitlab_project = int(path.split("/projects/")[1].split("/")[0])
+            if request.method == "GET":
+                return httpx.Response(200, json=hooks[gitlab_project])
+            if token != "glpat-maintainer-secret":
+                # Developer bot cannot manage project hooks.
+                return httpx.Response(403, json={"message": "403 Forbidden"})
+            payload = json.loads(request.content)
+            hooks[gitlab_project].append(
+                {
+                    "id": 9,
+                    "url": payload["url"],
+                    "issues_events": True,
+                    "merge_requests_events": True,
+                    "pipeline_events": True,
+                    "note_events": True,
+                }
+            )
+            return httpx.Response(201, json={"id": 9})
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+
+    # Dead bot (none configured): ask, then recreate with maintainer token.
+    repair_url = f"{_links(project)}/{dead['id']}/channel-health/repair"
+    asked = (await client.post(repair_url, json={})).json()
+    assert asked["steps"][0]["action"] == "paste_maintainer_token"
+    repaired = await client.post(repair_url, json={"maintainer_token": "glpat-maintainer-secret"})
+    assert repaired.status_code == 200, repaired.text
+    body = repaired.json()
+    assert [step["action"] for step in body["steps"]] == ["bot_recreated", "webhook_created"]
+    assert all(step["ok"] for step in body["steps"])
+    assert body["ok"] is True
+    assert "glpat-maintainer-secret" not in repaired.text
+
+    # Missing webhook, healthy Developer bot: bot-token fix is refused,
+    # so repair asks for a maintainer token, then recreates bot + webhook.
+    assert (await _set_token(client, project, missing_hook)).status_code == 200
+    repair_url = f"{_links(project)}/{missing_hook['id']}/channel-health/repair"
+    asked = (await client.post(repair_url, json={})).json()
+    assert asked["steps"][0]["name"] == "webhook"
+    assert asked["steps"][0]["action"] == "paste_maintainer_token"
+    repaired = await client.post(repair_url, json={"maintainer_token": "glpat-maintainer-secret"})
+    assert repaired.status_code == 200, repaired.text
+    assert [step["action"] for step in repaired.json()["steps"]] == [
+        "bot_recreated",
+        "webhook_created",
+    ]
+    assert repaired.json()["ok"] is True
+    assert "glpat-maintainer-secret" not in repaired.text
+
+    # Bot stays Developer; maintainer token stored nowhere.
+    assert access_payloads and all(
+        payload["access_level"] == 30 and payload["scopes"] == ["api"]
+        for payload in access_payloads
+    )
+    store = app.state.factory.beta
+    docs = store.list_docs(project, "gitlab_binding", limit=10).items
+    assert all(doc.payload["service_token"] == "glpat-new-bot" for doc in docs)
+    assert "glpat-maintainer-secret" not in str([doc.payload for doc in docs])
+    audit = await client.get(f"/v1/projects/{project}/gitlab/audit")
+    assert "glpat-maintainer-secret" not in audit.text
+
+
+@pytest.mark.asyncio
+async def test_subgroup_repair_admin_only_and_unlink_keeps_group_webhook(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Subgroup repair: non-admin owner gets 403 ask-admin, maintainer
+    token is refused even for an admin. Unlink disables the repo
+    binding without deleting the group webhook; reselect reclaims."""
+    from types import SimpleNamespace
+
+    import httpx
+
+    from omnigent.factory.beta.store import WORKSPACE_SCOPE
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    admin = {"on": True}
+    app.state.permission_store = SimpleNamespace(
+        is_admin=lambda user: admin["on"] and user == ALICE
+    )
+    group_hook_deletes: list[str] = []
+
+    def handler(request: Any) -> Any:
+        path = request.url.path
+        if path == "/api/v4/user":
+            token = request.headers.get("private-token")
+            return httpx.Response(
+                200,
+                json={"username": "alice" if token == "maintainer-secret" else "factory-bot"},
+            )
+        if path == "/api/v4/groups/innersource":
+            return httpx.Response(200, json={"id": 7, "full_path": "innersource"})
+        if path == "/api/v4/groups/7/hooks":
+            if request.method == "GET":
+                return httpx.Response(200, json=[])
+            return httpx.Response(201, json={"id": 99})
+        if path.startswith("/api/v4/groups/7/hooks/") and request.method == "DELETE":
+            group_hook_deletes.append(path)
+            return httpx.Response(204)
+        if path == "/api/v4/projects":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 42,
+                        "path_with_namespace": "innersource/project",
+                        "permissions": {"project_access": {"access_level": 40}},
+                    }
+                ],
+            )
+        if path.endswith("/protected_branches"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    connected = await client.post(
+        "/v1/gitlab/subgroups",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_path": "innersource",
+            "token": "group-secret-token",
+            "webhook_secret": "whsec_" + "A" * 43 + "=",
+        },
+    )
+    assert connected.status_code == 200, connected.text
+    subgroup = connected.json()
+    selected = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [42]},
+    )
+    assert selected.status_code == 200, selected.text
+    binding = selected.json()["data"][0]
+    assert binding["ingress"] == "subgroup"
+    repair_url = f"{_links(project)}/{binding['id']}/channel-health/repair"
+
+    # Owner but not Omnigent admin: 403 with ask-admin guidance.
+    admin["on"] = False
+    refused = await client.post(repair_url, json={})
+    assert refused.status_code == 403, refused.text
+    assert "ask an admin" in refused.text.lower()
+    refused = await client.post(repair_url, json={"maintainer_token": "maintainer-secret"})
+    assert refused.status_code == 403, refused.text
+
+    # Admin repairs; a maintainer token is still refused for subgroup bot.
+    admin["on"] = True
+    refused = await client.post(repair_url, json={"maintainer_token": "maintainer-secret"})
+    assert refused.status_code == 400, refused.text
+    assert "maintainer token" in refused.text.lower()
+    repaired = await client.post(repair_url, json={})
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["steps"][0]["action"] == "none"
+
+    # Unlink: disable + release claim, group webhook untouched.
+    unlinked = (await client.delete(f"{_links(project)}/{binding['id']}")).json()
+    assert unlinked["disabled"] is True and unlinked["deleted"] is False
+    assert unlinked["webhook_removed"] is None
+    assert unlinked["webhook_removal_reason"] == "subgroup_ingress_group_webhook_kept"
+    assert group_hook_deletes == []
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["state"] == "disabled"
+    assert listed["service_account"]["configured"] is False
+    assert listed["service_account"]["token_state"] == "removed"
+    store = app.state.factory.beta
+    claim_key = gitlab_forwarding.claim_key("https://gitlab.example.com", 42)
+    assert store.get_doc(WORKSPACE_SCOPE, gitlab_link.CLAIM_KIND, claim_key) is None
+
+    subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    delivery = await client.post(
+        f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
+        json=_issue(),
+        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+    )
+    assert delivery.json()["status"] == "ignored_unselected"
+
+    # Reselect reactivates the same binding and reclaims the repo.
+    reselected = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [42]},
+    )
+    assert reselected.status_code == 200, reselected.text
+    assert reselected.json()["data"][0]["id"] == binding["id"]
+    assert reselected.json()["data"][0]["state"] == "starting"
+    claim = store.get_doc(WORKSPACE_SCOPE, gitlab_link.CLAIM_KIND, claim_key)
+    assert claim is not None and claim.payload["holder_key"] == binding["id"]
+    delivery = await client.post(
+        f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
+        json=_issue(21),
+        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+    )
+    assert delivery.json()["status"] == "accepted"

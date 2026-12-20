@@ -23,7 +23,6 @@ import {
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
-import { GitLabSubgroupsSettings } from "@/pages/settings/GitLabSubgroupsSettings";
 
 const AGENT_DESTINATIONS: {
   id: SiblingSessionDestinations;
@@ -153,9 +152,6 @@ export function AdminGeneralPage() {
               </SettingsItem>
             </SettingsGroup>
           )}
-          <SettingsGroup title="Administration" testId="settings-group-admin-gitlab-subgroups">
-            <GitLabSubgroupsSettings />
-          </SettingsGroup>
           {(destinationError || sharingError) && (
             <div
               role="alert"

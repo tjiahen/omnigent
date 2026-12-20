@@ -476,6 +476,9 @@ const SharingPage = lazy(() =>
 const AdminGeneralPage = lazy(() =>
   import("@/pages/AdminGeneralPage").then((m) => ({ default: m.AdminGeneralPage })),
 );
+const AdminChannelsPage = lazy(() =>
+  import("@/pages/AdminChannelsPage").then((m) => ({ default: m.AdminChannelsPage })),
+);
 
 /**
  * Settings content panel. The section nav lives in the sidebar card
@@ -504,6 +507,7 @@ export function SettingsPage() {
   // read-only under OIDC (no password actions).
   if (
     section === "admin" ||
+    section === "admin-channels" ||
     section === "members" ||
     section === "policies" ||
     section === "sharing"
@@ -512,6 +516,8 @@ export function SettingsPage() {
       <Suspense fallback={null}>
         {section === "admin" ? (
           <AdminGeneralPage />
+        ) : section === "admin-channels" ? (
+          <AdminChannelsPage />
         ) : section === "members" ? (
           <MembersPage />
         ) : section === "policies" ? (

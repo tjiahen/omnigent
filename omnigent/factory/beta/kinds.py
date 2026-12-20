@@ -418,7 +418,18 @@ DOC_KINDS: dict[str, DocKind] = {
     "gitlab_subgroup": DocKind(
         code=134, cap=50, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=3650
     ),
-    # Code 135 was a subgroup OAuth state kind in an unreleased prototype; never reuse it.
+    # Codes 130 (channel outbox) and 135 (subgroup OAuth state) were used by
+    # unreleased prototypes; never reuse them.
+    # Short-lived GitLab identity proof per Omnigent user + subgroup
+    # (workspace scope): sealed read_api/read_user OAuth access token so
+    # Add repo auto-loads eligible repos without a maintainer-token paste.
+    "gitlab_subgroup_proof": DocKind(
+        code=136, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=1
+    ),
+    # Pending subgroup/identity OAuth setup (workspace scope), single-use.
+    "gitlab_workspace_oauth_state": DocKind(
+        code=137, cap=1_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=1
+    ),
     "gitlab_msg": DocKind(
         code=125,
         cap=30_000,

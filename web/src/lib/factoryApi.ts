@@ -673,7 +673,7 @@ export interface GitLabLink {
   instance_url: string;
   gitlab_project_id: number;
   project_path: string | null;
-  state: "starting" | "active" | "needs_repair";
+  state: "starting" | "active" | "needs_repair" | "disabled";
   ingress?: "repo" | "subgroup";
   subgroup_id?: string | null;
   subgroup_path?: string | null;
@@ -1213,24 +1213,33 @@ export function checkGitLabChannelHealth(
   );
 }
 
-/** Idempotent channel repair; steps report what was fixed or needs consent. */
+/**
+ * Idempotent channel repair; steps report what was fixed or needs consent.
+ * A maintainer token, when given, is used once to recreate the bot + webhook
+ * and is not stored; without one, repair uses the current bot.
+ */
 export function repairGitLabChannel(
   projectId: string,
   linkId: string,
+  maintainerToken?: string,
 ): Promise<GitLabChannelHealth> {
   return send(
     projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health/repair`),
     "POST",
-    {},
+    maintainerToken ? { maintainer_token: maintainerToken } : {},
     true,
   );
 }
 
-/** Unlink a GitLab project from a Factory project (owner only). */
+/**
+ * Unlink a GitLab project from a Factory project (owner only): the webhook is
+ * removed and the channel disabled, keeping its stream/audit history. Older
+ * servers delete the link outright and omit `webhook_removed`.
+ */
 export function unlinkGitLabProject(
   projectId: string,
   linkId: string,
-): Promise<{ id: string; deleted: boolean }> {
+): Promise<{ id: string; deleted?: boolean; disabled?: boolean; webhook_removed?: boolean }> {
   return request(projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}`), {
     method: "DELETE",
   });
@@ -1249,12 +1258,21 @@ export interface GitLabSubgroup {
   expires_at: number | null;
   last_delivery_at: number | null;
   webhook_configured: boolean;
+  allow_private_instance?: boolean;
   detail?: string | null;
+  oauth_available?: boolean;
+  oauth_app_source?: "group" | "env" | null;
+  identity_linked?: boolean;
+  identity_username?: string | null;
 }
 
 export interface GitLabSubgroups {
   data: GitLabSubgroup[];
-  env: { default_instance_url: string | null };
+  env: {
+    configured?: boolean;
+    instance_url?: string | null;
+    default_instance_url: string | null;
+  };
   is_admin?: boolean;
   admin_breadcrumb?: string;
 }
@@ -1265,7 +1283,6 @@ export function listGitLabSubgroupsAdmin(): Promise<GitLabSubgroups> {
 
 export function connectGitLabSubgroup(change: {
   instance_url: string;
-  group_id: number;
   group_path: string;
   min_access_level?: 30 | 40 | 50;
   token: string;
@@ -1276,22 +1293,51 @@ export function connectGitLabSubgroup(change: {
   return send("/v1/gitlab/subgroups", "POST", change, true);
 }
 
+export function startGitLabSubgroupOAuth(change: {
+  instance_url: string;
+  group_path: string;
+  min_access_level?: 30 | 40 | 50;
+  allow_private_instance?: boolean;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+}): Promise<{ authorize_url: string; app_source: string; scope: string }> {
+  return send("/v1/gitlab/subgroups/oauth/start", "POST", change, true);
+}
+
+export function startGitLabIdentityOAuth(
+  projectId: string,
+  subgroupId: string,
+): Promise<{ authorize_url: string; app_source: string; scope: string }> {
+  return send(
+    projectPath(
+      projectId,
+      `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/identity/oauth/start`,
+    ),
+    "POST",
+    {},
+    true,
+  );
+}
+
 export function disconnectGitLabSubgroup(id: string): Promise<GitLabSubgroup> {
   return request(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export function updateGitLabSubgroup(
   id: string,
-  minAccessLevel: 30 | 40 | 50,
+  change: {
+    instance_url: string;
+    group_path: string;
+    min_access_level: 30 | 40 | 50;
+    token?: string;
+    webhook_secret?: string;
+    expires_at?: number;
+    clear_expires_at?: boolean;
+    allow_private_instance?: boolean;
+  },
 ): Promise<GitLabSubgroup> {
-  return send(
-    `/v1/gitlab/subgroups/${encodeURIComponent(id)}`,
-    "PATCH",
-    { min_access_level: minAccessLevel },
-    true,
-  );
+  return send(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, "PATCH", change, true);
 }
-
 
 export function listProjectGitLabSubgroups(projectId: string): Promise<GitLabSubgroups> {
   return request(projectPath(projectId, "/gitlab/subgroups"));
@@ -1421,18 +1467,6 @@ export function putChannelIntake(
     projectPath(projectId, "/factory/channels/intake"),
     "PUT",
     { yaml, confirm_multi_live: confirmMultiLive },
-    true,
-  );
-}
-
-export function rollbackChannelIntake(
-  projectId: string,
-  confirmMultiLive = false,
-): Promise<ChannelIntake> {
-  return send(
-    projectPath(projectId, "/factory/channels/intake/rollback"),
-    "POST",
-    { confirm_multi_live: confirmMultiLive },
     true,
   );
 }

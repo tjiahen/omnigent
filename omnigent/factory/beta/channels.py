@@ -39,7 +39,6 @@ SETTING_KEY = "channel_intake"
 EVENT_KIND = "channel_event"
 BATCH_KIND = "channel_batch"
 INDEX_KIND = "channel_index"
-BUILT_IN_ACTIONS = frozenset({"lead", "ignore"})
 RULE_KEYS = frozenset({"name", "mode", "when", "do", "batch", "max_attempts"})
 #: Factory events a rule may name; anything else is a typo that would
 #: silently never fire. ``merge_request_*`` is an alias for ``mr_*``.
@@ -142,14 +141,10 @@ intake:
       name: factory-ci
       mode: observe
       when: "mr.tracked && !mr.draft"
-      do: |
-        Keep factory MRs green. Fix within mandate, human merges.
+      do: Keep factory MRs green. Human merges.
     issue_opened:
       mode: observe
-      when: "'factory' in issue.labels"
-      do: |
-        Triage this GitLab issue from its external_ref. Lead decides
-        whether to create a ticket.
+      do: Triage with external_ref. Lead decides ticket.
 """
 
 
@@ -533,10 +528,6 @@ def refund_wake(store: Any, project_id: str) -> None:
         lambda payload: {"v": 1, "used": max(0, int(payload.get("used") or 0) - 1)},
     )
 
-
-def wakes_used_today(store: Any, project_id: str) -> int:
-    doc = store.get_doc(project_id, INDEX_KIND, _budget_key(now_seconds() // 86_400))
-    return int(doc.payload.get("used") or 0) if doc is not None else 0
 
 
 def event_type(event: dict[str, Any]) -> str:

@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -236,9 +236,13 @@ def _call(
     return ApiResult(response.status_code, data)
 
 
-def validate_token(instance_url: str, token: str, *, allow_private: bool = False) -> ApiResult:
+def validate_token(
+    instance_url: str, token: str, *, allow_private: bool = False, bearer: bool = False
+) -> ApiResult:
     """Who the token acts as; the bot username comes from GitLab, not the owner."""
-    return _call("GET", f"{instance_url}/api/v4/user", token, allow_private=allow_private)
+    return _call(
+        "GET", f"{instance_url}/api/v4/user", token, bearer=bearer, allow_private=allow_private
+    )
 
 
 _ENRICH_QUERY = """
@@ -539,11 +543,11 @@ def create_project_access_token(
     )
 
 
-def list_webhooks(binding: dict[str, Any], *, bearer: bool = False) -> ApiResult:
+def list_webhooks(binding: dict[str, Any], *, bearer: bool = False, page: int = 1) -> ApiResult:
     return _call(
         "GET",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
-        "/hooks?per_page=100",
+        f"/hooks?per_page=100&page={page}",
         binding["service_token"],
         bearer=bearer,
         allow_private=binding_allows_private(binding),
@@ -563,7 +567,7 @@ def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
 
 def get_group(
     instance_url: str,
-    group_id: int,
+    group_id: int | str,
     token: str,
     *,
     bearer: bool = False,
@@ -571,7 +575,7 @@ def get_group(
 ) -> ApiResult:
     return _call(
         "GET",
-        f"{instance_url}/api/v4/groups/{group_id}",
+        f"{instance_url}/api/v4/groups/{quote(str(group_id), safe='')}",
         token,
         bearer=bearer,
         allow_private=allow_private,
@@ -694,13 +698,43 @@ def member_projects(
     min_access_level: int = 40,
     allow_private: bool = False,
     page: int = 1,
+    bearer: bool = False,
 ) -> ApiResult:
     """Projects token owner can select at the admin-set access floor."""
     return _call(
         "GET",
         f"{instance_url}/api/v4/projects?membership=true&min_access_level={min_access_level}&per_page=100&page={page}&order_by=path_with_namespace&sort=asc",
         token,
+        bearer=bearer,
         allow_private=allow_private,
+    )
+
+
+def create_group_access_token(
+    instance_url: str,
+    group_id: int,
+    owner_token: str,
+    expires_at: str,
+    *,
+    allow_private: bool = False,
+) -> ApiResult:
+    """Create the subgroup bot user + token with an Owner OAuth token.
+
+    The owner credential is used once by the caller and discarded; the
+    returned bot token is the subgroup service account.
+    """
+    return _call(
+        "POST",
+        f"{instance_url}/api/v4/groups/{group_id}/access_tokens",
+        owner_token,
+        bearer=True,
+        allow_private=allow_private,
+        json={
+            "name": "factory-bot",
+            "scopes": ["api"],
+            "access_level": 30,
+            "expires_at": expires_at,
+        },
     )
 
 
