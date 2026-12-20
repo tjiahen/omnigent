@@ -600,7 +600,7 @@ export const factoryKeys = {
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   gitlabLinks: (projectId: string) => ["factory", projectId, "gitlab-links"] as const,
-  gitlabOAuthApps: (projectId: string) => ["factory", projectId, "gitlab-oauth-apps"] as const,
+  gitlabSubgroups: (projectId: string) => ["factory", projectId, "gitlab-subgroups"] as const,
   connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -688,41 +688,6 @@ export interface GitLabLink {
   webhook_secret?: string;
 }
 
-/** One configured GitLab OAuth application; the secret is never returned. */
-export interface GitLabOAuthApp {
-  instance_url: string;
-  client_id: string;
-  configured: boolean;
-}
-
-/** OAuth setup state: env app (service owner) beats per-project app. */
-export interface GitLabOAuthApps {
-  data: GitLabOAuthApp[];
-  redirect_uri: string;
-  env: {
-    configured: boolean;
-    instance_url: string | null;
-    /** Owner-set OMNIGENT_GITLAB_INSTANCE; form prefill only, overridable. */
-    default_instance_url: string | null;
-  };
-  env_redirect_uri: string;
-}
-
-export type GitLabOAuthSource = "env" | "project" | "none";
-
-/** Which Connect path applies for one GitLab instance. */
-export function gitlabOAuthSource(
-  apps: GitLabOAuthApps | undefined,
-  instanceUrl: string,
-): GitLabOAuthSource {
-  const instance = instanceUrl.trim().replace(/\/$/, "");
-  if (apps?.env?.configured && (!apps.env.instance_url || apps.env.instance_url === instance)) {
-    return "env";
-  }
-  if ((apps?.data ?? []).some((app) => app.instance_url === instance)) return "project";
-  return "none";
-}
-
 /** One deterministic channel health check; ok null means unknown/retry. */
 export interface GitLabChannelHealth {
   binding_id: string;
@@ -734,7 +699,6 @@ export interface GitLabChannelHealth {
   webhook_url: string;
   last_delivery_at: number | null;
   recent_failures: number;
-  oauth_available: boolean;
   steps?: { name: string; ok: boolean | null; action: string; detail: string }[];
 }
 
@@ -1109,7 +1073,7 @@ export function removeGitLabServiceAccount(projectId: string, linkId: string): P
   );
 }
 
-/** Create the project webhook in GitLab with the service token (owner only). */
+/** Create Developer bot + webhook with one-time maintainer token (owner only). */
 export function createGitLabBotToken(
   projectId: string,
   linkId: string,
@@ -1122,43 +1086,6 @@ export function createGitLabBotToken(
     ),
     "POST",
     change,
-    true,
-  );
-}
-
-/** OAuth apps configured for the project, plus the redirect URI to register. */
-export function listGitLabOAuthApps(projectId: string): Promise<GitLabOAuthApps> {
-  return request(projectPath(projectId, "/gitlab/oauth-app"));
-}
-
-/** Save GitLab OAuth app credentials for one instance (owner only). */
-export function setGitLabOAuthApp(
-  projectId: string,
-  change: { instance_url: string; client_id: string; client_secret: string },
-): Promise<GitLabOAuthApp & { redirect_uri: string }> {
-  return send(projectPath(projectId, "/gitlab/oauth-app"), "PUT", change, true);
-}
-
-/** Remove GitLab OAuth app credentials for one instance (owner only). */
-export function removeGitLabOAuthApp(
-  projectId: string,
-  instanceUrl: string,
-): Promise<{ deleted: boolean }> {
-  return request(
-    projectPath(projectId, `/gitlab/oauth-app?instance_url=${encodeURIComponent(instanceUrl)}`),
-    { method: "DELETE" },
-  );
-}
-
-/** Begin OAuth setup for one link; returns the GitLab authorize URL. */
-export function startGitLabOAuth(
-  projectId: string,
-  linkId: string,
-): Promise<{ authorize_url: string; redirect_uri: string; app_source?: string }> {
-  return send(
-    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/oauth/start`),
-    "POST",
-    {},
     true,
   );
 }

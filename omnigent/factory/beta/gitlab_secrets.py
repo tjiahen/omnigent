@@ -1,6 +1,6 @@
 """GitLab secret material lives in the encrypted credential store.
 
-Beta doc payloads (binding, subgroup, OAuth app/state, identity proof)
+Beta doc payloads (binding, subgroup, OAuth state, identity proof)
 carry only a reference per secret field — ``<field>_ref`` naming the
 credential-store row — never the value. Values are encrypted by the
 deployment's credential cipher (KMS/Vault, see
@@ -209,6 +209,65 @@ def delete_refs(
         ref_owner = str(ref.get("user_id") or owner) if isinstance(ref, dict) else owner
         provider = str(ref.get("provider") or PROVIDER) if isinstance(ref, dict) else PROVIDER
         _credentials(store).delete(ref_owner, provider, account_id=account)
+
+
+def delete_stale_refs(
+    store: SqlAlchemyBetaFactoryStore,
+    old_payload: dict[str, Any],
+    new_payload: dict[str, Any],
+) -> None:
+    """Delete credential rows a rewrite superseded (owner transfer).
+
+    Secret ownership stays with a human: when another human repairs or
+    reconnects, values are re-stored under them and the previous owner's
+    rows are removed, so a deactivated owner cannot strand the channel.
+    """
+    if _cipher() is None:
+        return
+    for field in SECRET_FIELDS:
+        old = old_payload.get(f"{field}_ref")
+        if not isinstance(old, dict) or not old.get("account_id"):
+            continue
+        new = new_payload.get(f"{field}_ref")
+        if isinstance(new, dict) and (
+            str(new.get("user_id") or "local"),
+            str(new.get("provider") or PROVIDER),
+            str(new.get("account_id")),
+        ) == (
+            str(old.get("user_id") or "local"),
+            str(old.get("provider") or PROVIDER),
+            str(old["account_id"]),
+        ):
+            continue
+        _credentials(store).delete(
+            str(old.get("user_id") or "local"),
+            str(old.get("provider") or PROVIDER),
+            account_id=str(old["account_id"]),
+        )
+
+
+def purge(
+    store: SqlAlchemyBetaFactoryStore,
+    payload: dict[str, Any],
+    *,
+    scope: str,
+    doc_id: str,
+    user_id: str | None,
+) -> dict[str, Any]:
+    """Copy of *payload* with every secret value and row removed.
+
+    Unlink/disconnect purge: signing secret, bot/service token and any
+    OAuth client secret are deleted from the credential store and their
+    refs cleared. Metadata and audit history are the caller's to keep
+    (audit streams retain 90 days).
+    """
+    delete_refs(store, payload, scope=scope, doc_id=doc_id, user_id=user_id)
+    result = dict(payload)
+    for field in SECRET_FIELDS:
+        result[field] = None
+        result[f"{field}_ref"] = None
+    result.pop("_secret_unavailable", None)
+    return result
 
 
 def env_cipher_hint() -> str:

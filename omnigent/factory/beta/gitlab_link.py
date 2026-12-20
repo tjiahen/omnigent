@@ -67,6 +67,7 @@ from omnigent.factory.mentions import person_display_name
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import LEVEL_READ, effective_admin
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
@@ -79,7 +80,6 @@ WORKER_MAX_PROJECTS = 4
 _worker_task: asyncio.Task[None] | None = None
 
 BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
-OAUTH_APP_KIND, OAUTH_STATE_KIND = "gitlab_oauth_app", "gitlab_oauth_state"
 SUBGROUP_KIND = "gitlab_subgroup"
 SUBGROUP_PROOF_KIND = "gitlab_subgroup_proof"
 WORKSPACE_OAUTH_STATE_KIND = "gitlab_workspace_oauth_state"
@@ -127,17 +127,6 @@ class GitLabChannelRepairBody(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     maintainer_token: str | None = Field(default=None, min_length=1, max_length=512)
-
-
-class GitLabOAuthAppBody(BaseModel):
-    """GitLab OAuth application credentials for one instance (owner only)."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    instance_url: str = Field(max_length=300)
-    client_id: str = Field(min_length=1, max_length=300)
-    client_secret: str = Field(min_length=1, max_length=512)
-    allow_private_instance: bool = False
 
 
 class GitLabServiceAccountBody(BaseModel):
@@ -553,19 +542,50 @@ def _update(
     project_id: str,
     binding_id: str,
     metadata: dict[str, Any],
+    *,
+    actor: str | None = None,
 ) -> dict[str, Any]:
+    """Update a binding; a repairing human takes over secret ownership.
+
+    Secrets stay owned by a human (``linked_by``). When *actor* repairs,
+    rotates or recreates, every stored secret is re-stored under them
+    and the previous owner's credential rows are deleted, so a
+    deactivated owner cannot strand the channel. Internal updates pass
+    no actor and never transfer.
+    """
     raw = _raw_binding(store, project_id, binding_id)
-    metadata = gitlab_secrets.protect(
-        store,
-        metadata,
-        scope=f"repo:{project_id}",
-        doc_id=binding_id,
-        user_id=raw.get("linked_by"),
-    )
+    if actor is None:
+        protected = gitlab_secrets.protect(
+            store,
+            metadata,
+            scope=f"repo:{project_id}",
+            doc_id=binding_id,
+            user_id=raw.get("linked_by"),
+        )
+    else:
+        full = {**raw, **metadata, "linked_by": actor}
+        full.pop("_secret_unavailable", None)
+        protected = gitlab_secrets.protect(
+            store,
+            full,
+            scope=f"repo:{project_id}",
+            doc_id=binding_id,
+            user_id=actor,
+        )
+        # A secret whose row is missing cannot move; keep its ref (it
+        # names the old owner explicitly) instead of clearing it.
+        for field in gitlab_secrets.SECRET_FIELDS:
+            if field not in metadata and not raw.get(field) and raw.get(f"{field}_ref"):
+                protected[f"{field}_ref"] = raw[f"{field}_ref"]
+        protected = {
+            key: value for key, value in protected.items() if key not in ("v", "claim_key")
+        }
     if not store.update_claim_metadata(
-        project_id, BINDING_KIND, binding_id, metadata, claim_kind=CLAIM_KIND
+        project_id, BINDING_KIND, binding_id, protected, claim_kind=CLAIM_KIND
     ):
         raise OmnigentError("The GitLab link changed; retry", code=ErrorCode.CONFLICT)
+    if actor is not None:
+        gitlab_secrets.delete_stale_refs(store, raw, protected)
     return _binding(store, project_id, binding_id)
 
 
@@ -574,6 +594,8 @@ def _reclaim_update(
     project_id: str,
     binding_id: str,
     metadata: dict[str, Any],
+    *,
+    actor: str | None = None,
 ) -> dict[str, Any]:
     """Update a binding and (re)claim its repo in one write.
 
@@ -582,18 +604,27 @@ def _reclaim_update(
     in the meantime conflicts instead of silently stealing it back.
     """
     raw = _raw_binding(store, project_id, binding_id)
+    owner = actor or raw.get("linked_by")
+    full = {**raw, **metadata}
+    if actor is not None:
+        full["linked_by"] = actor
+    full.pop("_secret_unavailable", None)
+    protected = gitlab_secrets.protect(
+        store,
+        full,
+        scope=f"repo:{project_id}",
+        doc_id=binding_id,
+        user_id=owner,
+    )
+    for field in gitlab_secrets.SECRET_FIELDS:
+        if field not in metadata and not raw.get(field) and raw.get(f"{field}_ref"):
+            protected[f"{field}_ref"] = raw[f"{field}_ref"]
     try:
         claimed = store.put_with_claim(
             project_id,
             BINDING_KIND,
             binding_id,
-            gitlab_secrets.protect(
-                store,
-                {**raw, **metadata},
-                scope=f"repo:{project_id}",
-                doc_id=binding_id,
-                user_id=raw.get("linked_by"),
-            ),
+            protected,
             claim_kind=CLAIM_KIND,
         )
     except BetaClaimTakenError:
@@ -603,21 +634,27 @@ def _reclaim_update(
         ) from None
     if claimed is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    gitlab_secrets.delete_stale_refs(store, raw, protected)
     return _binding(store, project_id, binding_id)
 
 
-def _channels_worker_enabled() -> bool:
-    """Operator kill switch: OMNIGENT_CHANNELS_WORKER=off stops the worker.
+def _channel_intake_enabled(app: Any, enabled: Any) -> bool:
+    """Standard factory_channel_intake flag, plus any deployment gate.
 
-    Read at every start and tick, so turning it off stops draining
-    without a code change; webhook intake still queues durably.
+    Read at every start and tick. The flag follows ``factory`` unless the
+    deployment names ``-factory_channel_intake``; webhook intake still
+    queues durably while it is off.
     """
-    return os.environ.get("OMNIGENT_CHANNELS_WORKER", "").strip().lower() not in {
-        "off",
-        "false",
-        "0",
-        "no",
-    }
+    if enabled is not None and not enabled():
+        return False
+    flags = getattr(getattr(app, "state", None), "feature_flags", None)
+    if flags is None:
+        return True
+    try:
+        return bool(flags.enabled(Feature.FACTORY_CHANNEL_INTAKE))
+    except Exception:
+        _logger.warning("factory_channel_intake gate failed; disabling it", exc_info=True)
+        return False
 
 
 def _worker_gate_open(factory: FactoryRuntime, enabled: Any) -> bool:
@@ -647,7 +684,7 @@ def ensure_worker(
     gate is closed or the worker is already running.
     """
     global _worker_task
-    if not _channels_worker_enabled() or not _worker_gate_open(factory, enabled):
+    if not _channel_intake_enabled(app, enabled) or not _worker_gate_open(factory, enabled):
         return None
     if not WORKER_AUTOSTART or (_worker_task is not None and not _worker_task.done()):
         return None
@@ -710,12 +747,12 @@ def ensure_worker(
                 except Exception:
                     _logger.warning("Channels worker drain failed", exc_info=True)
 
-        while _channels_worker_enabled() and _worker_gate_open(factory, enabled):
+        while _channel_intake_enabled(app, enabled) and _worker_gate_open(factory, enabled):
             await asyncio.gather(
                 *(drain_one(project_id) for project_id in channels.registered_projects())
             )
             await asyncio.sleep(WORKER_TICK_SECONDS)
-        # Gate closed or kill switch off: exit instead of spinning; the
+        # Gate closed or flag off: exit instead of spinning; the
         # next webhook/startup with the gate open starts a fresh worker.
 
     _worker_task = loop.create_task(run())
@@ -726,60 +763,8 @@ def _hash_key(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()[:32]
 
 
-def _consume_oauth_state(
-    store: SqlAlchemyBetaFactoryStore, project_id: str, state_key: str
-) -> dict[str, Any] | None:
-    """The pending OAuth state, single-use: only the delete winner gets it.
-
-    Two racing callbacks can both read the document; the delete result
-    is the authority, so exactly one proceeds to the code exchange.
-    """
-    doc = store.get_doc(project_id, OAUTH_STATE_KIND, state_key)
-    if doc is None:
-        return None
-    if not store.delete_doc(project_id, OAUTH_STATE_KIND, state_key):
-        return None
-    resolved = gitlab_secrets.resolve(
-        store,
-        doc.payload,
-        scope=f"oauth-state:{project_id}",
-        doc_id=state_key,
-        user_id=doc.payload.get("user_id"),
-    )
-    gitlab_secrets.delete_refs(
-        store,
-        doc.payload,
-        scope=f"oauth-state:{project_id}",
-        doc_id=state_key,
-        user_id=doc.payload.get("user_id"),
-    )
-    return resolved
-
-
-def _oauth_redirect_uri(base_url: str, project_id: str) -> str:
-    return f"{base_url.rstrip('/')}/v1/projects/{project_id}/gitlab/oauth/callback"
-
-
-def _oauth_app(
-    store: SqlAlchemyBetaFactoryStore, project_id: str, instance_url: str
-) -> dict[str, Any] | None:
-    doc = store.get_doc(project_id, OAUTH_APP_KIND, _hash_key(instance_url))
-    if doc is None or doc.payload.get("v") != 1:
-        return None
-    return gitlab_secrets.resolve(
-        store,
-        doc.payload,
-        scope=f"oauth-app:{project_id}",
-        doc_id=_hash_key(instance_url),
-        user_id=doc.payload.get("set_by"),
-        migrate_write=lambda protected: store.put_doc(
-            project_id, OAUTH_APP_KIND, _hash_key(instance_url), protected
-        ),
-    )
-
-
 # Deployment-level GitLab OAuth application, set by the service owner so
-# Factory users only click Connect. The secret is read here and never
+# admins connect subgroups and factory users link identity. The secret is read here and never
 # serialised to the UI or logs.
 ENV_GITLAB_INSTANCE = "OMNIGENT_GITLAB_INSTANCE"
 ENV_GITLAB_OAUTH_CLIENT_ID = "OMNIGENT_GITLAB_OAUTH_CLIENT_ID"
@@ -845,23 +830,8 @@ def _env_oauth_status() -> dict[str, Any]:
         "instance_url": app["instance_url"] if app else None,
         # Non-secret form default, exposed even without an OAuth app so
         # paste-fallback setup still prefills the owner's instance.
-        "default_instance_url": _canonical_instance_url(
-            os.environ.get(ENV_GITLAB_INSTANCE, "")
-        ),
+        "default_instance_url": _canonical_instance_url(os.environ.get(ENV_GITLAB_INSTANCE, "")),
     }
-
-
-def _resolved_oauth_app(
-    store: SqlAlchemyBetaFactoryStore, project_id: str, instance_url: str
-) -> dict[str, Any] | None:
-    """OAuth app precedence: deployment env, then per-project, then none."""
-    env_app = _env_oauth_app(instance_url)
-    if env_app is not None:
-        return env_app
-    project_app = _oauth_app(store, project_id, instance_url)
-    if project_app is not None:
-        return {**project_app, "source": "project"}
-    return None
 
 
 def _fixed_oauth_redirect_uri(base_url: str) -> str:
@@ -881,16 +851,16 @@ def warn_if_env_oauth_unset() -> None:
         _logger.warning(
             "GitLab channel OAuth env app ignored: %s must pin the app to one "
             "instance, otherwise the client secret could be sent to any linked "
-            "instance. Set %s to enable one-click Connect.",
+            "instance. Set %s to enable subgroup OAuth.",
             ENV_GITLAB_INSTANCE,
             ENV_GITLAB_INSTANCE,
         )
         return
     _logger.warning(
-        "GitLab channel OAuth app not configured; channel setup falls back to "
+        "GitLab channel OAuth app not configured; subgroup setup falls back to "
         "token paste. Set %s, %s and %s (register the app in GitLab with "
         "redirect URI <public-url>/v1/gitlab/oauth/callback) to enable "
-        "one-click Connect.",
+        "subgroup OAuth.",
         ENV_GITLAB_INSTANCE,
         ENV_GITLAB_OAUTH_CLIENT_ID,
         ENV_GITLAB_OAUTH_CLIENT_SECRET,
@@ -912,7 +882,7 @@ async def _create_bot_with_user_token(
 ) -> dict[str, Any]:
     """Mint the bot token + webhook with a one-time maintainer credential.
 
-    Shared by the paste route and the OAuth callback. The user credential
+    Shared by maintainer-token setup and repair. The user credential
     is used for these calls only and never stored; the bot token is encrypted
     as the service account.
     """
@@ -965,6 +935,7 @@ async def _create_bot_with_user_token(
                 "token_state": "ok",
                 "bot_username": username,
             },
+            actor=actor,
         )
 
     payload = await asyncio.to_thread(save)
@@ -1072,6 +1043,7 @@ def _unlink_response(binding_id: str, payload: dict[str, Any]) -> dict[str, Any]
         "state": "disabled",
         "token_state": "removed",
         "claim_released": True,
+        "secrets_purged": True,
         "webhook_removed": removed,
         "webhook_removal_reason": reason,
         "detail": detail,
@@ -1088,15 +1060,42 @@ async def _unlink_link(
 ) -> dict[str, Any]:
     """Disable a link, remove its per-repo webhook, release its claim.
 
-    The binding document, its stream and audit history are kept; the
-    service token is cleared and deliveries for the disabled binding
-    are ignored by both receivers and the drain. Webhook removal is
-    attempted first (while the bot token still exists) but a failure
-    never blocks the local disable. Idempotent: unlinking an already
-    disabled binding returns the stored outcome without re-auditing.
+    The binding document, its stream and audit history are kept (audit
+    streams retain 90 days); every secret — signing secret and bot
+    token — is purged from the credential store and its ref cleared,
+    and deliveries for the disabled binding are ignored by both
+    receivers and the drain. Webhook removal is attempted first (while
+    the bot token still exists) but a failure never blocks the local
+    disable. Idempotent: unlinking an already disabled binding returns
+    the stored outcome without re-auditing, still purging any secret a
+    pre-purge unlink left behind.
     """
     raw = _raw_binding(store, project_id, binding_id)
+    purged = {
+        field: None
+        for secret_field in gitlab_secrets.SECRET_FIELDS
+        for field in (secret_field, f"{secret_field}_ref")
+    }
+
+    def purge_rows() -> None:
+        gitlab_secrets.delete_refs(
+            store,
+            raw,
+            scope=f"repo:{project_id}",
+            doc_id=binding_id,
+            user_id=raw.get("linked_by"),
+        )
+
     if raw.get("state") == "disabled":
+        await asyncio.to_thread(
+            store.release_claim_and_update_metadata,
+            project_id,
+            BINDING_KIND,
+            binding_id,
+            purged,
+            claim_kind=CLAIM_KIND,
+        )
+        await asyncio.to_thread(purge_rows)
         return _unlink_response(binding_id, raw)
     url = _receiver_url(base_url, project_id, binding_id)
     webhook_removed, reason = await _remove_repo_webhook(raw, url)
@@ -1104,12 +1103,12 @@ async def _unlink_link(
         "state": "disabled",
         "repo_state": channel_state.RepoState.DISABLED.value,
         "token_state": "removed",
-        "service_token": None,
         "service_token_expires_at": None,
         "unlinked_at": int(time.time()),
         "unlinked_by": actor,
         "webhook_removed": webhook_removed,
         "webhook_removal_reason": reason,
+        **purged,
     }
     payload = await asyncio.to_thread(
         store.release_claim_and_update_metadata,
@@ -1121,6 +1120,7 @@ async def _unlink_link(
     )
     if payload is None:
         raise OmnigentError("This project has no such GitLab link", code=ErrorCode.NOT_FOUND)
+    await asyncio.to_thread(purge_rows)
     record(
         store,
         project_id,
@@ -1129,6 +1129,7 @@ async def _unlink_link(
         binding_id=binding_id,
         webhook_removed=webhook_removed,
         claim_released=True,
+        secrets_purged=True,
         reason=reason,
     )
     return _unlink_response(binding_id, payload)
@@ -1321,8 +1322,6 @@ async def _channel_health(
         "webhook_id": hook.get("id") if hook else None,
         "last_delivery_at": last,
         "recent_failures": failures,
-        "oauth_available": _resolved_oauth_app(store, project_id, binding["instance_url"])
-        is not None,
     }
 
 
@@ -1356,6 +1355,22 @@ async def _repair_channel(
             "ask an Omnigent admin to reconnect the subgroup in "
             "Settings → Admin → Channels"
         )
+    # Repair transfers secret ownership to the repairing human, even
+    # when healthy: the previous owner may be deactivated.
+    if actor is not None:
+        if subgroup_bot and binding.get("subgroup_id"):
+            subgroup = await asyncio.to_thread(_subgroup, store, str(binding["subgroup_id"]))
+            await asyncio.to_thread(
+                _save_subgroup,
+                store,
+                str(binding["subgroup_id"]),
+                {**subgroup, "connected_by": actor},
+            )
+            binding = await asyncio.to_thread(_binding, store, project_id, binding_id)
+        elif not subgroup_bot:
+            binding = await asyncio.to_thread(
+                _update, store, project_id, binding_id, {}, actor=actor
+            )
     health = await _channel_health(
         store, project_id=project_id, binding_id=binding_id, binding=binding, base_url=base_url
     )
@@ -1466,11 +1481,6 @@ async def _repair_channel(
                     if subgroup_bot
                     else " Paste a maintainer token once to recreate the "
                     "Developer bot + webhook; it is used once and not stored."
-                    + (
-                        " Connect with GitLab also mints a fresh bot."
-                        if health["oauth_available"]
-                        else ""
-                    )
                 ),
             }
         )
@@ -1633,14 +1643,28 @@ def _subgroup(store: SqlAlchemyBetaFactoryStore, subgroup_id: str) -> dict[str, 
 def _save_subgroup(
     store: SqlAlchemyBetaFactoryStore, subgroup_id: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
+    """Save a subgroup; ``connected_by`` owns its secrets.
+
+    Reconnect/edit by another admin re-stores every secret under them
+    (repair transfers ownership); the previous owner's rows are deleted
+    once the new doc lands.
+    """
+    previous = store.get_doc(WORKSPACE_SCOPE, SUBGROUP_KIND, subgroup_id)
+    full = dict(payload)
+    full.pop("_secret_unavailable", None)
     stored = gitlab_secrets.protect(
         store,
-        payload,
+        full,
         scope="subgroup",
         doc_id=subgroup_id,
         user_id=payload.get("connected_by"),
     )
+    for field in gitlab_secrets.SECRET_FIELDS:
+        if not payload.get(field) and payload.get(f"{field}_ref"):
+            stored[f"{field}_ref"] = payload[f"{field}_ref"]
     store.put_doc(WORKSPACE_SCOPE, SUBGROUP_KIND, subgroup_id, stored)
+    if previous is not None:
+        gitlab_secrets.delete_stale_refs(store, previous.payload, stored)
     return payload
 
 
@@ -2024,6 +2048,30 @@ async def _eligible_for_caller(
     )
 
 
+def _consume_workspace_oauth_state(
+    store: SqlAlchemyBetaFactoryStore, key: str
+) -> dict[str, Any] | None:
+    """Single-use workspace OAuth state: only the delete winner proceeds."""
+    doc = store.get_doc(WORKSPACE_SCOPE, WORKSPACE_OAUTH_STATE_KIND, key)
+    if doc is None or not store.delete_doc(WORKSPACE_SCOPE, WORKSPACE_OAUTH_STATE_KIND, key):
+        return None
+    pending = gitlab_secrets.resolve(
+        store,
+        doc.payload,
+        scope="workspace-oauth-state",
+        doc_id=key,
+        user_id=doc.payload.get("user_id"),
+    )
+    gitlab_secrets.delete_refs(
+        store,
+        doc.payload,
+        scope="workspace-oauth-state",
+        doc_id=key,
+        user_id=doc.payload.get("user_id"),
+    )
+    return pending
+
+
 def _start_workspace_oauth(
     store: SqlAlchemyBetaFactoryStore,
     *,
@@ -2178,6 +2226,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 caller.project.id,
                 binding_id,
                 {"secret": secret, "state": "starting"},
+                actor=caller.user_id,
             )
             record(
                 store,
@@ -2238,6 +2287,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "token_state": "ok",
                     "bot_username": username,
                 },
+                actor=caller.user_id,
             )
             record(
                 store,
@@ -2288,12 +2338,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 caller.project.id,
                 binding_id,
                 {
+                    "secret": None,
                     "service_token": None,
                     "service_token_expires_at": None,
                     # Explicit removal revokes pending live actions at act
                     # time; never-configured links keep token_state None.
                     "token_state": "removed",
                 },
+                actor=caller.user_id,
             )
             record(
                 store,
@@ -2408,305 +2460,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             maintainer_token=body.maintainer_token if body else None,
         )
 
-    @router.get(base + "/oauth-app")
-    async def get_gitlab_oauth_apps(
-        request: Request, caller: BetaCaller = owner
-    ) -> dict[str, Any]:
-        """OAuth apps configured for this project; secrets are never returned."""
-        store = beta(request)
-        page = await asyncio.to_thread(
-            store.list_docs, caller.project.id, OAUTH_APP_KIND, limit=LINK_LOOKUP_LIMIT
-        )
-        return {
-            "object": "list",
-            "data": [
-                {
-                    "instance_url": doc.payload.get("instance_url"),
-                    "client_id": doc.payload.get("client_id"),
-                    "configured": True,
-                }
-                for doc in page.items
-                if doc.payload.get("v") == 1
-            ],
-            "redirect_uri": _oauth_redirect_uri(str(request.base_url), caller.project.id),
-            "env": _env_oauth_status(),
-        }
-
-    @router.put(base + "/oauth-app")
-    async def set_gitlab_oauth_app(
-        request: Request, body: GitLabOAuthAppBody, caller: BetaCaller = owner
-    ) -> dict[str, Any]:
-        """Save GitLab OAuth app credentials for one instance, encrypted."""
-        instance_url = _cleaned(
-            GitLabLinkBody(
-                instance_url=body.instance_url,
-                gitlab_project_id=1,
-                allow_private_instance=body.allow_private_instance,
-            )
-        )
-        store = beta(request)
-        await asyncio.to_thread(
-            store.put_doc,
-            caller.project.id,
-            OAUTH_APP_KIND,
-            _hash_key(instance_url),
-            gitlab_secrets.protect(
-                store,
-                {
-                    "v": 1,
-                    "instance_url": instance_url,
-                    "client_id": body.client_id.strip(),
-                    "client_secret": body.client_secret,
-                    "set_by": caller.user_id,
-                    "set_at": int(time.time()),
-                },
-                scope=f"oauth-app:{caller.project.id}",
-                doc_id=_hash_key(instance_url),
-                user_id=caller.user_id,
-            ),
-        )
-        record(
-            store,
-            caller.project.id,
-            "oauth_app_set",
-            actor=caller.user_id,
-            reason=instance_url,
-        )
-        return {
-            "object": "project.gitlab_oauth_app",
-            "instance_url": instance_url,
-            "client_id": body.client_id.strip(),
-            "configured": True,
-            "redirect_uri": _oauth_redirect_uri(str(request.base_url), caller.project.id),
-        }
-
-    @router.delete(base + "/oauth-app")
-    async def remove_gitlab_oauth_app(
-        request: Request,
-        instance_url: str = Query(..., max_length=300),
-        caller: BetaCaller = owner,
-    ) -> dict[str, Any]:
-        """Remove OAuth app credentials for one instance; links keep working."""
-        store = beta(request)
-        doc_id = _hash_key(instance_url.rstrip("/"))
-        existing = store.get_doc(caller.project.id, OAUTH_APP_KIND, doc_id)
-        if existing is not None:
-            gitlab_secrets.delete_refs(
-                store,
-                existing.payload,
-                scope=f"oauth-app:{caller.project.id}",
-                doc_id=doc_id,
-                user_id=existing.payload.get("set_by"),
-            )
-        removed = await asyncio.to_thread(
-            store.delete_doc,
-            caller.project.id,
-            OAUTH_APP_KIND,
-            doc_id,
-        )
-        record(
-            store,
-            caller.project.id,
-            "oauth_app_removed",
-            actor=caller.user_id,
-            reason=instance_url,
-        )
-        return {"object": "project.gitlab_oauth_app", "deleted": bool(removed)}
-
-    @router.post(base + "/links/{binding_id}/oauth/start")
-    async def start_gitlab_oauth(
-        request: Request, binding_id: str, caller: BetaCaller = owner
-    ) -> dict[str, Any]:
-        """Begin OAuth setup: PKCE + single-use state bound to this link.
-
-        The returned authorize URL sends the owner to GitLab (scope api);
-        the callback mints the bot token and webhook, then discards the
-        user token. Without an app configured, paste a token instead.
-        """
-        store = beta(request)
-        binding = _binding(store, caller.project.id, binding_id)
-        _require_repo_bot(binding)
-        app = _resolved_oauth_app(store, caller.project.id, binding["instance_url"])
-        if app is None:
-            raise _invalid(
-                "No GitLab OAuth app is configured for this instance. "
-                "Ask the service owner to set the OMNIGENT_GITLAB_OAUTH_* "
-                "environment, configure a project app, or paste a maintainer "
-                "token instead."
-            )
-        # The fixed callback finds its project from the state prefix; the
-        # stored state document is still the single-use authority.
-        state = f"{caller.project.id}.{secrets.token_urlsafe(32)}"
-        verifier = secrets.token_urlsafe(64)
-        challenge = (
-            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-            .rstrip(b"=")
-            .decode()
-        )
-        redirect_uri = (
-            _fixed_oauth_redirect_uri(str(request.base_url))
-            if app.get("source") == "env"
-            else _oauth_redirect_uri(str(request.base_url), caller.project.id)
-        )
-        await asyncio.to_thread(
-            store.put_doc,
-            caller.project.id,
-            OAUTH_STATE_KIND,
-            _hash_key(state),
-            gitlab_secrets.protect(
-                store,
-                {
-                    "v": 1,
-                    "project_id": caller.project.id,
-                    "binding_id": binding_id,
-                    "app_source": app.get("source"),
-                    "instance_url": binding["instance_url"],
-                    "user_id": caller.user_id,
-                    "code_verifier": verifier,
-                    "redirect_uri": redirect_uri,
-                    "expires_at": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
-                },
-                scope=f"oauth-state:{caller.project.id}",
-                doc_id=_hash_key(state),
-                user_id=caller.user_id,
-            ),
-            insert_only=True,
-        )
-        authorize_url = f"{binding['instance_url']}/oauth/authorize?" + urlencode(
-            {
-                "client_id": app["client_id"],
-                "redirect_uri": redirect_uri,
-                "response_type": "code",
-                "scope": "api",
-                "state": state,
-                "code_challenge": challenge,
-                "code_challenge_method": "S256",
-            }
-        )
-        return {
-            "object": "project.gitlab_oauth_start",
-            "authorize_url": authorize_url,
-            "redirect_uri": redirect_uri,
-            "app_source": app.get("source"),
-        }
-
-    async def _oauth_callback_core(
-        request: Request,
-        *,
-        project_id: str,
-        user_id: str | None,
-        code: str | None,
-        state: str | None,
-        error: str | None,
-    ) -> RedirectResponse:
-        """Finish OAuth setup; the user token is used once, then discarded."""
-        home = str(request.base_url).rstrip("/")
-
-        def back(result: str, message: str) -> RedirectResponse:
-            query = urlencode(
-                {"tab": "channels", "gitlab_oauth": result, "gitlab_oauth_message": message}
-            )
-            return RedirectResponse(url=f"{home}/?{query}", status_code=302)
-
-        store = beta(request)
-        if not state:
-            return back("error", "GitLab OAuth state was missing; start Connect again.")
-        state_key = _hash_key(state)
-        # Single-use: consume before any exchange, whatever happens next.
-        pending = await asyncio.to_thread(_consume_oauth_state, store, project_id, state_key)
-        if (
-            pending is None
-            or pending.get("v") != 1
-            or pending.get("user_id") != user_id
-            or pending.get("project_id", project_id) != project_id
-            or int(pending.get("expires_at") or 0) <= int(time.time())
-        ):
-            return back(
-                "error",
-                "GitLab OAuth state was invalid, expired or already used; start Connect again.",
-            )
-        if error or not code:
-            return back(
-                "error",
-                "GitLab authorization was denied. Connect again, or paste a "
-                "maintainer token instead.",
-            )
-        app = _resolved_oauth_app(store, project_id, pending["instance_url"])
-        if app is None:
-            return back(
-                "error",
-                "The GitLab OAuth app is no longer configured; paste a maintainer token instead.",
-            )
-        exchanged = await asyncio.to_thread(
-            gitlab_api.exchange_oauth_code,
-            pending["instance_url"],
-            client_id=app["client_id"],
-            client_secret=app["client_secret"],
-            code=code,
-            redirect_uri=pending["redirect_uri"],
-            code_verifier=pending["code_verifier"],
-            allow_private=gitlab_api.binding_allows_private(
-                {"instance_url": pending["instance_url"]}
-            ),
-        )
-        user_token = (
-            exchanged.data.get("access_token") if isinstance(exchanged.data, dict) else None
-        )
-        if not exchanged.ok or not isinstance(user_token, str) or not user_token:
-            return back(
-                "error",
-                "GitLab refused the OAuth code exchange; check the app "
-                "credentials and redirect URI, or paste a maintainer token.",
-            )
-        try:
-            binding = _binding(store, project_id, pending["binding_id"])
-            result = await _create_bot_with_user_token(
-                store,
-                project_id=project_id,
-                binding_id=pending["binding_id"],
-                binding=binding,
-                user_token=user_token,
-                bearer=True,
-                expires_at=None,
-                base_url=home,
-                actor=user_id,
-                source="oauth",
-            )
-        except OmnigentError as failure:
-            return back("error", str(failure))
-        finally:
-            # Discard the user credential; it was never stored or logged.
-            user_token = ""
-        bot = result.get("bot_username") or "factory-bot"
-        webhook = result.get("webhook_created_by")
-        return back(
-            "ok",
-            f"Connected via GitLab OAuth: bot {bot} saved"
-            + (
-                ", webhook created. Your GitLab user token was discarded."
-                if webhook in ("bot", "oauth", "existing")
-                else "; webhook creation failed, use Create webhook in GitLab."
-            ),
-        )
-
-    @router.get(base + "/oauth/callback")
-    async def gitlab_oauth_callback(
-        request: Request,
-        code: str | None = Query(None, max_length=512),
-        state: str | None = Query(None, max_length=256),
-        error: str | None = Query(None, max_length=100),
-        caller: BetaCaller = owner,
-    ) -> RedirectResponse:
-        """Per-project callback for project-configured OAuth apps."""
-        return await _oauth_callback_core(
-            request,
-            project_id=caller.project.id,
-            user_id=caller.user_id,
-            code=code,
-            state=state,
-            error=error,
-        )
-
     async def _workspace_oauth_callback(
         request: Request,
         *,
@@ -2729,23 +2482,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if not state:
             return back("error", "GitLab OAuth state was missing; start Connect again.")
         key = _hash_key(state)
-        doc = store.get_doc(WORKSPACE_SCOPE, WORKSPACE_OAUTH_STATE_KIND, key)
-        pending = None
-        if doc is not None and store.delete_doc(WORKSPACE_SCOPE, WORKSPACE_OAUTH_STATE_KIND, key):
-            pending = gitlab_secrets.resolve(
-                store,
-                doc.payload,
-                scope="workspace-oauth-state",
-                doc_id=key,
-                user_id=doc.payload.get("user_id"),
-            )
-            gitlab_secrets.delete_refs(
-                store,
-                doc.payload,
-                scope="workspace-oauth-state",
-                doc_id=key,
-                user_id=doc.payload.get("user_id"),
-            )
+        pending = _consume_workspace_oauth_state(store, key)
         if (
             pending is None
             or pending.get("v") != 1
@@ -2983,51 +2720,30 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         state: str | None = Query(None, max_length=256),
         error: str | None = Query(None, max_length=100),
     ) -> RedirectResponse:
-        """Fixed callback for the env OAuth app; state carries the project.
-
-        Owner-only like every link write: the signed-in user must own the
-        project named in the state, and the stored state document (single
-        use, bound to that user) is checked in the core.
-        """
+        """Fixed callback for admin subgroup and identity OAuth only."""
         user_id = require_user(request, gate.auth_provider)
-        if (state or "").split(".", 1)[0] in ("subgroup", "identity"):
-            factory = request.app.state.factory
-            if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
-                home = str(request.base_url).rstrip("/")
-                return RedirectResponse(
-                    url=f"{home}/?tab=channels&gitlab_oauth=error&gitlab_oauth_message=GitLab+OAuth+state+was+invalid",
-                    status_code=302,
-                )
-            return await _workspace_oauth_callback(
-                request, user_id=user_id, code=code, state=state, error=error
-            )
-        factory = request.app.state.factory
         home = str(request.base_url).rstrip("/")
-
-        def back(message: str) -> RedirectResponse:
+        if (state or "").split(".", 1)[0] not in ("subgroup", "identity"):
             query = urlencode(
-                {"tab": "channels", "gitlab_oauth": "error", "gitlab_oauth_message": message}
+                {
+                    "tab": "channels",
+                    "gitlab_oauth": "error",
+                    "gitlab_oauth_message": "GitLab OAuth state was invalid; start Connect again.",
+                }
             )
             return RedirectResponse(url=f"{home}/?{query}", status_code=302)
-
-        project_id = (state or "").split(".", 1)[0]
-        if (
-            not project_id
-            or factory is None
-            or not factory.may_be_enabled()
-            or not factory.beta_ready()
-        ):
-            return back("GitLab OAuth state was invalid; start Connect again.")
-        project = await asyncio.to_thread(factory.project, project_id)
-        if project is None or not factory.project_active(project) or project.user_id != user_id:
-            return back("GitLab OAuth state was invalid; start Connect again.")
-        return await _oauth_callback_core(
-            request,
-            project_id=project_id,
-            user_id=user_id,
-            code=code,
-            state=state,
-            error=error,
+        factory = request.app.state.factory
+        if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
+            query = urlencode(
+                {
+                    "tab": "channels",
+                    "gitlab_oauth": "error",
+                    "gitlab_oauth_message": "GitLab OAuth state was invalid; start Connect again.",
+                }
+            )
+            return RedirectResponse(url=f"{home}/?{query}", status_code=302)
+        return await _workspace_oauth_callback(
+            request, user_id=user_id, code=code, state=state, error=error
         )
 
     @router.get("/v1/gitlab/subgroups")
@@ -3093,7 +2809,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.delete("/v1/gitlab/subgroups/{subgroup_id}")
     async def disconnect_gitlab_subgroup(request: Request, subgroup_id: str) -> dict[str, Any]:
-        _require_admin(request, gate.auth_provider)
+        actor = _require_admin(request, gate.auth_provider)
         store = beta(request)
         payload = _subgroup(store, subgroup_id)
         webhook_removed = True
@@ -3107,12 +2823,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 allow_private=bool(payload.get("allow_private_instance")),
             )
             webhook_removed = removed.ok or removed.status == 404
+        # Disconnect purges every secret (bot token, signing secret,
+        # group OAuth client secret); metadata stays for reconnect/audit.
+        payload = gitlab_secrets.purge(
+            store,
+            payload,
+            scope="subgroup",
+            doc_id=subgroup_id,
+            user_id=payload.get("connected_by"),
+        )
         payload = {
             **payload,
             "state": channel_state.subgroup_transition(
                 payload.get("state", "needs_repair"), channel_state.SubgroupState.DISCONNECTED
             ).value,
-            "service_token": None,
+            "oauth_client_id": None,
+            "disconnected_by": actor,
             "generation": int(payload.get("generation", 0)) + 1,
             "detail": (
                 "Disconnected by admin; selected repo channels are disabled."
@@ -3122,7 +2848,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ),
         }
         await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
-        return _subgroup_json(subgroup_id, payload, admin=True)
+        return {**_subgroup_json(subgroup_id, payload, admin=True), "secrets_purged": True}
 
     @router.patch("/v1/gitlab/subgroups/{subgroup_id}")
     async def update_gitlab_subgroup(
@@ -3144,7 +2870,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if not (body.model_fields_set & connection_fields):
             if body.min_access_level is None:
                 raise _invalid("Nothing to update")
-            payload = {**existing, "min_access_level": body.min_access_level}
+            payload = {
+                **existing,
+                "min_access_level": body.min_access_level,
+                "connected_by": actor,
+            }
             await asyncio.to_thread(_save_subgroup, store, subgroup_id, payload)
             return _subgroup_json(subgroup_id, payload, admin=True)
         token = body.token or existing.get("service_token")
@@ -3360,6 +3090,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
                             "subgroup_generation": subgroup.get("generation", 0),
                             "state": "starting",
+                            "secret": None,
                             "service_token": None,
                             "service_token_expires_at": None,
                             "token_state": "ok",
@@ -3369,6 +3100,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             "webhook_removed": None,
                             "webhook_removal_reason": None,
                         },
+                        actor=caller.user_id,
                     )
                     created.append(_link_json(existing["id"], payload, owner=True))
                 else:
@@ -3392,6 +3124,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             "subgroup_generation": subgroup.get("generation", 0),
                             "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
                             "bot_scope": "subgroup",
+                            "secret": None,
                             "service_token": None,
                             "service_token_expires_at": None,
                             "bot_username": subgroup.get("bot_username"),
@@ -3403,6 +3136,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             "webhook_removed": None,
                             "webhook_removal_reason": None,
                         },
+                        actor=caller.user_id,
                     )
                     created.append(_link_json(existing["id"], payload, owner=True))
                     continue
@@ -3442,6 +3176,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "subgroup_generation": subgroup.get("generation", 0),
                         "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
                         "bot_scope": "subgroup",
+                        "secret": None,
                         "service_token": None,
                         "service_token_expires_at": None,
                         "bot_username": subgroup.get("bot_username"),
@@ -3450,6 +3185,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "maintainer_verified_by": caller.user_id,
                         "selected_access_level": repo["access_level"],
                     },
+                    actor=caller.user_id,
                 )
                 created.append(_link_json(existing["id"], payload, owner=True))
                 continue
@@ -3481,6 +3217,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "subgroup_generation": subgroup.get("generation", 0),
                     "repo_state": channel_state.RepoState.SELECTED_OBSERVE.value,
                     "bot_scope": "subgroup",
+                    "secret": None,
                     "service_token": None,
                     "service_token_expires_at": None,
                     "bot_username": subgroup.get("bot_username"),
@@ -3488,6 +3225,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "maintainer_verified_by": caller.user_id,
                     "selected_access_level": repo["access_level"],
                 },
+                actor=caller.user_id,
             )
             created.append(_link_json(result["id"], payload, owner=True))
         return {"object": "list", "data": created}
@@ -3649,6 +3387,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "created",
                         "webhook_removed",
                         "claim_released",
+                        "secrets_purged",
                     )
                     if key in event.payload
                 },
@@ -3683,6 +3422,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND) from None
             if binding.get("ingress") == "subgroup":
                 return {"status": "ignored_ingress_conflict"}
+            if binding.get("state") == "disabled":
+                # Unlinked: secrets are purged, so a webhook GitLab would
+                # not remove cannot verify; ignore it and never flip the
+                # binding back to active.
+                return {"status": "ignored_disabled"}
             if not verify_delivery(binding.get("secret") or "", request.headers, body):
                 record(
                     store,
@@ -3692,10 +3436,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     reason="bad secret",
                 )
                 raise OmnigentError("The delivery could not be verified", code=ErrorCode.FORBIDDEN)
-            if binding.get("state") == "disabled":
-                # Unlinked: a webhook GitLab would not remove still delivers
-                # here; ignore it and never flip the binding back to active.
-                return {"status": "ignored_disabled"}
             try:
                 payload = json.loads(body or b"{}")
             except ValueError:

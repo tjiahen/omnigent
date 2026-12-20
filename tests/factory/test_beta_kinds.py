@@ -94,8 +94,6 @@ def test_channel_kinds_reserve_board_headroom(
         "channel_event",
         "channel_batch",
         "channel_index",
-        "gitlab_oauth_app",
-        "gitlab_oauth_state",
     )
     assert kinds.PROJECT_DOC_CAP == 50_000
     for name in channel_kinds:

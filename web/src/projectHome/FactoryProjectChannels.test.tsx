@@ -79,16 +79,6 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     ],
     next_cursor: null,
   })),
-  listGitLabOAuthApps: vi.fn(async () => ({
-    data: [],
-    redirect_uri: "https://x/v1/projects/project-1/gitlab/oauth/callback",
-    env: {
-      configured: false,
-      instance_url: null,
-      default_instance_url: "https://gitlab.example.com",
-    },
-    env_redirect_uri: "https://x/v1/gitlab/oauth/callback",
-  })),
   checkGitLabChannelHealth: vi.fn(async () => ({
     binding_id: "binding-1",
     ok: false,
@@ -108,7 +98,6 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     webhook_url: "https://x/hook",
     last_delivery_at: 1797000100,
     recent_failures: 0,
-    oauth_available: false,
   })),
   repairGitLabChannel: vi.fn(async () => ({
     binding_id: "binding-1",
@@ -128,7 +117,6 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     webhook_url: "https://x/hook",
     last_delivery_at: 1797000100,
     recent_failures: 0,
-    oauth_available: false,
   })),
   linkGitLabProject: vi.fn(async () => ({
     id: "binding-2",
@@ -155,7 +143,6 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
         expires_at: null,
         last_delivery_at: null,
         webhook_configured: true,
-        oauth_available: true,
         identity_linked: false,
       },
     ],
@@ -343,12 +330,6 @@ describe("FactoryProjectChannels", () => {
       data: [],
       next_cursor: null,
     } as never);
-    vi.mocked(factoryApi.listGitLabOAuthApps).mockResolvedValue({
-      data: [],
-      redirect_uri: "https://x/v1/projects/project-1/gitlab/oauth/callback",
-      env: { configured: false, instance_url: null, default_instance_url: null },
-      env_redirect_uri: "https://x/v1/gitlab/oauth/callback",
-    } as never);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
@@ -387,14 +368,12 @@ describe("FactoryProjectChannels", () => {
     expect(screen.getByLabelText("Wizard maintainer token")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Create bot + webhook" })).toBeTruthy();
     expect(screen.getByText(/maintainer token is not stored/)).toBeTruthy();
-    const breadcrumb = screen.getByRole("button", {
-      name: /For Omnigent service owner: enable one-click OAuth/,
-    });
-    expect(breadcrumb).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(breadcrumb);
-    expect(breadcrumb).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Copy instructions" })).toBeTruthy();
+    // No per-project OAuth app or owner breadcrumb: admin subgroup/env
+    // setup only, single repo uses the maintainer-token fallback above.
+    expect(
+      screen.queryByRole("button", { name: /For Omnigent service owner/ }),
+    ).not.toBeTruthy();
+    expect(screen.queryByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByRole("button", { name: "Send signed test delivery" })).toBeTruthy();
     expect(screen.getByText(/inert synthetic signed delivery/)).toBeTruthy();
@@ -469,7 +448,6 @@ describe("FactoryProjectChannels", () => {
       webhook_url: "https://x/hook",
       last_delivery_at: null,
       recent_failures: 0,
-      oauth_available: false,
     } as never);
     renderChannels();
     await openChannelActions();

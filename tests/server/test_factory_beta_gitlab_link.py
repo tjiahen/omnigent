@@ -100,6 +100,30 @@ def _pipeline(iid: int = 9, *, status: str = "failed") -> dict[str, Any]:
     }
 
 
+def _signed(secret: str, payload: dict[str, Any]) -> tuple[bytes, dict[str, str]]:
+    """Exact body bytes + Standard Webhooks headers for a whsec_ secret."""
+    import base64
+    import hashlib
+    import hmac
+    import time
+
+    body = json.dumps(payload).encode()
+    if not secret.startswith("whsec_"):
+        return body, {"X-Gitlab-Token": secret, "Content-Type": "application/json"}
+    message_id = uuid.uuid4().hex
+    timestamp = str(int(time.time()))
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    signature = base64.b64encode(
+        hmac.new(key, f"{message_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
+    ).decode()
+    return body, {
+        "Content-Type": "application/json",
+        "webhook-id": message_id,
+        "webhook-timestamp": timestamp,
+        "webhook-signature": f"v1,{signature}",
+    }
+
+
 async def _deliver(
     client: Any,
     project: str,
@@ -109,13 +133,12 @@ async def _deliver(
     secret: str | None = None,
     delivery: str | None = None,
 ) -> Any:
+    body, headers = _signed(secret if secret is not None else binding["webhook_secret"], payload)
+    headers["X-Gitlab-Event-UUID"] = delivery or uuid.uuid4().hex
     return await client.post(
         f"/v1/projects/{project}/gitlab/webhooks/{binding['id']}",
-        json=payload,
-        headers={
-            "X-Gitlab-Token": secret if secret is not None else binding["webhook_secret"],
-            "X-Gitlab-Event-UUID": delivery or uuid.uuid4().hex,
-        },
+        content=body,
+        headers=headers,
     )
 
 
@@ -763,258 +786,57 @@ async def test_create_bot_token_flow_and_fallback(
 
 
 @pytest.mark.asyncio
-async def test_gitlab_oauth_setup_flow_and_state_guards(
+async def test_per_project_oauth_surface_removed_env_status_via_subgroups(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """OAuth mints bot + webhook, discards user token; state is single-use."""
-    import hashlib as _hashlib
-    import json as _json
-    from urllib.parse import parse_qs
-    from urllib.parse import urlparse as _urlparse
-
-    import httpx
-
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
-    binding = (await _link(client, project)).json()
-    base = f"/v1/projects/{project}/gitlab"
-
-    # No app configured: clear paste fallback.
-    start = await client.post(f"{base}/links/{binding['id']}/oauth/start")
-    assert start.status_code == 400 and "paste" in start.text.lower()
-
-    saved = await client.put(
-        f"{base}/oauth-app",
-        json={
-            "instance_url": "https://gitlab.example.com",
-            "client_id": "app-client-id",
-            "client_secret": "app-client-secret",
-        },
-    )
-    assert saved.status_code == 200, saved.text
-    assert "app-client-secret" not in saved.text
-    redirect_uri = saved.json()["redirect_uri"]
-    assert redirect_uri.endswith(f"/v1/projects/{project}/gitlab/oauth/callback")
-    listed = (await client.get(f"{base}/oauth-app")).json()
-    assert listed["data"][0]["client_id"] == "app-client-id"
-    assert "app-client-secret" not in str(listed)
-
-    state_box: dict[str, str] = {}
-    access_status = {"status": 201}
-
-    def handler(request: Any) -> Any:
-        path = request.url.path
-        auth = request.headers.get("authorization")
-        token = request.headers.get("private-token")
-        if path == "/oauth/token":
-            form = parse_qs(request.content.decode())
-            assert form["grant_type"] == ["authorization_code"]
-            assert form["client_id"] == ["app-client-id"]
-            assert form["client_secret"] == ["app-client-secret"]
-            assert form["redirect_uri"] == [redirect_uri]
-            verifier = form["code_verifier"][0]
-            import base64 as _b64
-
-            challenge = (
-                _b64.urlsafe_b64encode(_hashlib.sha256(verifier.encode()).digest())
-                .rstrip(b"=")
-                .decode()
-            )
-            assert challenge == state_box["challenge"]
-            return httpx.Response(
-                200,
-                json={
-                    "access_token": "oauth-user-secret",
-                    "refresh_token": "oauth-refresh-secret",
-                    "token_type": "Bearer",
-                },
-            )
-        if path.endswith("/access_tokens"):
-            assert auth == "Bearer oauth-user-secret" and token is None
-            if access_status["status"] != 201:
-                return httpx.Response(access_status["status"], json={"message": "403"})
-            payload = _json.loads(request.content)
-            assert payload["scopes"] == ["api"] and payload["access_level"] == 30
-            return httpx.Response(201, json={"id": 7, "token": "glpat-bot-token"})
-        if path == "/api/v4/user":
-            assert token == "glpat-bot-token"
-            return httpx.Response(200, json={"username": "factory-bot-99"})
-        if path.endswith("/hooks") and request.method == "GET":
-            return httpx.Response(200, json=[])
-        if path.endswith("/hooks") and request.method == "POST":
-            if token == "glpat-bot-token":
-                return httpx.Response(403, json={"message": "403"})
-            assert auth == "Bearer oauth-user-secret"
-            payload = _json.loads(request.content)
-            assert payload["signing_token"] == binding["webhook_secret"]
-            return httpx.Response(201, json={"id": 5})
-        return httpx.Response(200, json={})
-
-    _mock_gitlab(monkeypatch, handler)
-
-    async def begin() -> dict[str, str]:
-        response = await client.post(f"{base}/links/{binding['id']}/oauth/start")
-        assert response.status_code == 200, response.text
-        query = parse_qs(_urlparse(response.json()["authorize_url"]).query)
-        assert query["scope"] == ["api"]
-        assert query["code_challenge_method"] == ["S256"]
-        assert query["redirect_uri"] == [redirect_uri]
-        state_box["challenge"] = query["code_challenge"][0]
-        return {"state": query["state"][0]}
-
-    # Denied: state consumed, clear message, nothing configured.
-    denied_state = (await begin())["state"]
-    denied = await client.get(
-        f"{base}/oauth/callback",
-        params={"error": "access_denied", "state": denied_state},
-        follow_redirects=False,
-    )
-    assert denied.status_code == 302
-    assert "gitlab_oauth=error" in denied.headers["location"]
-    assert "denied" in denied.headers["location"]
-    replay = await client.get(
-        f"{base}/oauth/callback",
-        params={"code": "code-1", "state": denied_state},
-        follow_redirects=False,
-    )
-    assert "already+used" in replay.headers["location"]
-    forged = await client.get(
-        f"{base}/oauth/callback",
-        params={"code": "code-1", "state": "forged-state"},
-        follow_redirects=False,
-    )
-    assert "invalid" in forged.headers["location"]
-
-    # 403 minting the bot: paste fallback in the redirect message.
-    access_status["status"] = 403
-    refused_state = (await begin())["state"]
-    refused = await client.get(
-        f"{base}/oauth/callback",
-        params={"code": "code-2", "state": refused_state},
-        follow_redirects=False,
-    )
-    assert "gitlab_oauth=error" in refused.headers["location"]
-    assert "paste" in refused.headers["location"]
-
-    # Happy path.
-    access_status["status"] = 201
-    ok_state = (await begin())["state"]
-    done = await client.get(
-        f"{base}/oauth/callback",
-        params={"code": "code-3", "state": ok_state},
-        follow_redirects=False,
-    )
-    assert done.status_code == 302, done.text
-    assert "gitlab_oauth=ok" in done.headers["location"]
-    assert "oauth-user-secret" not in done.headers["location"]
-    listed_link = (await client.get(_links(project))).json()["data"][0]
-    assert listed_link["service_account"]["bot_username"] == "factory-bot-99"
-
-    # Stored docs: bot token sealed; user/refresh tokens and state nowhere.
-    store = app.state.factory.beta
-    for kind in ("gitlab_binding", "gitlab_oauth_app", "gitlab_oauth_state"):
-        docs = store.list_docs(project, kind, limit=50).items
-        assert "oauth-user-secret" not in str([doc.payload for doc in docs])
-        assert "oauth-refresh-secret" not in str([doc.payload for doc in docs])
-    assert store.list_docs(project, "gitlab_oauth_state", limit=50).items == []
-
-    removed = await client.request(
-        "DELETE",
-        f"{base}/oauth-app",
-        params={"instance_url": "https://gitlab.example.com"},
-    )
-    assert removed.status_code == 200 and removed.json()["deleted"] is True
-
-
-@pytest.mark.asyncio
-async def test_env_oauth_app_precedence_and_fixed_callback(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Env app wins over per-project, uses fixed redirect, secret stays hidden."""
-    import json as _json
-    from urllib.parse import parse_qs
-    from urllib.parse import urlparse as _urlparse
-
-    import httpx
-
+    """No per-project OAuth app/callback/start; env app is subgroup-only."""
     monkeypatch.setenv("OMNIGENT_GITLAB_INSTANCE", "https://gitlab.example.com")
     monkeypatch.setenv("OMNIGENT_GITLAB_OAUTH_CLIENT_ID", "env-client-id")
     monkeypatch.setenv("OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET", "env-client-secret")
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
     base = f"/v1/projects/{project}/gitlab"
-
-    # A per-project app exists too; env must win.
-    saved = await client.put(
-        f"{base}/oauth-app",
-        json={
-            "instance_url": "https://gitlab.example.com",
-            "client_id": "project-client-id",
-            "client_secret": "project-client-secret",
-        },
+    assert (await client.get(f"{base}/oauth-app")).status_code == 404
+    assert (
+        await client.put(
+            f"{base}/oauth-app",
+            json={
+                "instance_url": "https://gitlab.example.com",
+                "client_id": "project-client-id",
+                "client_secret": "project-client-secret",
+            },
+        )
+    ).status_code == 404
+    assert (
+        await client.request(
+            "DELETE",
+            f"{base}/oauth-app",
+            params={"instance_url": "https://gitlab.example.com"},
+        )
+    ).status_code == 404
+    assert (await client.post(f"{base}/links/{binding['id']}/oauth/start")).status_code == 404
+    assert (
+        await client.get(
+            f"{base}/oauth/callback",
+            params={"code": "code", "state": "state"},
+            follow_redirects=False,
+        )
+    ).status_code == 404
+    # Fixed callback rejects non-subgroup/identity state.
+    fixed = await client.get(
+        "/v1/gitlab/oauth/callback",
+        params={"code": "code", "state": f"{project}.state"},
+        follow_redirects=False,
     )
-    assert saved.status_code == 200, saved.text
-    listed = (await client.get(f"{base}/oauth-app")).json()
+    assert fixed.status_code == 302 and "gitlab_oauth=error" in fixed.headers["location"]
+    listed = (await client.get(f"{base}/subgroups")).json()
     assert listed["env"] == {
         "configured": True,
         "instance_url": "https://gitlab.example.com",
         "default_instance_url": "https://gitlab.example.com",
     }
-    assert listed["env_redirect_uri"].endswith("/v1/gitlab/oauth/callback")
     assert "env-client-secret" not in str(listed)
     assert "env-client-id" not in str(listed)
-
-    def handler(request: Any) -> Any:
-        path = request.url.path
-        token = request.headers.get("private-token")
-        if path == "/oauth/token":
-            form = parse_qs(request.content.decode())
-            assert form["client_id"] == ["env-client-id"]
-            assert form["client_secret"] == ["env-client-secret"]
-            assert form["redirect_uri"][0].endswith("/v1/gitlab/oauth/callback")
-            assert "/projects/" not in form["redirect_uri"][0]
-            return httpx.Response(
-                200, json={"access_token": "env-user-secret", "refresh_token": "env-refresh"}
-            )
-        if path.endswith("/access_tokens"):
-            return httpx.Response(201, json={"id": 7, "token": "glpat-env-bot"})
-        if path == "/api/v4/user":
-            assert token == "glpat-env-bot"
-            return httpx.Response(200, json={"username": "factory-bot-env"})
-        if path.endswith("/hooks") and request.method == "GET":
-            return httpx.Response(200, json=[])
-        if path.endswith("/hooks") and request.method == "POST":
-            payload = _json.loads(request.content)
-            assert payload["signing_token"] == binding["webhook_secret"]
-            return httpx.Response(201, json={"id": 5})
-        return httpx.Response(200, json={})
-
-    _mock_gitlab(monkeypatch, handler)
-    start = await client.post(f"{base}/links/{binding['id']}/oauth/start")
-    assert start.status_code == 200, start.text
-    assert start.json()["app_source"] == "env"
-    assert start.json()["redirect_uri"].endswith("/v1/gitlab/oauth/callback")
-    assert "env-client-secret" not in start.text
-    query = parse_qs(_urlparse(start.json()["authorize_url"]).query)
-    assert query["client_id"] == ["env-client-id"]
-    state = query["state"][0]
-    assert state.startswith(f"{project}.")
-
-    done = await client.get(
-        "/v1/gitlab/oauth/callback",
-        params={"code": "code-env", "state": state},
-        follow_redirects=False,
-    )
-    assert done.status_code == 302, done.text
-    assert "gitlab_oauth=ok" in done.headers["location"]
-    assert "env-user-secret" not in done.headers["location"]
-    assert "env-client-secret" not in done.headers["location"]
-    listed_link = (await client.get(_links(project))).json()["data"][0]
-    assert listed_link["service_account"]["bot_username"] == "factory-bot-env"
-    store = app.state.factory.beta
-    for kind in ("gitlab_binding", "gitlab_oauth_app", "gitlab_oauth_state"):
-        docs = store.list_docs(project, kind, limit=50).items
-        assert "env-user-secret" not in str([doc.payload for doc in docs])
-        assert "env-client-secret" not in str([doc.payload for doc in docs])
 
 
 @pytest.mark.asyncio
@@ -1120,7 +942,7 @@ async def test_channel_repair_dead_bot_needs_consent(
     health = (await client.post(health_url)).json()
     checks = {item["name"]: item for item in health["checks"]}
     assert checks["bot_token"]["ok"] is False
-    assert health["oauth_available"] is False
+    assert "oauth_available" not in health
 
     repaired = (await client.post(f"{health_url}/repair", json={})).json()
     assert repaired["steps"][0]["ok"] is False
@@ -1230,11 +1052,11 @@ def test_oauth_state_consume_requires_the_delete_to_win() -> None:
         def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
             return self.delete_wins
 
-    assert gitlab_link._consume_oauth_state(_Store(True), "p1", "k") == {
+    assert gitlab_link._consume_workspace_oauth_state(_Store(True), "k") == {
         "v": 1,
         "user_id": "alice",
     }
-    assert gitlab_link._consume_oauth_state(_Store(False), "p1", "k") is None
+    assert gitlab_link._consume_workspace_oauth_state(_Store(False), "k") is None
 
 
 def test_gitlab_list_calls_ask_for_a_full_page(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1259,23 +1081,36 @@ def test_gitlab_list_calls_ask_for_a_full_page(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.asyncio
-async def test_channels_worker_env_off_starts_nothing(
+async def test_channels_worker_flag_off_starts_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """OMNIGENT_CHANNELS_WORKER=off is the operator kill switch."""
+    """-factory_channel_intake is the standard worker kill switch."""
     from types import SimpleNamespace
+
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
     scanned: list[bool] = []
     monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
     monkeypatch.setattr(gitlab_link, "_worker_task", None)
     monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
-    monkeypatch.setenv("OMNIGENT_CHANNELS_WORKER", "off")
-    factory = SimpleNamespace(beta=object())
-    gitlab_link.ensure_worker(SimpleNamespace(state=SimpleNamespace()), factory)  # type: ignore[arg-type]
+    factory = SimpleNamespace(beta=object(), may_be_enabled=lambda: True, beta_ready=lambda: True)
+    off = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "factory,-factory_channel_intake"}
+            )
+        )
+    )
+    assert gitlab_link.ensure_worker(off, factory) is None  # type: ignore[arg-type]
     assert scanned == [] and gitlab_link._worker_task is None
-    assert gitlab_link._channels_worker_enabled() is False
-    monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER")
-    assert gitlab_link._channels_worker_enabled() is True
+    assert gitlab_link._channel_intake_enabled(off, None) is False
+    on = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        )
+    )
+    assert on.state.feature_flags.enabled(Feature.FACTORY_CHANNEL_INTAKE) is True
+    assert gitlab_link._channel_intake_enabled(on, None) is True
 
 
 def test_onboarding_statechart_refuses_impossible_transitions() -> None:
@@ -1509,25 +1344,28 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
 
     store = app.state.factory.beta
     subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    body, headers = _signed(subgroup_payload["secret"], _issue())
     delivery = await client.post(
         f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
-        json=_issue(),
-        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+        content=body,
+        headers=headers,
     )
     assert delivery.status_code == 200 and delivery.json()["status"] == "ignored_access_floor"
     await client.patch(f"/v1/gitlab/subgroups/{subgroup['id']}", json={"min_access_level": 30})
+    body, headers = _signed(subgroup_payload["secret"], _issue())
     delivery = await client.post(
         f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
-        json=_issue(),
-        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+        content=body,
+        headers=headers,
     )
     assert delivery.status_code == 200 and delivery.json()["status"] == "accepted"
     unselected = _issue()
     unselected["project"] = {"id": 999}
+    body, headers = _signed(subgroup_payload["secret"], unselected)
     ignored = await client.post(
         f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
-        json=unselected,
-        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+        content=body,
+        headers=headers,
     )
     assert ignored.json()["status"] == "ignored_unselected"
 
@@ -2120,10 +1958,11 @@ async def test_subgroup_repair_admin_only_and_unlink_keeps_group_webhook(
     assert store.get_doc(WORKSPACE_SCOPE, gitlab_link.CLAIM_KIND, claim_key) is None
 
     subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    body, headers = _signed(subgroup_payload["secret"], _issue())
     delivery = await client.post(
         f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
-        json=_issue(),
-        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+        content=body,
+        headers=headers,
     )
     assert delivery.json()["status"] == "ignored_unselected"
 
@@ -2137,9 +1976,10 @@ async def test_subgroup_repair_admin_only_and_unlink_keeps_group_webhook(
     assert reselected.json()["data"][0]["state"] == "starting"
     claim = store.get_doc(WORKSPACE_SCOPE, gitlab_link.CLAIM_KIND, claim_key)
     assert claim is not None and claim.payload["holder_key"] == binding["id"]
+    body, headers = _signed(subgroup_payload["secret"], _issue(21))
     delivery = await client.post(
         f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
-        json=_issue(21),
-        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+        content=body,
+        headers=headers,
     )
     assert delivery.json()["status"] == "accepted"

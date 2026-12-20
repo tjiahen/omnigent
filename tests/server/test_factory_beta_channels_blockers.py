@@ -892,7 +892,6 @@ async def test_worker_gate_closed_scans_and_spawns_nothing(
     monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
     monkeypatch.setattr(gitlab_link, "_worker_task", None)
     monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
-    monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER", raising=False)
     factory = SimpleNamespace(beta=object(), may_be_enabled=lambda: True, beta_ready=lambda: True)
     task = gitlab_link.ensure_worker(
         SimpleNamespace(state=SimpleNamespace()),

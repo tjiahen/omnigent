@@ -23,17 +23,14 @@ import {
 } from "@/components/GitLabInstancePicker";
 import { getApiBasePath } from "@/lib/basePath";
 import { authenticatedFetch } from "@/lib/identity";
-import { FactoryGitLabOwnerBreadcrumb } from "./FactoryGitLabOwnerBreadcrumb";
 import {
   checkGitLabChannelHealth,
   createGitLabBotToken,
   createGitLabWebhook,
   factoryKeys,
   linkGitLabProject,
-  gitlabOAuthSource,
-  listGitLabOAuthApps,
+  listProjectGitLabSubgroups,
   setGitLabServiceAccount,
-  startGitLabOAuth,
   writeErrorMessage,
   type GitLabLink,
 } from "@/lib/factoryApi";
@@ -132,12 +129,10 @@ export function FactoryNewChannelWizard({
   const [botToken, setBotToken] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [tested, setTested] = useState(false);
-  const [showPaste, setShowPaste] = useState(false);
-  const [oauthFailed, setOauthFailed] = useState(false);
 
   const apps = useQuery({
-    queryKey: factoryKeys.gitlabOAuthApps(projectId),
-    queryFn: () => listGitLabOAuthApps(projectId),
+    queryKey: factoryKeys.gitlabSubgroups(projectId),
+    queryFn: () => listProjectGitLabSubgroups(projectId),
     enabled: open,
     retry: false,
   });
@@ -157,8 +152,6 @@ export function FactoryNewChannelWizard({
     setBotToken("");
     setNotice(null);
     setTested(false);
-    setShowPaste(false);
-    setOauthFailed(false);
   }, [open]);
   // Prefill the service owner's default instance; user override wins.
   useEffect(() => {
@@ -169,9 +162,6 @@ export function FactoryNewChannelWizard({
     }
   }, [apps.data?.env.default_instance_url]);
   const instanceUrl = instanceKind === "public" ? PUBLIC_GITLAB_URL : selfManagedUrl.trim();
-  const oauthSource = gitlabOAuthSource(apps.data, instanceUrl);
-  const oauthReady = oauthSource !== "none";
-  const pasteVisible = !oauthReady || showPaste || oauthFailed;
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
@@ -196,15 +186,6 @@ export function FactoryNewChannelWizard({
       invalidate();
     },
     onError: fail,
-  });
-  const connectOAuth = useMutation({
-    mutationFn: () => startGitLabOAuth(projectId, link?.id ?? ""),
-    onSuccess: (result) => window.location.assign(result.authorize_url),
-    onError: (error) => {
-      // Stay on Connect with the paste fallback expanded.
-      setOauthFailed(true);
-      fail(error);
-    },
   });
   const createBot = useMutation({
     mutationFn: () =>
@@ -379,93 +360,54 @@ export function FactoryNewChannelWizard({
             <p className="text-muted-foreground text-xs">
               Signing secret: we create the webhook and its secret for you.
             </p>
-            {oauthReady && (
-              <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
-                <p className="font-medium">Connect with GitLab</p>
-                <p className="text-muted-foreground text-xs">
-                  Authorize in GitLab; we mint the bot + webhook and discard your user token.
-                  {oauthSource === "project" ? " Using this project's OAuth application." : ""}
-                </p>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    loading={connectOAuth.isPending}
-                    onClick={() => connectOAuth.mutate()}
-                  >
-                    Connect with GitLab
-                  </Button>
-                  {!pasteVisible && (
-                    <button
-                      type="button"
-                      className="text-muted-foreground text-xs underline"
-                      onClick={() => setShowPaste(true)}
-                    >
-                      Use a token instead
-                    </button>
-                  )}
-                </div>
-                {oauthFailed && (
-                  <p role="alert" className="text-destructive text-xs">
-                    OAuth connect failed — paste a token below instead; the repo link is kept.
-                  </p>
-                )}
+            <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+              <p className="font-medium">Paste maintainer token (one-time)</p>
+              <p className="text-muted-foreground text-xs">
+                Used once to create the bot + webhook; your maintainer token is not stored. The bot
+                stays a Developer on the repo.
+              </p>
+              <Input
+                type="password"
+                value={maintainerToken}
+                onChange={(event) => setMaintainerToken(event.target.value)}
+                placeholder="glpat-…"
+                autoComplete="off"
+                aria-label="Wizard maintainer token"
+              />
+              <div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!maintainerToken.trim()}
+                  loading={createBot.isPending}
+                  onClick={() => createBot.mutate()}
+                >
+                  Create bot + webhook
+                </Button>
               </div>
-            )}
-            {pasteVisible && (
-              <>
-                <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
-                  <p className="font-medium">Paste maintainer token (one-time)</p>
-                  <p className="text-muted-foreground text-xs">
-                    Used once to create the bot + webhook; your maintainer token is not stored. The
-                    bot stays a Developer on the repo.
-                  </p>
-                  <Input
-                    type="password"
-                    value={maintainerToken}
-                    onChange={(event) => setMaintainerToken(event.target.value)}
-                    placeholder="glpat-…"
-                    autoComplete="off"
-                    aria-label="Wizard maintainer token"
-                  />
-                  <div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={!maintainerToken.trim()}
-                      loading={createBot.isPending}
-                      onClick={() => createBot.mutate()}
-                    >
-                      Create bot + webhook
-                    </Button>
-                  </div>
-                </div>
-                <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
-                  <p className="font-medium">Paste bot token</p>
-                  <Input
-                    type="password"
-                    value={botToken}
-                    onChange={(event) => setBotToken(event.target.value)}
-                    placeholder="glpat-…"
-                    autoComplete="off"
-                    aria-label="Wizard bot token"
-                  />
-                  <div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={!botToken.trim()}
-                      loading={saveBot.isPending}
-                      onClick={() => saveBot.mutate()}
-                    >
-                      Save bot token
-                    </Button>
-                  </div>
-                </div>
-              </>
-            )}
-            {oauthSource === "none" && apps.data && (
-              <FactoryGitLabOwnerBreadcrumb redirectUri={apps.data.env_redirect_uri} />
-            )}
+            </div>
+            <div className="flex flex-col gap-2 rounded-md border px-3 py-2">
+              <p className="font-medium">Paste bot token</p>
+              <Input
+                type="password"
+                value={botToken}
+                onChange={(event) => setBotToken(event.target.value)}
+                placeholder="glpat-…"
+                autoComplete="off"
+                aria-label="Wizard bot token"
+              />
+              <div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!botToken.trim()}
+                  loading={saveBot.isPending}
+                  onClick={() => saveBot.mutate()}
+                >
+                  Save bot token
+                </Button>
+              </div>
+            </div>
           </div>
         )}
 

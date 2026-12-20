@@ -395,21 +395,14 @@ DOC_KINDS: dict[str, DocKind] = {
     "channel_registry": DocKind(
         code=133, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=30
     ),
-    # GitLab OAuth application credentials for one instance, keyed by a hash
-    # of the instance URL; client secret lives only in the credential store.
-    "gitlab_oauth_app": DocKind(code=131, cap=50, key=key_format(HASH), project_total_cap=40_000),
-    # One pending GitLab OAuth setup, keyed by a hash of its state nonce;
-    # single-use and short-lived, the payload carries the PKCE verifier.
-    "gitlab_oauth_state": DocKind(
-        code=132, cap=1_000, key=key_format(HASH), ttl_days=1, project_total_cap=40_000
-    ),
     # Admin-connected GitLab subgroup (workspace scope): group webhook +
     # service-account bot shared by selected repo channels. Reference-only payload.
     "gitlab_subgroup": DocKind(
         code=134, cap=50, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=3650
     ),
     # Codes 123 (legacy delivery dedupe), 125 (outbound ledger), 130
-    # (channel outbox) and 135 (subgroup OAuth state) were used by
+    # (channel outbox), 131-132 (per-project OAuth app/state) and 135
+    # (subgroup OAuth state) were used by
     # unreleased prototypes; never reuse them.
     # Short-lived GitLab identity proof per Omnigent user + subgroup
     # (workspace scope): encrypted read_api/read_user OAuth access token so

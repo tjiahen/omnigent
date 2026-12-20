@@ -36,7 +36,7 @@ export function FactorySubgroupPicker({
   const [search, setSearch] = useState("");
   const [tokenOpen, setTokenOpen] = useState(false);
   const subgroups = useQuery({
-    queryKey: [...factoryKeys.channels(projectId), "subgroups"],
+    queryKey: factoryKeys.gitlabSubgroups(projectId),
     queryFn: () => listProjectGitLabSubgroups(projectId),
     enabled: active,
     retry: false,

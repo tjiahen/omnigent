@@ -96,6 +96,7 @@ class Feature(StrEnum):
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_CHANNEL_INTAKE = "factory_channel_intake"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
@@ -690,6 +691,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_CHANNEL_INTAKE,
+        description=(
+            "Drain Factory channel intake events when Factory is enabled. "
+            "Opt out to queue webhook deliveries without waking Lead"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
         follows=Feature.FACTORY,
     ),
