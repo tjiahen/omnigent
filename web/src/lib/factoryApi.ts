@@ -1389,6 +1389,10 @@ export interface ChannelEvent {
     title: string;
     status: string;
     failed_jobs: string[];
+    run_id?: number | null;
+    branch?: string;
+    commit?: string;
+    project_ref?: string;
   };
 }
 

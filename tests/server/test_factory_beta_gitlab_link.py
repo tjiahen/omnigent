@@ -16,6 +16,30 @@ from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as make
 
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Example hosts resolve public; SSRF checks fail closed on real DNS."""
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+
+async def _save_intake(client: Any, project: str, yaml: str) -> None:
+    response = await client.put(
+        f"/v1/projects/{project}/factory/channels/intake",
+        json={"yaml": yaml, "confirm_multi_live": True},
+    )
+    assert response.status_code == 200, response.text
+
+
+LIVE_TICKET = (
+    "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
+)
+LIVE_LEAD = "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: lead\n"
+
 # Tests drain explicitly with an injected clock; no worker races, no sleeps.
 gitlab_link.WORKER_AUTOSTART = False
 
@@ -164,7 +188,7 @@ async def test_webhook_creates_one_ticket_and_hard_rules_hold(
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
-
+    await _save_intake(client, project, LIVE_TICKET)
     bad = await _deliver(client, project, binding, _issue(), secret="wrong")
     assert bad.status_code == 403
 
@@ -215,8 +239,18 @@ async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: ("lead-session", None),
+    )
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
+    await _save_intake(
+        client,
+        project,
+        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      mode: live\n      do: lead\n",
+    )
 
     untracked = await _deliver(client, project, binding, _pipeline(99))
     assert untracked.json()["status"] == "accepted"
@@ -263,14 +297,9 @@ async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
     red = await _deliver(client, project, binding, _pipeline(9))
     assert red.json()["status"] == "accepted"
     _drain(app, project)
-    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
-    items = tickets.items if hasattr(tickets, "items") else tickets
-    # Default factory-ci is observe, so the red pipeline records a stream row
-    # and does not mutate the tracked ticket.
-    assert items and all(ticket.latest_update != "CI red" for ticket in items)
     stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
-    red_rows = [item for item in stream["items"] if item["type"] == "pipeline_failed"]
-    assert any(item["decision"] == "would_route" for item in red_rows)
+    routed = [row for row in stream["items"] if row["type"] == "pipeline_failed"]
+    assert routed and routed[0]["decision"] == "routed"
 
 
 @pytest.mark.asyncio
@@ -281,10 +310,18 @@ async def test_lead_not_ready_acks_queues_and_retries(
     monkeypatch.setattr(
         gitlab_forwarding, "lead_available", lambda factory, project: available["lead"]
     )
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            ("lead-session", None) if available["lead"] else (None, "lead_not_started")
+        ),
+    )
     clock = [1_800_000_000]
     monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
+    await _save_intake(client, project, LIVE_LEAD)
 
     live_ci = (
         "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      mode: live\n"
@@ -332,11 +369,11 @@ async def test_lead_not_ready_acks_queues_and_retries(
     clock[0] += 31
     _drain(app, project)
     stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
-    routed = [item for item in stream["items"] if item["decision"] == "routed"]
-    assert routed and routed[0]["rule"]
+    assert stream["items"][0]["decision"] == "routed"
 
 
 async def test_policy_toggles_and_cel_filter(make: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Policy/CEL still validate; default observe shadows legacy admission."""
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
@@ -349,25 +386,15 @@ async def test_policy_toggles_and_cel_filter(make: Any, monkeypatch: pytest.Monk
 
     set_filter = await client.patch(policy_url, json={"cel_filter": '"bug" in event.labels'})
     assert set_filter.status_code == 200, set_filter.text
-    # Default intake is observe, so even a CEL-matching issue creates no ticket.
-    assert (await _deliver(client, project, binding, _issue())).json()["status"] == "accepted"
+    issue = _issue()
+    issue["labels"] = [{"title": "factory"}]
+    assert (await _deliver(client, project, binding, issue)).json()["status"] == "accepted"
     _drain(app, project)
+    # No saved intake: built-in observe records would-route, creates nothing.
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
     assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
-
-    live_ticket = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
-    )
-    assert (
-        await client.put(
-            f"/v1/projects/{project}/factory/channels/intake",
-            json={"yaml": live_ticket, "confirm_multi_live": True},
-        )
-    ).status_code == 200
-    await _deliver(client, project, binding, _issue(13))
-    _drain(app, project)
-    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
-    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 1
+    stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
+    assert stream["items"][0]["decision"] == "would_route"
 
 
 @pytest.mark.asyncio
@@ -477,14 +504,21 @@ async def test_service_account_token_sealed_and_enrichment_and_outbound(
     assert "approved by: lead" in items[0].description
     assert "failed jobs: unit" in items[0].description
 
+    # Default observe: red pipeline is a shadow record, no GitLab posts.
     red = await _deliver(client, project, binding, _pipeline(9), delivery="red-1")
     assert red.json()["status"] == "accepted"
     _drain(app, project)
     notes = [r for r in requests if r.url.path.endswith("/notes")]
     labels = [r for r in requests if r.method == "PUT"]
-    # Default factory-ci is observe: enrichment may run for the tracked MR, but
-    # the red pipeline must not comment or label.
     assert notes == [] and labels == []
+    stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
+    pipeline_rows = [row for row in stream["items"] if row["type"] == "pipeline_failed"]
+    assert pipeline_rows and pipeline_rows[0]["decision"] == "would_route"
+
+    again = await _deliver(client, project, binding, _pipeline(9), delivery="red-2")
+    assert again.json()["status"] == "accepted"
+    _drain(app, project)
+    assert [r for r in requests if r.url.path.endswith("/notes")] == []
 
 
 @pytest.mark.asyncio
@@ -496,17 +530,9 @@ async def test_enrichment_failure_and_no_token_degrade(
     monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project)).json()
+    await _save_intake(client, project, LIVE_TICKET)
 
-    live_ticket = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: ticket\n"
-    )
-    assert (
-        await client.put(
-            f"/v1/projects/{project}/factory/channels/intake",
-            json={"yaml": live_ticket, "confirm_multi_live": True},
-        )
-    ).status_code == 200
-    # No token: ticket still created from the webhook payload alone.
+    # No token: ticket from the webhook payload alone.
     await _deliver(client, project, binding, _issue())
     _drain(app, project)
 
@@ -570,14 +596,26 @@ async def test_rejected_token_surfaces_needs_repair(
     await _deliver(client, project, binding, mr)
     _drain(app, project)
     state["valid"] = False
-    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
-    monkeypatch.setattr(
-        gitlab_forwarding,
-        "deliver_to_lead",
-        lambda factory, project, text, stable_id, lead_deliver: ("lead-session", None),
+    # Tracking-only bot MR enrichment 401 marks the link needs-repair.
+    await _deliver(
+        client,
+        project,
+        binding,
+        {
+            "object_kind": "merge_request",
+            "user": {"username": "factory-bot"},
+            "project": {"id": 42},
+            "object_attributes": {
+                "iid": 9,
+                "action": "open",
+                "title": "Fix",
+                "description": "",
+                "url": "https://gitlab.example.com/group/project/-/merge_requests/9",
+                "target_branch": "main",
+                "draft": False,
+            },
+        },
     )
-    # Enrichment 401 marks the link needs-repair; delivery still processed.
-    await _deliver(client, project, binding, _pipeline(9))
     _drain(app, project)
     listed = (await client.get(_links(project))).json()["data"]
     assert listed[0]["state"] == "needs_repair"
@@ -704,9 +742,9 @@ def test_ssrf_trailing_dot_and_mapped_metadata_are_rejected(
         raise ValueError(f"The GitLab host {host!r} could not be resolved")
 
     monkeypatch.setattr(gitlab_api, "resolve_host", resolve)
-    with pytest.raises(ValueError, match="not allowed"):
+    with pytest.raises(ValueError, match="metadata"):
         gitlab_api.assert_safe_instance_url("https://metadata.google.internal.")
-    with pytest.raises(ValueError, match="blocked"):
+    with pytest.raises(ValueError, match="metadata"):
         gitlab_api.assert_safe_instance_url(
             "https://[::ffff:169.254.169.254]", allow_private=True
         )

@@ -31,6 +31,15 @@ def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Example hosts resolve public; SSRF checks fail closed on real DNS."""
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+
 def test_kind_codes_unique() -> None:
     codes = [kind.code for kind in kinds.DOC_KINDS.values()]
     assert len(codes) == len(set(codes))
@@ -807,3 +816,128 @@ def test_escalation_comments_before_marking_escalated() -> None:
         attempts=[],
     )
     assert len(comments) == 1
+
+
+def test_ssrf_metadata_and_unresolvable_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.factory.beta import gitlab_api, gitlab_link
+
+    def cleaned(url: str, allow: bool = False) -> str:
+        return gitlab_link._cleaned(
+            gitlab_link.GitLabLinkBody(
+                instance_url=url, gitlab_project_id=1, allow_private_instance=allow
+            )
+        )
+
+    for url in (
+        "https://169.254.169.254",
+        "https://[fd00:ec2::254]",
+        "https://metadata.google.internal",
+    ):
+        with pytest.raises(Exception, match="metadata"):
+            cleaned(url, allow=True)
+    # Unresolvable names fail closed instead of guessing public.
+    import socket as socket_module
+
+    def no_dns(*args: Any, **kwargs: Any) -> Any:
+        raise socket_module.gaierror("no such host")
+
+    monkeypatch.setattr("socket.getaddrinfo", no_dns)
+    with pytest.raises(Exception, match="private"):
+        cleaned("https://gone.example.com")
+    assert cleaned("https://gone.example.com", allow=True) == "https://gone.example.com"
+    # Outbound recheck: metadata always blocked, rebinding blocked,
+    # private only with the owner's opt-in.
+    assert gitlab_api.outbound_blocked("https://169.254.169.254/api", allow_private=True)
+    assert gitlab_api.outbound_blocked("https://metadata.google.internal/api", allow_private=True)
+    assert gitlab_api.outbound_blocked("https://gone.example.com/api")
+    assert not gitlab_api.outbound_blocked("https://gone.example.com/api", allow_private=True)
+    assert gitlab_api.outbound_blocked("https://10.0.0.5/api")
+    assert not gitlab_api.outbound_blocked("https://10.0.0.5/api", allow_private=True)
+
+
+async def test_missing_project_id_and_second_channel_refused(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    from tests.server.test_factory_beta_gitlab_link import _deliver
+
+    payload = _issue()
+    del payload["project"]
+    refused = await _deliver(client, project, binding, payload)
+    assert refused.status_code == 403
+    # v0 one channel per Factory project: second repo conflicts.
+    second = await _link(client, project, gitlab_project_id=43, project_path="group/other")
+    assert second.status_code == 409
+    assert "One channel per project" in second.text
+    # Re-linking the same repo returns the existing channel.
+    again = await _link(client, project)
+    assert again.status_code == 200 and again.json()["id"] == binding["id"]
+
+
+async def test_invalid_stored_yaml_fails_closed_and_repairs(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gitlab_forwarding, "lead_available", lambda factory, project: True)
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/factory/channels"
+    # Simulate stored YAML a newer parser rejects: valid on save, then
+    # parsing it starts raising (schema tightening / manual DB edit).
+    saved = await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML + "# broken\n"})
+    assert saved.status_code == 200, saved.text
+    real_parse = channels.parse_intake_yaml
+
+    def strict_parse(text: Any) -> Any:
+        if isinstance(text, str) and "broken" in text:
+            raise ValueError("Intake YAML does not parse: simulated")
+        return real_parse(text)
+
+    monkeypatch.setattr(channels, "parse_intake_yaml", strict_parse)
+    assert (await client.get(base + "/intake")).status_code == 400
+    from tests.server.test_factory_beta_gitlab_link import _deliver
+
+    issue = _issue()
+    issue["labels"] = [{"title": "factory"}]
+    assert (await _deliver(client, project, binding, issue)).status_code == 200
+    _drain(app, project)
+    stream = (await client.get(base + "/events")).json()["items"]
+    assert stream[0]["decision"] == "dropped" and stream[0]["reason"] == "invalid_config"
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
+    # Saving valid YAML repairs it.
+    saved = await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
+    assert saved.status_code == 200, saved.text
+    assert (await client.get(base + "/intake")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_worker_gate_closed_scans_and_spawns_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.beta import gitlab_link
+
+    scanned: list[bool] = []
+    monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
+    monkeypatch.setattr(gitlab_link, "_worker_task", None)
+    monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
+    monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER", raising=False)
+    factory = SimpleNamespace(beta=object(), may_be_enabled=lambda: True, beta_ready=lambda: True)
+    task = gitlab_link.ensure_worker(
+        SimpleNamespace(state=SimpleNamespace()),
+        factory,
+        enabled=lambda: False,  # type: ignore[arg-type]
+    )
+    assert task is None and scanned == [] and gitlab_link._worker_task is None
+    factory_off = SimpleNamespace(
+        beta=object(), may_be_enabled=lambda: False, beta_ready=lambda: True
+    )
+    task = gitlab_link.ensure_worker(
+        SimpleNamespace(state=SimpleNamespace()),
+        factory_off,
+        enabled=lambda: True,  # type: ignore[arg-type]
+    )
+    assert task is None and scanned == []

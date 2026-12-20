@@ -25,6 +25,15 @@ def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Example hosts resolve public; SSRF checks fail closed on real DNS."""
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+
 def _context(event: dict[str, Any], *, is_bot: bool = False) -> dict[str, Any]:
     return channels.cel_context(event, is_bot=is_bot)
 
@@ -869,8 +878,7 @@ async def test_corrupt_stored_yaml_can_be_repaired(
     assert corrupt.status_code == 200, corrupt.text
     monkeypatch.setattr(channels, "parse_intake_yaml", real_parse)
     loaded = await client.get(base + "/intake")
-    assert loaded.status_code == 200, loaded.text
-    assert loaded.json()["yaml"].startswith("version: 2")
+    assert loaded.status_code == 400
     stored = app.state.factory.project(project)
     assert channels.outbound_mode(stored) == "off"
     assert channels.budget_wakes_per_day(stored) is None

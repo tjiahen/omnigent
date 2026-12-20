@@ -896,19 +896,8 @@ def _channels_stage(
             store, project.id, claim["key"], channels_done=True, legacy_done=True
         )
         return True
-    # Default and saved observe must not create tickets or write to GitLab.
-    # Persist suppress_legacy so a retry after channels_done stays suppressed.
-    # Bot MR open/reopen may still do tracking-only mapping maintenance.
-    bot = binding.get("bot_username")
-    tracking_only = bool(
-        bot
-        and event.get("actor") == bot
-        and event.get("entity_kind") == "mr"
-        and event.get("action") in ("opened", "reopened")
-    )
-    if payload.get("reason") == "invalid_config" or (
-        payload.get("mode") == "observe" and not tracking_only
-    ):
+    # Invalid stored YAML fails closed, including tracking-only mapping writes.
+    if payload.get("reason") == "invalid_config":
         channels.update_event(
             store,
             project.id,
@@ -917,23 +906,19 @@ def _channels_stage(
             suppress_legacy=True,
         )
         return True
-    if payload.get("mode") == "observe" and tracking_only:
-        channels.update_event(
-            store,
-            project.id,
-            claim["key"],
-            channels_done=True,
-            suppress_legacy=False,
-        )
-        return False
     if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
-        # True shadow: configured intake is authoritative, so observe /
-        # dropped / coalesced suppress legacy. Tracking-only bot MR opens
-        # still run legacy mapping maintenance (not admission), and
-        # unconfigured projects keep legacy forwarding entirely.
-        suppress = (
-            channels.intake_configured(project) or bool(event.get("synthetic_test"))
-        ) and not tracking_only
+        # True shadow: intake is authoritative from link time, so the
+        # built-in default observe (and dropped / coalesced) suppress
+        # legacy exactly like saved YAML. Tracking-only bot MR opens
+        # still run legacy mapping maintenance (not admission).
+        bot = binding.get("bot_username")
+        tracking_only = bool(
+            bot
+            and event.get("actor") == bot
+            and event.get("entity_kind") == "mr"
+            and event.get("action") in ("opened", "reopened")
+        )
+        suppress = not tracking_only
         channels.update_event(
             store, project.id, claim["key"], channels_done=True, suppress_legacy=suppress
         )
@@ -1116,6 +1101,10 @@ def _legacy_stage(
     if event["entity_kind"] == "pipeline" and not event["tracked"]:
         return {"status": "ignored", "reason": "untracked MR"}
     if tracking_only and event["tracked"]:
+        # A later bot open still has to notice a revoked service token.
+        _enrichment, token_rejected = gitlab_api.enrich(binding, event)
+        if token_rejected:
+            _mark_token_needs_repair(store, project.id, binding_id)
         key = _ticket_key(binding, "merge_request", event["entity_number"])
         updated = store.update_doc(
             project.id,

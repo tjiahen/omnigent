@@ -20,7 +20,16 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
         rule: "factory-ci",
         config_version: 0,
         created_at: 1797000000,
-        event: { kind: "pipeline", iid: 9, url: "", title: "", status: "failed", failed_jobs: [] },
+        action: "lead_forward",
+        event: {
+          entity_kind: "pipeline",
+          entity_number: 9,
+          url: "https://gitlab.example.com/group/project/-/pipelines/123",
+          title: "Fix the thing",
+          status: "failed",
+          failed_jobs: ["unit"],
+          run_id: 123,
+        },
       },
     ],
     next_offset: null,
@@ -57,7 +66,11 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   listGitLabOAuthApps: vi.fn(async () => ({
     data: [],
     redirect_uri: "https://x/v1/projects/project-1/gitlab/oauth/callback",
-    env: { configured: false, instance_url: null, default_instance_url: "https://gitlab.example.com" },
+    env: {
+      configured: false,
+      instance_url: null,
+      default_instance_url: "https://gitlab.example.com",
+    },
     env_redirect_uri: "https://x/v1/gitlab/oauth/callback",
   })),
   checkGitLabChannelHealth: vi.fn(async () => ({
@@ -87,7 +100,12 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     checked_at: 1797000200,
     checks: [{ name: "webhook", ok: true, detail: "Webhook exists." }],
     steps: [
-      { name: "webhook", ok: true, action: "webhook_created", detail: "Webhook created in GitLab with signing token." },
+      {
+        name: "webhook",
+        ok: true,
+        action: "webhook_created",
+        detail: "Webhook created in GitLab with signing token.",
+      },
     ],
     bot_username: "factory-bot",
     bot_expiry_days: null,
@@ -121,33 +139,68 @@ afterEach(() => {
 });
 
 describe("FactoryProjectChannels", () => {
-  it("shows the stream and opens the intake editor", async () => {
+  it("shows one channel with section rail and readable stream", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
         <FactoryProjectChannels projectId="project-1" active canManage />
       </QueryClientProvider>,
     );
-    expect(await screen.findByText("factory-ci")).toBeTruthy();
-    expect(screen.getByText(/live rules act once/)).toBeTruthy();
+    // Repo header, no selector, no New channel while linked.
+    expect(await screen.findByText("group/project")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "+ New channel" })).not.toBeTruthy();
+    expect(screen.queryByText(/Slack/)).not.toBeTruthy();
+    // Readable stream: plain event, pipeline id + MR, would-wake decision.
+    expect(await screen.findByText("Pipeline failed")).toBeTruthy();
+    expect(screen.getByText("Pipeline #123 · MR !9")).toBeTruthy();
+    expect(screen.getByText("Would wake Lead")).toBeTruthy();
+    expect(screen.getByText(/Observe mode/)).toBeTruthy();
     expect(screen.getByText(/Dropped noise: 3/)).toBeTruthy();
+    expect(screen.getByText("factory-ci")).toBeTruthy();
+    // Grouped filters.
+    fireEvent.click(screen.getByRole("button", { name: "Dropped" }));
+    expect(screen.queryByText("Pipeline failed")).not.toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Observe" }));
+    expect(await screen.findByText("Pipeline failed")).toBeTruthy();
+    // Health section.
+    fireEvent.click(screen.getByRole("button", { name: "Health" }));
     expect(await screen.findByText(/bot configured \(factory-bot\)/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Check channel health/ }));
     expect(await screen.findByText(/✗ webhook: No webhook/)).toBeTruthy();
     expect(screen.getByText(/\? merge_gate: Merge-gate prerequisite unknown/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Repair channel/ }));
     expect(await screen.findByText(/repair webhook: Webhook created/)).toBeTruthy();
-    expect(screen.getByText("Manage in Connections")).toBeTruthy();
-    // Wizard: source (later sources disabled) -> repo -> connect.
-    fireEvent.click(screen.getByRole("button", { name: "+ New channel" }));
-    expect(await screen.findByText("New channel")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Slack — later/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Custom webhook mapper — later/ })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: /GitLab — merge requests/ }));
-    // Env default instance prefills; user can override it.
-    expect(screen.getByLabelText("Wizard instance URL")).toHaveValue(
-      "https://gitlab.example.com",
+    // Setup section: mapper preset locked, custom mapper disabled with reason.
+    fireEvent.click(screen.getByRole("button", { name: "Setup" }));
+    expect(await screen.findByText("Manage in Connections")).toBeTruthy();
+    expect(screen.getByText(/Event mapping \(GitLab preset\)/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit custom mapper" })).toBeDisabled();
+    expect(screen.getByText(/sandboxed test mode/)).toBeTruthy();
+    // Intake rules section + editor.
+    fireEvent.click(screen.getByRole("button", { name: "Intake rules" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));
+    expect(await screen.findByLabelText("Intake YAML")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Test vs last 100" }));
+    await waitFor(() => expect(screen.getByText(/would route 1/)).toBeTruthy());
+  });
+
+  it("empty state offers New channel wizard, GitLab only", async () => {
+    vi.mocked(factoryApi.listGitLabLinks).mockResolvedValue({
+      data: [],
+      next_cursor: null,
+    } as never);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <FactoryProjectChannels projectId="project-1" active canManage />
+      </QueryClientProvider>,
     );
+    fireEvent.click(await screen.findByRole("button", { name: "+ New channel" }));
+    expect(await screen.findByText("New channel")).toBeTruthy();
+    expect(screen.queryByText(/Slack/)).not.toBeTruthy();
+    expect(screen.queryByText(/Custom webhook mapper/)).not.toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /GitLab — merge requests/ }));
+    expect(screen.getByLabelText("Wizard instance URL")).toHaveValue("https://gitlab.example.com");
     fireEvent.change(screen.getByLabelText("Wizard instance URL"), {
       target: { value: "https://gitlab.com" },
     });
@@ -169,24 +222,14 @@ describe("FactoryProjectChannels", () => {
       name: /For Omnigent service owner: enable one-click OAuth/,
     });
     expect(breadcrumb).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).not.toBeTruthy();
     fireEvent.click(breadcrumb);
     expect(breadcrumb).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).toBeTruthy();
-    expect(screen.getByText(/https:\/\/x\/v1\/gitlab\/oauth\/callback/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy instructions" })).toBeTruthy();
-    expect(screen.getByLabelText("Wizard bot token")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByText(/Observe-first defaults/)).toBeTruthy();
-    expect(screen.getAllByText(/factory-ci/).length).toBeGreaterThan(1);
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByRole("button", { name: "Send signed test delivery" })).toBeTruthy();
     expect(screen.getByText(/inert synthetic signed delivery/)).toBeTruthy();
-    expect(screen.queryByText(/Channel is live/)).not.toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    fireEvent.click(screen.getByRole("button", { name: "Edit intake" }));
-    expect(await screen.findByLabelText("Intake YAML")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Test vs last 100" }));
-    await waitFor(() => expect(screen.getByText(/would route 1/)).toBeTruthy());
   });
 });
