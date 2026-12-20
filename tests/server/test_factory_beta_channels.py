@@ -13,6 +13,15 @@ from tests.server.test_factory_beta import make as make
 from tests.server.test_factory_beta_gitlab_link import _deliver, _drain, _issue, _link, _pipeline
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Example hosts resolve public; SSRF checks fail closed on real DNS."""
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+
 def _context(event: dict[str, Any], *, is_bot: bool = False) -> dict[str, Any]:
     return channels.cel_context(event, is_bot=is_bot)
 

@@ -9,11 +9,15 @@ webhook payload alone. A 401/403 marks the token as needing repair.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import ipaddress
 import logging
+import socket
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
@@ -68,7 +72,116 @@ class ApiResult:
         return self.status == 0 or self.status >= 500
 
 
-def _call(method: str, url: str, token: str, *, bearer: bool = False, **kwargs: Any) -> ApiResult:
+#: Cloud metadata endpoints are never a GitLab instance, private opt-in or not.
+_METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
+_METADATA_IPS = {
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("fd00:ec2::254"),
+}
+_INTERNAL_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+)
+
+
+def _is_internal(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return any(
+        address in network for network in _INTERNAL_NETWORKS if network.version == address.version
+    )
+
+
+def _resolved_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address] | None:
+    """Resolved addresses, or None when the name does not resolve (fail closed)."""
+    try:
+        answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return None
+    found = []
+    for answer in answers:
+        with contextlib.suppress(ValueError):
+            found.append(ipaddress.ip_address(str(answer[4][0])))
+    return found or None
+
+
+def host_is_metadata(host: str) -> bool:
+    """True for cloud metadata names/IPs, including names resolving to one."""
+    host = host.rstrip(".").lower()
+    if host in _METADATA_HOSTS:
+        return True
+    with contextlib.suppress(ValueError):
+        return ipaddress.ip_address(host) in _METADATA_IPS
+    resolved = _resolved_ips(host)
+    return bool(resolved) and any(address in _METADATA_IPS for address in resolved)
+
+
+def outbound_blocked(url: str, *, allow_private: bool = False) -> bool:
+    """Whether an outbound call to *url* must not carry a token.
+
+    Rechecked at call time, not just link time, so DNS rebinding after
+    linking cannot redirect the token. Metadata is always blocked;
+    private/internal/unresolvable targets need the owner's explicit
+    private-instance opt-in.
+    """
+    host = (urlparse(url).hostname or "").rstrip(".").lower()
+    if not host or host_is_metadata(host):
+        return True
+    if allow_private:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return True
+    with contextlib.suppress(ValueError):
+        return _is_internal(ipaddress.ip_address(host))
+    resolved = _resolved_ips(host)
+    if resolved is None:
+        return True
+    return any(_is_internal(address) for address in resolved)
+
+
+def binding_allows_private(binding: dict[str, Any]) -> bool:
+    """The owner's private-instance opt-in for a stored binding.
+
+    Bindings written before the flag was stored could only link a
+    literal private/local host by opting in, so infer it for those.
+    """
+    if "allow_private_instance" in binding:
+        return bool(binding["allow_private_instance"])
+    host = (urlparse(str(binding.get("instance_url") or "")).hostname or "").lower()
+    if host == "localhost" or host.endswith((".localhost", ".local")):
+        return True
+    with contextlib.suppress(ValueError):
+        return _is_internal(ipaddress.ip_address(host))
+    return False
+
+
+def _call(
+    method: str,
+    url: str,
+    token: str,
+    *,
+    bearer: bool = False,
+    allow_private: bool = False,
+    **kwargs: Any,
+) -> ApiResult:
+    if outbound_blocked(url, allow_private=allow_private):
+        _logger.warning("GitLab API call refused by SSRF guard (%s)", method)
+        return ApiResult(0)
     try:
         with _client() as client:
             response = client.request(
@@ -84,9 +197,9 @@ def _call(method: str, url: str, token: str, *, bearer: bool = False, **kwargs: 
     return ApiResult(response.status_code, data)
 
 
-def validate_token(instance_url: str, token: str) -> ApiResult:
+def validate_token(instance_url: str, token: str, *, allow_private: bool = False) -> ApiResult:
     """Who the token acts as; the bot username comes from GitLab, not the owner."""
-    return _call("GET", f"{instance_url}/api/v4/user", token)
+    return _call("GET", f"{instance_url}/api/v4/user", token, allow_private=allow_private)
 
 
 _ENRICH_QUERY = """
@@ -121,6 +234,7 @@ def enrich(binding: dict[str, Any], event: dict[str, Any]) -> tuple[dict[str, An
         "POST",
         f"{binding['instance_url']}/api/graphql",
         token,
+        allow_private=binding_allows_private(binding),
         json={
             "query": _ENRICH_QUERY,
             "variables": {
@@ -266,6 +380,7 @@ def post_comment(binding: dict[str, Any], kind: str, iid: int, body: str) -> Api
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
         f"/{resource}/{iid}/notes",
         binding["service_token"],
+        allow_private=binding_allows_private(binding),
         json={"body": body},
     )
 
@@ -285,6 +400,7 @@ def set_labels(
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
         f"/{resource}/{iid}",
         binding["service_token"],
+        allow_private=binding_allows_private(binding),
         json=payload,
     )
 
@@ -308,10 +424,10 @@ def create_webhook(
     )
     return _call(
         "POST",
-        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
-        "/hooks?per_page=100",
+        f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
         binding["service_token"],
         bearer=bearer,
+        allow_private=binding_allows_private(binding),
         json={
             "url": url,
             **auth,
@@ -343,6 +459,7 @@ def update_webhook(
         f"/hooks/{hook_id}",
         binding["service_token"],
         bearer=bearer,
+        allow_private=binding_allows_private(binding),
         json={
             "url": url,
             **auth,
@@ -373,6 +490,7 @@ def create_project_access_token(
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/access_tokens",
         maintainer_token,
         bearer=bearer,
+        allow_private=binding_allows_private(binding),
         json={
             "name": "factory-bot",
             "scopes": ["api"],
@@ -389,6 +507,7 @@ def list_webhooks(binding: dict[str, Any], *, bearer: bool = False) -> ApiResult
         "/hooks?per_page=100",
         binding["service_token"],
         bearer=bearer,
+        allow_private=binding_allows_private(binding),
     )
 
 
@@ -399,6 +518,7 @@ def list_protected_branches(binding: dict[str, Any]) -> ApiResult:
         f"{binding['instance_url']}/api/v4/projects/"
         f"{binding['gitlab_project_id']}/protected_branches?per_page=100",
         binding["service_token"],
+        allow_private=binding_allows_private(binding),
     )
 
 
@@ -410,12 +530,16 @@ def exchange_oauth_code(
     code: str,
     redirect_uri: str,
     code_verifier: str,
+    allow_private: bool = False,
 ) -> ApiResult:
     """Trade an OAuth authorization code for a short-lived user token.
 
     The caller uses the token once, to mint the bot token and webhook,
     then discards it; nothing here stores or logs it.
     """
+    if outbound_blocked(instance_url, allow_private=allow_private):
+        _logger.warning("GitLab OAuth token exchange refused by SSRF guard")
+        return ApiResult(0)
     try:
         with _client() as client:
             response = client.post(

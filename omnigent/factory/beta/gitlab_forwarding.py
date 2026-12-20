@@ -885,10 +885,10 @@ def _channels_stage(
         )
         return True
     if payload.get("mode") != "live" or payload.get("gate_decision") not in ("routed", "batched"):
-        # True shadow: configured intake is authoritative, so observe /
-        # dropped / coalesced suppress legacy. Tracking-only bot MR opens
-        # still run legacy mapping maintenance (not admission), and
-        # unconfigured projects keep legacy forwarding entirely.
+        # True shadow: intake is authoritative from link time, so the
+        # built-in default observe (and dropped / coalesced) suppress
+        # legacy exactly like saved YAML. Tracking-only bot MR opens
+        # still run legacy mapping maintenance (not admission).
         bot = binding.get("bot_username")
         tracking_only = bool(
             bot
@@ -896,9 +896,7 @@ def _channels_stage(
             and event.get("entity_kind") == "mr"
             and event.get("action") in ("opened", "reopened")
         )
-        suppress = (
-            channels.intake_configured(project) or bool(event.get("synthetic_test"))
-        ) and not tracking_only
+        suppress = not tracking_only
         channels.update_event(
             store, project.id, claim["key"], channels_done=True, suppress_legacy=suppress
         )

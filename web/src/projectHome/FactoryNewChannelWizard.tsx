@@ -1,7 +1,6 @@
 // New channel wizard: link a GitLab repo, connect bot/webhook, preview
 // observe-first intake defaults, and prove a signed delivery lands.
-// Sources are extensible: GitLab now; Slack and a custom webhook mapper
-// are labelled later, not faked.
+// GitLab only for now: one channel per Factory project.
 
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -187,7 +186,10 @@ export function FactoryNewChannelWizard({
       }),
     onSuccess: (result) => {
       setMaintainerToken("");
-      setLink((prev) => ({ ...result, webhook_secret: result.webhook_secret ?? prev?.webhook_secret }));
+      setLink((prev) => ({
+        ...result,
+        webhook_secret: result.webhook_secret ?? prev?.webhook_secret,
+      }));
       setNotice(
         `Bot token created; webhook ${result.webhook_created_by}. Your maintainer token was not stored.`,
       );
@@ -205,7 +207,10 @@ export function FactoryNewChannelWizard({
     },
     onSuccess: (saved) => {
       setBotToken("");
-      setLink((prev) => ({ ...saved, webhook_secret: saved.webhook_secret ?? prev?.webhook_secret }));
+      setLink((prev) => ({
+        ...saved,
+        webhook_secret: saved.webhook_secret ?? prev?.webhook_secret,
+      }));
       setNotice("Bot token saved; webhook creation attempted.");
       invalidate();
     },
@@ -293,24 +298,13 @@ export function FactoryNewChannelWizard({
                   Merge requests, work items, pipelines
                 </span>
               </span>
-              <span aria-hidden className="text-muted-foreground">→</span>
+              <span aria-hidden className="text-muted-foreground">
+                →
+              </span>
             </button>
-            {["Slack", "Custom webhook mapper"].map((label) => (
-              <button
-                key={label}
-                type="button"
-                disabled
-                aria-label={`${label} — later`}
-                className="border-border flex items-center gap-3 rounded-lg border p-3 text-left opacity-60"
-              >
-                <span className="min-w-0 flex-1 font-medium">{label}</span>
-                <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs">
-                  Later
-                </span>
-              </button>
-            ))}
             <p className="text-muted-foreground text-xs">
-              Custom sources will map arbitrary webhooks into the same intake rules; not built yet.
+              One channel per Factory project. To link a different repo later, unlink this channel
+              in Connections first.
             </p>
           </div>
         )}
@@ -369,9 +363,7 @@ export function FactoryNewChannelWizard({
                 <p className="font-medium">Connect with GitLab</p>
                 <p className="text-muted-foreground text-xs">
                   Authorize in GitLab; we mint the bot + webhook and discard your user token.
-                  {oauthSource === "project"
-                    ? " Using this project's OAuth application."
-                    : ""}
+                  {oauthSource === "project" ? " Using this project's OAuth application." : ""}
                 </p>
                 <div className="flex items-center gap-2">
                   <Button
@@ -485,15 +477,15 @@ export function FactoryNewChannelWizard({
           <div className="flex flex-col gap-2 text-sm">
             {tested ? (
               <p role="status">
-                Synthetic test in the stream (inert, no rule acted) and health checks pass.
-                Confirm with a real GitLab webhook test before relying on it.
+                Synthetic test in the stream (inert, no rule acted) and health checks pass. Confirm
+                with a real GitLab webhook test before relying on it.
               </p>
             ) : link?.webhook_secret ? (
               <>
                 <p>
                   Send an inert synthetic signed delivery through the receiver. It proves signing
-                  only — no rule acts, and it does not prove GitLab's webhook is configured;
-                  health checks run right after.
+                  only — no rule acts, and it does not prove GitLab's webhook is configured; health
+                  checks run right after.
                 </p>
                 <div>
                   <Button

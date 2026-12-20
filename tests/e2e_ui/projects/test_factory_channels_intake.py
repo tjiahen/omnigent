@@ -168,9 +168,7 @@ def _seed(base_url: str) -> tuple[str, str]:
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
-        # Observe records would_route, but legacy forwarding still runs
-        # and, with no Lead session in this fixture, marks the row
-        # retrying/lead_not_started. Either proves the gate matched.
+        # Default observe is a true shadow: would_route, nothing acts.
         matched = [
             i
             for i in items
@@ -196,16 +194,15 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     page.wait_for_timeout(_BEAT_MS)
     channels_tab.click()
 
-    expect(page.get_by_role("heading", name="Channels", exact=True)).to_be_visible(timeout=30_000)
-    # Discriminating stream state: tracked red CI matched factory-ci in
-    # observe (legacy forwarding retries: no Lead session here),
-    # untracked + confidential dropped as noise.
-    expect(page.get_by_text("pipeline_failed").first).to_be_visible()
-    expect(page.get_by_text("lead_not_started").first).to_be_visible()
+    # Repo header (one channel per project) + readable stream state:
+    # tracked red CI matched factory-ci in observe, noise dropped.
+    expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=30_000)
+    expect(page.get_by_text("Would wake Lead").first).to_be_visible()
     expect(page.get_by_text("factory-ci").first).to_be_visible()
     expect(page.get_by_text("Dropped noise:")).to_be_visible()
     page.wait_for_timeout(_BEAT_MS)
 
+    page.get_by_role("button", name="Intake rules").click()
     page.get_by_role("button", name="Edit intake").click()
     editor = page.get_by_label("Intake YAML")
     expect(editor).to_be_visible(timeout=30_000)
@@ -573,12 +570,9 @@ def test_channels_full_process_create_bot_signed_intake(
 
         # 3. Channels stream shows the matched rows.
         page.get_by_role("link", name="Channels", exact=True).click()
-        expect(page.get_by_role("heading", name="Channels", exact=True)).to_be_visible(
-            timeout=30_000
-        )
-        expect(page.get_by_text("pipeline_failed").first).to_be_visible()
+        expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=30_000)
         expect(page.get_by_text("factory-ci").first).to_be_visible()
-        expect(page.get_by_text("issue_opened").first).to_be_visible()
+        expect(page.get_by_text("Issue opened").first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
 
 
@@ -733,17 +727,19 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         page.get_by_role("link", name="Board", exact=True).click()
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("link", name="Channels", exact=True).click()
-        expect(page.get_by_text("pipeline_failed").first).to_be_visible(timeout=60_000)
+        expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=60_000)
         expect(page.get_by_text("factory-ci").first).to_be_visible()
-        expect(page.get_by_text("would route").first).to_be_visible()
+        expect(page.get_by_text("Would wake Lead").first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
 
-        # Health check in Channels header.
+        # Health section check.
+        page.get_by_role("button", name="Health").click()
         page.get_by_role("button", name="Check channel health for group/project").click()
         expect(page.get_by_text("merge_gate", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
 
         # Edit intake, test vs last 100, flip factory-ci live, save.
+        page.get_by_role("button", name="Intake rules").click()
         page.get_by_role("button", name="Edit intake").click()
         editor = page.get_by_label("Intake YAML")
         expect(editor).to_be_visible(timeout=30_000)

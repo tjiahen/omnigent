@@ -77,6 +77,7 @@ from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.background import OwnedProjects
 from omnigent.factory.board_scan import BoardScanDelivery
+from omnigent.factory.home_router import home_space_router_session
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -3321,7 +3322,9 @@ def create_app(
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
-            app.state.factory.start_channel_worker(app_inst)
+            app.state.factory_channel_worker_task = app.state.factory.start_channel_worker(
+                app_inst, enabled=factory_background_open
+            )
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
@@ -3601,6 +3604,11 @@ def create_app(
                 app.state.factory_retention_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await app.state.factory_retention_task
+            channel_worker_task = getattr(app.state, "factory_channel_worker_task", None)
+            if channel_worker_task is not None:
+                channel_worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await channel_worker_task
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
@@ -5913,6 +5921,14 @@ def create_app(
                 space_store, resolved_space_access, enabled=app.state.spaces_available
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
+
+        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+            # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
+            factory_runtime = getattr(app.state, "factory", None)
+            if factory_runtime is None or not app.state.spaces_available():
+                return None
+            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+
         app.include_router(
             spaces.create_spaces_router(
                 space_store,
@@ -5923,6 +5939,7 @@ def create_app(
                 space_ownership=space_ownership,
                 user_invalidations=app.state.space_socket_invalidations,
                 owner_cache_single_process=owner_cache_single_process,
+                home_router=_home_router,
             ),
             prefix="/v1",
             tags=["spaces"],

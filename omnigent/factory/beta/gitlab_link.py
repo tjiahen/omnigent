@@ -223,7 +223,7 @@ def _host_is_private(host: str) -> bool:
     try:
         answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
     except (OSError, UnicodeError):
-        return False  # Unresolvable now; the API call itself will fail.
+        return True  # Unresolvable: fail closed, never guess public.
     for answer in answers:
         sockaddr = answer[4]
         with contextlib.suppress(ValueError):
@@ -268,6 +268,8 @@ def _cleaned(body: GitLabLinkBody) -> str:
                 raise _invalid(
                     "Give the GitLab instance URL, like https://gitlab.example.com"
                 ) from None
+    if gitlab_api.host_is_metadata(host):
+        raise _invalid("That instance URL points at a cloud metadata endpoint")
     private = host.endswith(".local") or _host_is_private(host)
     if private and not body.allow_private_instance:
         raise _invalid(
@@ -406,12 +408,25 @@ def _claim_link(
     existing = _link_for(store, project_id, key)
     if existing is not None:
         return existing
+    # v0: one channel (one linked repo) per Factory project. A second
+    # repo is refused until the first is unlinked (replace flow);
+    # subgroup/multi-repo channels come later.
+    others = list_links(store, project_id, limit=LINK_LOOKUP_LIMIT, owner=True).items
+    if others:
+        raise OmnigentError(
+            "This Factory project already has a channel for "
+            f"{others[0].get('project_path') or 'another repo'}. "
+            "One channel per project for now: unlink it in Connections "
+            "to replace it with a different repo.",
+            code=ErrorCode.CONFLICT,
+        )
     binding_id = uuid.uuid4().hex
     secret = gitlab_forwarding.new_signing_secret()
     payload = {
         "v": 1,
         "claim_key": key,
         "instance_url": instance_url,
+        "allow_private_instance": body.allow_private_instance,
         "gitlab_project_id": body.gitlab_project_id,
         "project_path": (body.project_path or "").strip() or None,
         "bot_username": (body.bot_username or "").strip() or None,
@@ -482,20 +497,37 @@ def _channels_worker_enabled() -> bool:
     return os.environ.get("OMNIGENT_CHANNELS_WORKER", "").strip().lower() != "off"
 
 
-def ensure_worker(app: Any, factory: FactoryRuntime) -> None:
+def _worker_gate_open(factory: FactoryRuntime, enabled: Any) -> bool:
+    """Whether channel background work may run now. Runs no query.
+
+    The deployment background gate (when the server passes one), the
+    Factory may-be-enabled check and beta readiness must all hold, so a
+    Factory-off server does no boot scan, spawns no loop and drains
+    nothing. Turning Factory on starts work at the next webhook/startup.
+    """
+    if enabled is not None and not enabled():
+        return False
+    return factory.may_be_enabled() and factory.beta_ready()
+
+
+def ensure_worker(
+    app: Any, factory: FactoryRuntime, *, enabled: Any = None
+) -> asyncio.Task[None] | None:
     """Start the in-process intake worker once; it drains registered projects.
 
     Bounded concurrency across projects (per-project order preserved in
     ``drain_project``); every outbound call inside carries its own timeout,
     so one slow project cannot hold the queue head forever. Boot scan
     re-registers projects with durable channel work, so pending rows
-    drain after a restart without waiting for the next webhook.
+    drain after a restart without waiting for the next webhook. Returns
+    the task so the server can cancel it on shutdown; None when the
+    gate is closed or the worker is already running.
     """
     global _worker_task
-    if not _channels_worker_enabled():
-        return
+    if not _channels_worker_enabled() or not _worker_gate_open(factory, enabled):
+        return None
     if not WORKER_AUTOSTART or (_worker_task is not None and not _worker_task.done()):
-        return
+        return None
     try:
         found = channels.boot_scan(factory.beta)
         if found:
@@ -555,14 +587,16 @@ def ensure_worker(app: Any, factory: FactoryRuntime) -> None:
                 except Exception:
                     _logger.warning("Channels worker drain failed", exc_info=True)
 
-        while True:
-            if _channels_worker_enabled():
-                await asyncio.gather(
-                    *(drain_one(project_id) for project_id in channels.registered_projects())
-                )
+        while _channels_worker_enabled() and _worker_gate_open(factory, enabled):
+            await asyncio.gather(
+                *(drain_one(project_id) for project_id in channels.registered_projects())
+            )
             await asyncio.sleep(WORKER_TICK_SECONDS)
+        # Gate closed or kill switch off: exit instead of spinning; the
+        # next webhook/startup with the gate open starts a fresh worker.
 
     _worker_task = loop.create_task(run())
+    return _worker_task
 
 
 def _hash_key(value: str) -> str:
@@ -733,7 +767,12 @@ async def _create_bot_with_user_token(
             code=ErrorCode.CONFLICT,
         )
     bot_token = str(created.data["token"])
-    who = await asyncio.to_thread(gitlab_api.validate_token, binding["instance_url"], bot_token)
+    who = await asyncio.to_thread(
+        gitlab_api.validate_token,
+        binding["instance_url"],
+        bot_token,
+        allow_private=gitlab_api.binding_allows_private(binding),
+    )
     username = who.data.get("username") if isinstance(who.data, dict) else None
     if not who.ok or not username:
         raise OmnigentError(
@@ -852,7 +891,12 @@ async def _channel_health(
     elif gitlab_api.token_expired(binding):
         check("bot_token", False, "Bot token expired; reconnect or rotate it.")
     else:
-        who = await asyncio.to_thread(gitlab_api.validate_token, binding["instance_url"], token)
+        who = await asyncio.to_thread(
+            gitlab_api.validate_token,
+            binding["instance_url"],
+            token,
+            allow_private=gitlab_api.binding_allows_private(binding),
+        )
         username = who.data.get("username") if isinstance(who.data, dict) else None
         if who.ok and username:
             bot_ok = True
@@ -1240,7 +1284,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         store = beta(request)
         binding = _binding(store, caller.project.id, binding_id)
         result = await asyncio.to_thread(
-            gitlab_api.validate_token, binding["instance_url"], body.token
+            gitlab_api.validate_token,
+            binding["instance_url"],
+            body.token,
+            allow_private=gitlab_api.binding_allows_private(binding),
         )
         if result.token_rejected:
             raise _invalid("GitLab refused that token; check it and its scopes")
@@ -1633,6 +1680,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             code=code,
             redirect_uri=pending["redirect_uri"],
             code_verifier=pending["code_verifier"],
+            allow_private=gitlab_api.binding_allows_private(
+                {"instance_url": pending["instance_url"]}
+            ),
         )
         user_token = (
             exchanged.data.get("access_token") if isinstance(exchanged.data, dict) else None
@@ -1818,9 +1868,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise _invalid("The delivery is not a GitLab event")
             project_field = payload.get("project")
             gitlab_project = project_field.get("id") if isinstance(project_field, dict) else None
-            if gitlab_project is not None and (
-                type(gitlab_project) is not int or gitlab_project != binding["gitlab_project_id"]
-            ):
+            if type(gitlab_project) is not int or gitlab_project != binding["gitlab_project_id"]:
                 raise OmnigentError(
                     "The delivery is for another GitLab project",
                     code=ErrorCode.FORBIDDEN,
