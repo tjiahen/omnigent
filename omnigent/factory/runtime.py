@@ -505,6 +505,8 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
+        self._channel_worker_task: asyncio.Task[None] | None = None
+        self._channel_worker_enabled: Callable[[], bool] | None = None
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
         self._session_event_sender: SessionEventSender | None = None
@@ -2107,6 +2109,12 @@ class FactoryRuntime:
         from omnigent.factory.beta.gitlab_link import ensure_worker
 
         return ensure_worker(app, self, enabled=enabled)
+
+    async def stop_channel_worker(self) -> None:
+        """Cancel this runtime's channel intake worker on shutdown."""
+        from omnigent.factory.beta.gitlab_link import stop_worker
+
+        await stop_worker(self)
 
     def start_beta_hooks(self) -> None:
         """Join the beta features' session callbacks once, even while Factory is off.

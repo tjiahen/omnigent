@@ -68,7 +68,6 @@ _logger = logging.getLogger(__name__)
 WORKER_AUTOSTART = True
 WORKER_TICK_SECONDS = 2.0
 WORKER_MAX_PROJECTS = 4
-_worker_task: asyncio.Task[None] | None = None
 
 BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
 OAUTH_APP_KIND, OAUTH_STATE_KIND = "gitlab_oauth_app", "gitlab_oauth_state"
@@ -523,10 +522,13 @@ def ensure_worker(
     the task so the server can cancel it on shutdown; None when the
     gate is closed or the worker is already running.
     """
-    global _worker_task
-    if not _channels_worker_enabled() or not _worker_gate_open(factory, enabled):
+    if enabled is not None:
+        factory._channel_worker_enabled = enabled  # type: ignore[attr-defined]
+    gate = enabled if enabled is not None else getattr(factory, "_channel_worker_enabled", None)
+    if not _channels_worker_enabled() or not _worker_gate_open(factory, gate):
         return None
-    if not WORKER_AUTOSTART or (_worker_task is not None and not _worker_task.done()):
+    existing = getattr(factory, "_channel_worker_task", None)
+    if not WORKER_AUTOSTART or (existing is not None and not existing.done()):
         return None
     try:
         found = channels.boot_scan(factory.beta)
@@ -587,7 +589,7 @@ def ensure_worker(
                 except Exception:
                     _logger.warning("Channels worker drain failed", exc_info=True)
 
-        while _channels_worker_enabled() and _worker_gate_open(factory, enabled):
+        while _channels_worker_enabled() and _worker_gate_open(factory, gate):
             await asyncio.gather(
                 *(drain_one(project_id) for project_id in channels.registered_projects())
             )
@@ -595,8 +597,19 @@ def ensure_worker(
         # Gate closed or kill switch off: exit instead of spinning; the
         # next webhook/startup with the gate open starts a fresh worker.
 
-    _worker_task = loop.create_task(run())
-    return _worker_task
+    task = loop.create_task(run())
+    factory._channel_worker_task = task  # type: ignore[attr-defined]
+    return task
+
+
+async def stop_worker(factory: FactoryRuntime) -> None:
+    """Cancel *factory*'s channel intake worker on shutdown, if running."""
+    task = getattr(factory, "_channel_worker_task", None)
+    factory._channel_worker_task = None  # type: ignore[attr-defined]
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 def _hash_key(value: str) -> str:

@@ -1254,12 +1254,11 @@ async def test_channels_worker_env_off_starts_nothing(
 
     scanned: list[bool] = []
     monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
-    monkeypatch.setattr(gitlab_link, "_worker_task", None)
     monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
     monkeypatch.setenv("OMNIGENT_CHANNELS_WORKER", "off")
     factory = SimpleNamespace(beta=object())
     gitlab_link.ensure_worker(SimpleNamespace(state=SimpleNamespace()), factory)  # type: ignore[arg-type]
-    assert scanned == [] and gitlab_link._worker_task is None
+    assert scanned == [] and getattr(factory, "_channel_worker_task", None) is None
     assert gitlab_link._channels_worker_enabled() is False
     monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER")
     assert gitlab_link._channels_worker_enabled() is True

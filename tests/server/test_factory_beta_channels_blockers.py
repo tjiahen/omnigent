@@ -915,16 +915,20 @@ async def test_worker_gate_closed_scans_and_spawns_nothing(
 
     scanned: list[bool] = []
     monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
-    monkeypatch.setattr(gitlab_link, "_worker_task", None)
     monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
     monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER", raising=False)
+    gate_open = False
     factory = SimpleNamespace(beta=object(), may_be_enabled=lambda: True, beta_ready=lambda: True)
+    fake_app = SimpleNamespace(state=SimpleNamespace())
     task = gitlab_link.ensure_worker(
-        SimpleNamespace(state=SimpleNamespace()),
+        fake_app,
         factory,
-        enabled=lambda: False,  # type: ignore[arg-type]
+        enabled=lambda: gate_open,  # type: ignore[arg-type]
     )
-    assert task is None and scanned == [] and gitlab_link._worker_task is None
+    assert task is None and scanned == []
+    assert getattr(factory, "_channel_worker_task", None) is None
+    # Subsequent webhook calls without enabled= must still obey the saved gate.
+    assert gitlab_link.ensure_worker(fake_app, factory) is None and scanned == []  # type: ignore[arg-type]
     factory_off = SimpleNamespace(
         beta=object(), may_be_enabled=lambda: False, beta_ready=lambda: True
     )
@@ -934,6 +938,24 @@ async def test_worker_gate_closed_scans_and_spawns_nothing(
         enabled=lambda: True,  # type: ignore[arg-type]
     )
     assert task is None and scanned == []
+    # When the gate opens, separate runtimes track independent tasks and stop cleanly.
+    gate_open = True
+    factory2 = SimpleNamespace(beta=object(), may_be_enabled=lambda: True, beta_ready=lambda: True)
+    task1 = gitlab_link.ensure_worker(fake_app, factory)  # type: ignore[arg-type]
+    task2 = gitlab_link.ensure_worker(
+        SimpleNamespace(state=SimpleNamespace()),
+        factory2,  # type: ignore[arg-type]
+        enabled=lambda: True,  # type: ignore[arg-type]
+    )
+    try:
+        assert task1 is not None and task2 is not None and task1 is not task2
+        assert getattr(factory, "_channel_worker_task", None) is task1
+        assert getattr(factory2, "_channel_worker_task", None) is task2
+    finally:
+        await gitlab_link.stop_worker(factory)  # type: ignore[arg-type]
+        await gitlab_link.stop_worker(factory2)  # type: ignore[arg-type]
+    assert getattr(factory, "_channel_worker_task", None) is None
+    assert getattr(factory2, "_channel_worker_task", None) is None
 
 
 def test_metadata_goog_always_blocked() -> None:
