@@ -2015,6 +2015,16 @@ class FactoryRuntime:
         if tools.TOOLS:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
+    def start_channel_worker(self, app: Any) -> None:
+        """Start the Channels intake worker at server startup.
+
+        Boot scan re-registers projects with pending channel rows so a
+        restart drains them without waiting for the next webhook.
+        """
+        from omnigent.factory.beta.gitlab_link import ensure_worker
+
+        ensure_worker(app, self)
+
     def start_beta_hooks(self) -> None:
         """Join the beta features' session callbacks once, even while Factory is off.
 

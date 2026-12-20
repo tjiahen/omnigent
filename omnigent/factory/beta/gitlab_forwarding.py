@@ -707,6 +707,27 @@ def _escalate(
     return {"decision": "escalated", "reason": "attempt_cap", "escalation": evidence}
 
 
+def _revoked(binding: dict[str, Any]) -> bool:
+    """Bot token explicitly removed: pending live actions must not act."""
+    return binding.get("token_state") == "removed"
+
+
+def _budget_outcome(
+    factory: FactoryRuntime, project: Project, action: str
+) -> dict[str, Any] | None:
+    """Reserve one daily wake, or the dropped outcome when spent."""
+    if action != "lead_forward":
+        return None
+    cap = channels.budget_wakes_per_day(project)
+    if cap is None or channels.reserve_wake(factory.beta, project.id, cap):
+        return None
+    return {
+        "decision": "dropped",
+        "reason": "budget_exceeded",
+        "escalation": {"cap": cap, "needs_you": True, "budget": True},
+    }
+
+
 def _flush_batch(
     factory: FactoryRuntime,
     project: Project,
@@ -720,10 +741,15 @@ def _flush_batch(
     if (
         current is None
         or current.mode != "live"
+        or _revoked(binding)
         or channels.hard_rule_reason(latest, binding.get("bot_username"))
     ):
         channels.finish_batch(
-            factory.beta, project.id, batch, decision="dropped", reason="suppressed_by_mode"
+            factory.beta,
+            project.id,
+            batch,
+            decision="dropped",
+            reason="revoked" if _revoked(binding) else "suppressed_by_mode",
         )
         return
     batch = {
@@ -751,6 +777,10 @@ def _flush_batch(
             )
             channels.finish_batch(factory.beta, project.id, batch, **outcome)
             return
+    budget = _budget_outcome(factory, project, batch["action"])
+    if budget is not None:
+        channels.finish_batch(factory.beta, project.id, batch, **budget)
+        return
     outcome = _act(
         factory,
         project,
@@ -765,6 +795,8 @@ def _flush_batch(
         lead_deliver=lead_deliver,
     )
     if outcome.pop("retryable", False):
+        if batch["action"] == "lead_forward":
+            channels.refund_wake(factory.beta, project.id)
         channels.retry_batch(factory.beta, project.id, batch, outcome["reason"])
         return
     if outcome.get("decision") == "routed" and batch.get("action") == "lead_forward":
@@ -835,6 +867,7 @@ def _channels_stage(
     if (
         current is None
         or current.mode != "live"
+        or _revoked(binding)
         or channels.hard_rule_reason(event, binding.get("bot_username"))
     ):
         channels.finish_event(
@@ -842,7 +875,7 @@ def _channels_stage(
             project.id,
             claim["key"],
             decision="dropped",
-            reason="suppressed_by_mode",
+            reason="revoked" if _revoked(binding) else "suppressed_by_mode",
             channels_done=True,
             legacy_done=True,
             suppress_legacy=True,
@@ -914,6 +947,18 @@ def _channels_stage(
                 **outcome,
             )
             return True
+    budget = _budget_outcome(factory, project, rule.action)
+    if budget is not None:
+        channels.finish_event(
+            store,
+            project.id,
+            claim["key"],
+            channels_done=True,
+            legacy_done=True,
+            suppress_legacy=True,
+            **budget,
+        )
+        return True
     outcome = _act(
         factory,
         project,
@@ -928,6 +973,8 @@ def _channels_stage(
         lead_deliver=lead_deliver,
     )
     if outcome.pop("retryable", False):
+        if rule.action == "lead_forward":
+            channels.refund_wake(store, project.id)
         channels.schedule_retry(
             store,
             project.id,
