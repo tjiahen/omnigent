@@ -264,3 +264,169 @@ async def test_approved_queued_suppressed_on_unlink(
     row = channel_outbox.send_row(factory.beta, factory.project(project), queued["outbox_id"])
     assert row["state"] == "suppressed"
     assert _notes(requests) == []
+
+
+class _OutboxStore:
+    """FakeStore plus audit capture, from the blockers suite."""
+
+    def __init__(self) -> None:
+        from tests.server.test_factory_beta_channels_blockers import _FakeStore
+
+        self._inner = _FakeStore()
+        self.docs = self._inner.docs
+        self.audits: list[dict[str, Any]] = []
+        self.outbox_gets = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def get_doc(self, project_id: str, kind: str, key: str) -> Any:
+        if kind == channel_outbox.OUTBOX_KIND:
+            self.outbox_gets += 1
+        return self._inner.get_doc(project_id, kind, key)
+
+    def append_events(self, project_id: str, stream: str, payloads: Any) -> int:
+        self.audits.extend(payloads)
+        return len(payloads)
+
+
+def _outbox_project() -> Any:
+    return SimpleNamespace(id="p1", config={})
+
+
+def _seed_destination(store: _OutboxStore) -> None:
+    store.put_doc(
+        "p1",
+        "gitlab_binding",
+        "b1",
+        {
+            "v": 1,
+            "instance_url": "https://gitlab.example.com",
+            "gitlab_project_id": 42,
+            "project_path": "group/project",
+            "service_token": "token",
+        },
+    )
+    store.put_doc(
+        "p1",
+        "gitlab_ticket",
+        "m1",
+        {
+            "v": 1,
+            "ticket_id": "t1",
+            "kind": "issue",
+            "entity_number": 7,
+            "binding_id": "b1",
+            "url": "https://gitlab.example.com/group/project/-/issues/7",
+        },
+    )
+
+
+def _seed_row(store: _OutboxStore, row_id: str, **overrides: Any) -> dict[str, Any]:
+    row = {
+        "v": 1,
+        "id": row_id,
+        "ticket_id": "t1",
+        "binding_id": "b1",
+        "kind": "issue",
+        "entity_number": 7,
+        "url": "https://gitlab.example.com/group/project/-/issues/7",
+        "body": "hello",
+        "original_body": "hello",
+        "edited": False,
+        "state": "pending_draft",
+        "attempts": 0,
+        "next_retry_at": None,
+        "created_at": 1,
+        "updated_at": 1,
+    }
+    row.update(overrides)
+    store.put_doc("p1", channel_outbox.OUTBOX_KIND, row_id, row)
+    return row
+
+
+def test_enqueue_and_approve_register_project_durably(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restart boot scan must find outbox work: registry is written with store."""
+    store = _OutboxStore()
+    _seed_destination(store)
+    row = channel_outbox.enqueue(
+        store,
+        _outbox_project(),
+        ticket_id="t1",
+        body="hi",
+        actor_role="lead",
+        session_id="s1",
+    )
+    assert any(kind == "channel_registry" for kind, _ in store.docs)
+    # Approve (send fails for missing token path is fine) re-registers.
+    store.docs = {k: v for k, v in store.docs.items() if k[0] != "channel_registry"}
+    store._inner.docs = store.docs
+    monkeypatch.setattr(
+        channel_outbox,
+        "send_row",
+        lambda *a, **k: {**row, "state": "approved", "last_error": None},
+    )
+    channel_outbox.approve(store, _outbox_project(), row["id"], actor="alice")
+    assert any(kind == "channel_registry" for kind, _ in store.docs)
+
+
+def test_approve_only_pending_or_retryable_failed_and_no_edit_after_approval() -> None:
+    store = _OutboxStore()
+    _seed_destination(store)
+    project = _outbox_project()
+    _seed_row(store, "r-approved", state="approved", next_retry_at=0)
+    with pytest.raises(Exception, match="already approved"):
+        channel_outbox.approve(store, project, "r-approved", actor="bob", edited_body="changed")
+    assert store.get_doc("p1", channel_outbox.OUTBOX_KIND, "r-approved").payload["body"] == "hello"
+    _seed_row(store, "r-exhausted", state="failed", attempts=channel_outbox.MAX_SEND_ATTEMPTS)
+    with pytest.raises(Exception, match="exhausted"):
+        channel_outbox.approve(store, project, "r-exhausted", actor="bob")
+    _seed_row(store, "r-failed", state="failed", attempts=1)
+    with pytest.raises(Exception, match="already approved"):
+        channel_outbox.approve(store, project, "r-failed", actor="bob", edited_body="changed")
+
+
+def test_drain_due_caps_counts_and_never_refetches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """20 rows/tick from scanned payloads, per-row errors isolated, sent counted."""
+    store = _OutboxStore()
+    for index in range(25):
+        _seed_row(store, f"r{index:02d}", state="approved", next_retry_at=0, created_at=index)
+    attempted: list[str] = []
+
+    def fake_send(store_: Any, project: Any, row_id: str, **kwargs: Any) -> dict[str, Any]:
+        attempted.append(row_id)
+        if row_id == "r01":
+            raise RuntimeError("boom")
+        if row_id == "r02":
+            return {"id": row_id, "state": "suppressed"}
+        return {"id": row_id, "state": "sent"}
+
+    monkeypatch.setattr(channel_outbox, "send_row", fake_send)
+    store.outbox_gets = 0
+    sent = channel_outbox.drain_due(store, _outbox_project())
+    assert len(attempted) == 20  # cap per tick, oldest first
+    assert attempted[0] == "r00"
+    assert sent == 18  # one raised, one suppressed: neither counts as sent
+    assert store.outbox_gets == 0  # scanned payloads, no N+1 refetch
+
+
+def test_terminal_outcomes_are_audited(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Suppressed and stale-sending rows leave an audit record, not silence."""
+    store = _OutboxStore()
+    _seed_destination(store)
+    project = _outbox_project()
+    _seed_row(store, "r-suppressed", state="approved", next_retry_at=0)
+    monkeypatch.setattr(channel_outbox.channels, "outbound_mode", lambda p: "off")
+    row = channel_outbox.send_row(store, project, "r-suppressed")
+    assert row["state"] == "suppressed"
+    assert any(a["action"] == "outbound_suppressed" for a in store.audits)
+    monkeypatch.setattr(channel_outbox.channels, "outbound_mode", lambda p: "draft")
+    _seed_row(store, "r-stale", state="sending", sending_since=1)
+    channel_outbox.drain_due(store, project)
+    stale = store.get_doc("p1", channel_outbox.OUTBOX_KIND, "r-stale").payload
+    assert stale["state"] == "outcome_unknown"
+    assert any(a["action"] == "outbound_outcome_unknown" for a in store.audits)

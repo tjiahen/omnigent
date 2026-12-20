@@ -26,8 +26,8 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.kinds import EVENT_STREAMS
+from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, WORKSPACE_SCOPE, BetaCapError
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
@@ -41,6 +41,25 @@ BATCH_KIND = "channel_batch"
 INDEX_KIND = "channel_index"
 BUILT_IN_ACTIONS = frozenset({"ticket", "lead", "ignore"})
 RULE_KEYS = frozenset({"name", "mode", "when", "do", "batch", "max_attempts"})
+#: Factory events a rule may name; anything else is a typo that would
+#: silently never fire. ``merge_request_*`` is an alias for ``mr_*``.
+KNOWN_EVENTS = frozenset(
+    {
+        "issue_opened",
+        "issue_closed",
+        "issue_updated",
+        "mr_opened",
+        "mr_approved",
+        "mr_unapproved",
+        "mr_merged",
+        "mr_closed",
+        "mr_updated",
+        "pipeline_failed",
+        "pipeline_succeeded",
+        "pipeline_updated",
+        "note_created",
+    }
+)
 MAX_YAML_BYTES = 16_000
 STREAM_SCAN_MAX = 1_000
 BATCH_WINDOW_MIN, BATCH_WINDOW_MAX = 10, 86_400
@@ -53,9 +72,7 @@ DUE_PAGE = 200
 INDEX_SCAN_MAX = 1_000
 EVICT_BATCH_MAX = 100
 EVICT_SCAN_TAIL = 1_000
-TERMINAL_DECISIONS = frozenset(
-    {"observed", "would_route", "would_batch", "dropped", "coalesced"}
-)
+TERMINAL_DECISIONS = frozenset({"observed", "would_route", "would_batch", "dropped", "coalesced"})
 # Projects with pending work this process has seen; the worker drains these.
 # A durable workspace registry mirrors the set, so a restart boot scan
 # re-registers projects with pending rows without the next webhook.
@@ -68,8 +85,11 @@ def register_project(project_id: str, store: Any = None) -> None:
     if store is not None:
         try:
             store.put_doc(
-                WORKSPACE_SCOPE, REGISTRY_KIND, _hash(project_id),
-                {"v": 1, "project_id": project_id}, insert_only=True,
+                WORKSPACE_SCOPE,
+                REGISTRY_KIND,
+                _hash(project_id),
+                {"v": 1, "project_id": project_id},
+                insert_only=True,
             )
         except Exception:
             _logger.warning("Couldn't write channel registry entry", exc_info=True)
@@ -220,7 +240,7 @@ def _validate_cel_names(expression: str) -> None:
     """
     if len(expression) > CEL_MAX_LENGTH:
         raise ValueError(f"when is too long (max {CEL_MAX_LENGTH} characters)")
-    if "matches(" in expression.replace(" ", ""):
+    if re.search(r"\bmatches\s*\(", expression):
         raise ValueError("when may not use matches(); regex is unbounded in v0")
     without_strings = re.sub(r"'[^']*'|\"[^\"]*\"", "''", expression)
     paths = re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", without_strings)
@@ -252,6 +272,29 @@ def _unknown(text: str, where: str, keys: set[Any]) -> ValueError:
 OUTBOUND_MODES = ("draft", "auto", "off")
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses duplicate mapping keys instead of last-wins."""
+
+
+def _construct_unique_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in mapping
+        except TypeError:
+            duplicate = False
+        if duplicate:
+            raise ValueError(f"Intake YAML has a duplicate key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
 def parse_intake_yaml(text: object) -> dict[str, Rule]:
     """Validated rules by event type from intake YAML text."""
     return parse_intake_config(text)[0]
@@ -270,7 +313,7 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
     if len(text.encode()) > MAX_YAML_BYTES:
         raise ValueError(f"Intake YAML can be at most {MAX_YAML_BYTES} bytes")
     try:
-        document = yaml.safe_load(text)
+        document = yaml.load(text, Loader=_UniqueKeyLoader)
     except yaml.YAMLError as error:
         raise ValueError(f"Intake YAML does not parse: {error}") from error
     if not isinstance(document, dict):
@@ -299,6 +342,7 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
     if not isinstance(gitlab, dict):
         raise ValueError("intake.gitlab must map event types to rules")
     rules: dict[str, Rule] = {}
+    seen_names: set[str] = set()
     for event_type, raw in gitlab.items():
         if not isinstance(event_type, str) or not isinstance(raw, dict):
             raise ValueError("Each intake.gitlab rule must be a mapping")
@@ -339,6 +383,15 @@ def parse_intake_config(text: object) -> tuple[dict[str, Rule], str]:
         if type(max_attempts) is not int or not 1 <= max_attempts <= 10:
             raise ValueError(f"Rule {event_type}: max_attempts must be 1 to 10")
         event_type = event_type.replace("merge_request_", "mr_", 1)
+        if event_type not in KNOWN_EVENTS:
+            raise ValueError(
+                f"Rule {event_type}: unknown event; use one of {sorted(KNOWN_EVENTS)}"
+            )
+        if event_type in rules:
+            raise ValueError(f"duplicate rule for event {event_type} (mr_/merge_request_ alias?)")
+        if name.strip() in seen_names:
+            raise ValueError(f"duplicate rule name {name.strip()!r}")
+        seen_names.add(name.strip())
         rules[event_type] = Rule(
             event_type, name.strip(), mode, when, do.strip(), batch_window, batch_max, max_attempts
         )
@@ -457,7 +510,9 @@ def refund_wake(store: Any, project_id: str) -> None:
     """Give back a reserved wake that provably never landed."""
     key = _budget_key(now_seconds() // 86_400)
     store.update_doc(
-        project_id, INDEX_KIND, key,
+        project_id,
+        INDEX_KIND,
+        key,
         lambda payload: {"v": 1, "used": max(0, int(payload.get("used") or 0) - 1)},
     )
 
@@ -704,7 +759,9 @@ def evict_oldest_terminal(
     after: str | None = None
     try:
         while True:
-            page = store.list_docs(project_id, INDEX_KIND, prefix="s:", after=after, limit=PAGE_MAX)
+            page = store.list_docs(
+                project_id, INDEX_KIND, prefix="s:", after=after, limit=PAGE_MAX
+            )
             tail.extend(
                 (doc.key, doc.payload["event_key"])
                 for doc in page.items
@@ -723,16 +780,26 @@ def evict_oldest_terminal(
         doc = docs.get(key)
         if doc is None:
             candidates.append(
-                {"index_key": index_key, "key": key, "orphan": True, "binding_id": None,
-                 "created_at": 0, "seq": 0}
+                {
+                    "index_key": index_key,
+                    "key": key,
+                    "orphan": True,
+                    "binding_id": None,
+                    "created_at": 0,
+                    "seq": 0,
+                }
             )
         elif _is_terminal(doc.payload):
             candidates.append(
-                {"index_key": index_key, "key": key, "orphan": False,
-                 "binding_id": doc.payload.get("binding_id"),
-                 "created_at": doc.payload.get("created_at") or 0,
-                 "seq": doc.payload.get("seq") or 0,
-                 "payload": doc.payload}
+                {
+                    "index_key": index_key,
+                    "key": key,
+                    "orphan": False,
+                    "binding_id": doc.payload.get("binding_id"),
+                    "created_at": doc.payload.get("created_at") or 0,
+                    "seq": doc.payload.get("seq") or 0,
+                    "payload": doc.payload,
+                }
             )
     # Oldest first (stream index key descending), then same-binding first.
     candidates.sort(key=lambda item: item["index_key"], reverse=True)
@@ -751,11 +818,12 @@ def evict_oldest_terminal(
                 evicted += 1
             else:
                 # Restore the claimed row so it is not stuck evicting.
+                restored_state = item["payload"].get("state")
                 store.update_doc(
                     project_id,
                     EVENT_KIND,
                     item["key"],
-                    lambda payload: {**payload, "state": item["payload"].get("state")},
+                    lambda payload, state=restored_state: {**payload, "state": state},
                 )
         except Exception:
             _logger.warning("Couldn't evict a terminal channel event", exc_info=True)
@@ -834,8 +902,9 @@ def ensure_index(store: Any, project_id: str) -> None:
                 f"b:{item['business_key']}",
                 {"external_id": item.get("external_id"), "event_key": item["key"]},
             )
-        if item.get("decision") in ("would_route", "would_batch") and item.get("rule"):
-            observe[item["rule"]] = observe.get(item["rule"], 0) + 1
+        if item.get("decision") in ("would_route", "would_batch") and item.get("rule_fingerprint"):
+            fingerprint = item["rule_fingerprint"]
+            observe[fingerprint] = observe.get(fingerprint, 0) + 1
         entity = item.get("entity_key") or ""
         if item.get("type") == "pipeline_succeeded":
             _reset_attempts(store, project_id, entity)
@@ -861,8 +930,8 @@ def ensure_index(store: Any, project_id: str) -> None:
             )
         elif item.get("decision") == "escalated" and item.get("rule"):
             mark_escalated(store, project_id, item["rule"], entity)
-    for rule_name, count in observe.items():
-        _index_put(store, project_id, f"o:{_hash(rule_name)}", {"count": count})
+    for fingerprint, count in observe.items():
+        _index_put(store, project_id, f"o:{fingerprint}", {"count": count})
     for batch in _scan_all_docs(store, project_id, BATCH_KIND):
         if batch.get("state") in ("pending", "flushing", "stamping"):
             due = max(int(batch.get("flush_at") or 0), int(batch.get("next_retry_at") or 0))
@@ -934,14 +1003,31 @@ def _reset_attempts(store: Any, project_id: str, entity_key: str) -> None:
     _update_attempt_state(store, project_id, entity_key, lambda _by_rule: {})
 
 
-def observe_count(store: Any, project_id: str, rule_name: str) -> int:
+def rule_fingerprint(rule: Rule) -> str:
+    """Observe-proof identity: event+name+when+do+batch (mode excluded).
+
+    Evidence gathered in observe only proves the exact rule that was
+    observed; editing when/do/batch (or renaming) resets the proof, so
+    a changed rule must be observed again before it may go live.
+    """
+    return _hash(
+        rule.event_type,
+        rule.name,
+        rule.when or "",
+        rule.do,
+        rule.batch_window or 0,
+        rule.batch_max,
+    )
+
+
+def observe_count(store: Any, project_id: str, rule: Rule) -> int:
     ensure_index(store, project_id)
-    doc = store.get_doc(project_id, INDEX_KIND, f"o:{_hash(rule_name)}")
+    doc = store.get_doc(project_id, INDEX_KIND, f"o:{rule_fingerprint(rule)}")
     return int(doc.payload.get("count") or 0) if doc is not None else 0
 
 
-def _bump_observe_count(store: Any, project_id: str, rule_name: str) -> None:
-    key = f"o:{_hash(rule_name)}"
+def _bump_observe_count(store: Any, project_id: str, rule: Rule) -> None:
+    key = f"o:{rule_fingerprint(rule)}"
     for _ in range(10):
         if store.update_doc(
             project_id,
@@ -969,9 +1055,12 @@ def enqueue_delivery(
     """
     try:
         source = event.get("source") or "unknown"
+        # Only the digest is stored: the raw header is unbounded,
+        # sender-chosen text and must not land in documents or views.
         external_id = (
-            delivery_id
-            or hashlib.sha256(
+            hashlib.sha256(delivery_id.encode()).hexdigest()
+            if delivery_id
+            else hashlib.sha256(
                 f"{event.get('entity_kind')}|{event.get('entity_number')}|{event.get('commit')}"
                 f"|{time.time()}".encode()
             ).hexdigest()
@@ -982,7 +1071,7 @@ def enqueue_delivery(
         )
         pending_event = dict(event)
         if pending_event.get("confidential"):
-            pending_event.update(title="", body="", url="")
+            pending_event.update(title="", body="", url="", labels=[])
         pending_event["body"] = (pending_event.get("body") or "")[:8000]
         payload = {
             "v": 1,
@@ -1110,6 +1199,7 @@ def decide_and_record(
         "gate_decision": outcome["decision"],
         "reason": outcome["reason"],
         "rule": outcome["rule"],
+        "rule_fingerprint": rule_fingerprint(rule) if rule is not None else None,
         "mode": outcome["mode"],
         "action": outcome["action"],
         "rule_do": rule.do if rule is not None else None,
@@ -1123,8 +1213,8 @@ def decide_and_record(
         "event": event_summary(event, context["event"]["type"]),
     }
     update_event(store, project.id, claim["key"], **fields)
-    if outcome["decision"] in ("would_route", "would_batch") and outcome["rule"]:
-        _bump_observe_count(store, project.id, outcome["rule"])
+    if outcome["decision"] in ("would_route", "would_batch") and rule is not None:
+        _bump_observe_count(store, project.id, rule)
     if context["event"]["type"] == "pipeline_succeeded":
         _reset_attempts(store, project.id, claim["payload"].get("entity_key") or "")
     return {**claim, "payload": {**claim["payload"], **fields}, "rule": rule, "version": version}
@@ -1412,6 +1502,10 @@ def join_batch(
             continue
         if any(item.get("event_key") == claim["key"] for item in batch.get("events") or []):
             return {**batch, "key": key}
+        if len(batch.get("events") or []) >= int(batch.get("max") or rule.batch_max):
+            # Full: refuse the append (caller retries into the next
+            # batch) instead of growing this payload past its max.
+            return None
         captured: dict[str, Any] = {}
 
         def append(
@@ -1422,6 +1516,8 @@ def join_batch(
                 return None
             if any(item.get("event_key") == claim["key"] for item in payload.get("events") or []):
                 captured.update(payload)
+                return None
+            if len(payload.get("events") or []) >= int(payload.get("max") or rule.batch_max):
                 return None
             updated = {
                 **payload,
@@ -1869,8 +1965,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ]
             store = request.app.state.factory.beta
             observe_counts = {
-                rule.name: observe_count(store, caller.project.id, rule.name)
-                for rule in newly_live
+                rule.name: observe_count(store, caller.project.id, rule) for rule in newly_live
             }
             unproven = [rule.name for rule in newly_live if observe_counts[rule.name] == 0]
             if newly_live and (len(newly_live) > 1 or unproven) and not body.confirm_multi_live:
@@ -1945,8 +2040,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ]
             store = request.app.state.factory.beta
             observe_counts = {
-                rule.name: observe_count(store, caller.project.id, rule.name)
-                for rule in newly_live
+                rule.name: observe_count(store, caller.project.id, rule) for rule in newly_live
             }
             unproven = [rule.name for rule in newly_live if observe_counts[rule.name] == 0]
             if newly_live and (len(newly_live) > 1 or unproven) and not confirm:
@@ -2037,7 +2131,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.factory.beta import channel_outbox
 
         def load() -> dict[str, Any]:
-            register_project(caller.project.id)
+            register_project(caller.project.id, request.app.state.factory.beta)
             return {
                 "items": channel_outbox.list_rows(
                     request.app.state.factory.beta, caller.project.id

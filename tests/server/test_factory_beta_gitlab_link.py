@@ -580,7 +580,7 @@ async def test_service_account_validation_and_webhook_signing(
     """Invalid token is refused unstored; valid stores bot; webhook signs."""
     import httpx
 
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
     binding = (await _link(client, project, bot_username="wrong-name")).json()
     assert binding["webhook_secret"].startswith("whsec_")
 
@@ -1053,3 +1053,154 @@ async def test_channel_repair_dead_bot_needs_consent(
     repaired = (await client.post(f"{health_url}/repair")).json()
     assert repaired["steps"][0]["ok"] is False
     assert repaired["steps"][0]["action"] == "paste_token"
+
+
+def test_normalize_coerces_malformed_border_types() -> None:
+    """Wrong-typed GitLab fields become safe defaults, never crashes or leaks."""
+    event = gitlab_forwarding.normalize_gitlab_event(
+        {
+            "object_kind": "pipeline",
+            "user": "dev",
+            "project": "group/project",
+            "commit": "not-a-dict",
+            "labels": [{"title": "bug"}, {"title": 7}, "plain", None],
+            "object_attributes": {
+                "id": "555",
+                "status": "failed",
+                "sha": 123,
+                "ref": ["feature"],
+                "confidential": "false",
+                "draft": "yes",
+            },
+            "merge_request": {"iid": "9", "title": 42, "url": None},
+            "builds": [
+                {"name": "test", "status": "failed"},
+                {"name": None, "status": "failed"},
+                {"name": 7, "status": "failed"},
+                "junk",
+            ],
+        }
+    )
+    assert event["type"] == "pipeline_failed"
+    assert event["run_id"] == 555 and event["entity_number"] == 9
+    assert event["failed_jobs"] == ["test"]
+    assert event["labels"] == ["bug"]
+    assert event["actor"] == event["branch"] == event["commit"] == ""
+    assert event["title"] == event["url"] == "" and event["project_ref"] == ""
+    # Only a real JSON true is confidential/draft; strings don't coerce.
+    assert event["confidential"] is False and event["draft"] is False
+    # Non-dict containers and bool ids are refused, not crashed on.
+    junk = gitlab_forwarding.normalize_gitlab_event(
+        {"object_kind": 7, "object_attributes": [1], "user": [1], "labels": "bug"}
+    )
+    assert junk["type"] == "unmapped_event" and junk["entity_number"] is None
+    bool_id = gitlab_forwarding.normalize_gitlab_event(
+        {"object_kind": "issue", "object_attributes": {"iid": True, "action": "open"}}
+    )
+    assert bool_id["entity_number"] is None
+
+
+def test_confidential_pipeline_parent_fields_are_not_readded() -> None:
+    """A confidential pipeline/MR parent must not re-add title or url."""
+    payload = _pipeline()
+    payload["object_attributes"]["confidential"] = True
+    event = gitlab_forwarding.normalize_gitlab_event(payload)
+    assert event["confidential"] is True
+    assert event["title"] == event["body"] == event["url"] == ""
+    assert event["labels"] == []
+    payload = _pipeline()
+    payload["merge_request"]["confidential"] = True
+    event = gitlab_forwarding.normalize_gitlab_event(payload)
+    assert event["confidential"] is True
+    assert event["title"] == event["url"] == ""
+
+
+@pytest.mark.asyncio
+async def test_webhook_body_cap_stops_the_stream_before_buffering() -> None:
+    """Oversize deliveries are refused mid-stream, not after a full buffer."""
+    consumed: list[int] = []
+
+    class _Request:
+        headers: dict[str, str] = {}
+
+        async def body(self) -> bytes:
+            raise AssertionError("body() buffers the whole delivery")
+
+        async def stream(self):  # type: ignore[no-untyped-def]
+            for index in range(10):
+                consumed.append(index)
+                yield b"x" * 400_000
+
+    with pytest.raises(Exception, match="too large"):
+        await gitlab_link._read_webhook_body(_Request())  # type: ignore[arg-type]
+    assert consumed == [0, 1, 2]  # stopped as soon as the cap was crossed
+
+    class _Small:
+        headers = {"content-length": "5"}
+
+        async def stream(self):  # type: ignore[no-untyped-def]
+            yield b"{}   "
+
+    assert await gitlab_link._read_webhook_body(_Small()) == b"{}   "  # type: ignore[arg-type]
+
+
+def test_oauth_state_consume_requires_the_delete_to_win() -> None:
+    """Single-use is the delete result: a racing callback that loses gets None."""
+    from types import SimpleNamespace
+
+    class _Store:
+        def __init__(self, delete_wins: bool) -> None:
+            self.delete_wins = delete_wins
+
+        def get_doc(self, project_id: str, kind: str, key: str) -> Any:
+            return SimpleNamespace(payload={"v": 1, "user_id": "alice"})
+
+        def delete_doc(self, project_id: str, kind: str, key: str) -> bool:
+            return self.delete_wins
+
+    assert gitlab_link._consume_oauth_state(_Store(True), "p1", "k") == {
+        "v": 1,
+        "user_id": "alice",
+    }
+    assert gitlab_link._consume_oauth_state(_Store(False), "p1", "k") is None
+
+
+def test_gitlab_list_calls_ask_for_a_full_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Webhook/protected-branch lists must not silently stop at 20."""
+    from omnigent.factory.beta import gitlab_api
+
+    urls: list[str] = []
+
+    def fake_call(method: str, url: str, token: str, **kwargs: Any) -> Any:
+        urls.append(url)
+        return gitlab_api.ApiResult(200, [])
+
+    monkeypatch.setattr(gitlab_api, "_call", fake_call)
+    binding = {
+        "instance_url": "https://gitlab.example.com",
+        "gitlab_project_id": 42,
+        "service_token": "token",
+    }
+    gitlab_api.list_webhooks(binding)
+    gitlab_api.list_protected_branches(binding)
+    assert len(urls) == 2 and all("per_page=100" in url for url in urls), urls
+
+
+@pytest.mark.asyncio
+async def test_channels_worker_env_off_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OMNIGENT_CHANNELS_WORKER=off is the operator kill switch."""
+    from types import SimpleNamespace
+
+    scanned: list[bool] = []
+    monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
+    monkeypatch.setattr(gitlab_link, "_worker_task", None)
+    monkeypatch.setattr(channels, "boot_scan", lambda store: scanned.append(True) or [])
+    monkeypatch.setenv("OMNIGENT_CHANNELS_WORKER", "off")
+    factory = SimpleNamespace(beta=object())
+    gitlab_link.ensure_worker(SimpleNamespace(state=SimpleNamespace()), factory)  # type: ignore[arg-type]
+    assert scanned == [] and gitlab_link._worker_task is None
+    assert gitlab_link._channels_worker_enabled() is False
+    monkeypatch.delenv("OMNIGENT_CHANNELS_WORKER")
+    assert gitlab_link._channels_worker_enabled() is True

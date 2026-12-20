@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +34,9 @@ PENDING_PER_ENTITY_MAX = 5
 RETRY_DELAYS = (30, 120, 600, 1800)
 MAX_SEND_ATTEMPTS = 5
 SENDING_LEASE_SECONDS = 180
+DRAIN_MAX_PER_TICK = 20
+
+_logger = logging.getLogger(__name__)
 
 
 class ReplyInput(BaseModel):
@@ -224,6 +228,7 @@ def enqueue(
         )
     if destination["confidential"]:
         raise BetaStoreError("That GitLab work item is confidential; replies are blocked")
+    channels.register_project(project.id, store)
     hour = int(time.time()) // 3600
     row_id = _hash(project.id, ticket_id, actor_role, body, hour)
     existing = _get(store, project.id, row_id)
@@ -277,7 +282,7 @@ def enqueue(
     }
     if not store.put_doc(project.id, OUTBOX_KIND, row_id, row, insert_only=True):
         return _get(store, project.id, row_id) or row
-    channels.register_project(project.id)
+    channels.register_project(project.id, store)
     return row
 
 
@@ -297,6 +302,19 @@ def _audit(store: Any, project_id: str, action: str, row: dict[str, Any], actor:
                 }
             ],
         )
+
+
+def _terminal_audit(store: Any, project_id: str, row: dict[str, Any] | None) -> None:
+    """Log + audit a terminal failed/suppressed/outcome_unknown row."""
+    if row is None or row.get("state") not in ("failed", "suppressed", "outcome_unknown"):
+        return
+    _logger.warning(
+        "Channel outbox row %s terminal: %s (%s)",
+        row.get("id"),
+        row.get("state"),
+        row.get("last_error"),
+    )
+    _audit(store, project_id, f"outbound_{row['state']}", row, row.get("approved_by"))
 
 
 def send_row(
@@ -334,6 +352,7 @@ def send_row(
                 else None
             ),
         )
+        _terminal_audit(store, project.id, updated)
         return updated or _get(store, project.id, row_id) or row
     # Destination was pinned at enqueue (what the approver saw); a later
     # ticket remap/relink must not redirect an approved reply.
@@ -358,22 +377,25 @@ def send_row(
         or not binding_matches_pin
         or (same_destination and current is not None and current["confidential"])
     ):
-        return (
-            _transition(
-                store,
-                project.id,
-                row_id,
-                lambda current_row: {
+        updated = _transition(
+            store,
+            project.id,
+            row_id,
+            lambda current_row: (
+                {
                     **current_row,
                     "state": "suppressed",
                     "last_error": "confidential_or_unbound"
                     if same_destination and current is not None and current["confidential"]
                     else "destination_changed",
                     "updated_at": int(time.time()),
-                },
-            )
-            or row
+                }
+                if current_row["state"] in ("approved", "failed")
+                else None
+            ),
         )
+        _terminal_audit(store, project.id, updated)
+        return updated or row
     row = {
         **row,
         "binding_id": pinned["binding_id"],
@@ -449,20 +471,23 @@ def send_row(
             or claimed
         )
     if reservation.status != "reserved":
-        return (
-            _transition(
-                store,
-                project.id,
-                row_id,
-                lambda current: {
+        updated = _transition(
+            store,
+            project.id,
+            row_id,
+            lambda current: (
+                {
                     **current,
                     "state": "outcome_unknown",
                     "last_error": f"ledger_{reservation.status}",
                     "updated_at": int(time.time()),
-                },
-            )
-            or claimed
+                }
+                if current["state"] == "sending"
+                else None
+            ),
         )
+        _terminal_audit(store, project.id, updated)
+        return updated or claimed
     result = gitlab_api.post_comment(
         binding, row["kind"], int(row["entity_number"]), claimed["body"]
     )
@@ -490,38 +515,44 @@ def send_row(
     retryable = result.status in (408, 429)
     if result.unconfirmed and not retryable:
         gitlab_api.record_outbound_outcome(store, project.id, ledger_id, "unconfirmed")
-        return (
-            _transition(
-                store,
-                project.id,
-                row_id,
-                lambda current: {
+        updated = _transition(
+            store,
+            project.id,
+            row_id,
+            lambda current: (
+                {
                     **current,
                     "state": "outcome_unknown",
                     "last_error": f"gitlab_{result.status or 'no_answer'}",
                     "updated_at": int(time.time()),
-                },
-            )
-            or claimed
+                }
+                if current["state"] == "sending"
+                else None
+            ),
         )
+        _terminal_audit(store, project.id, updated)
+        return updated or claimed
     gitlab_api.record_outbound_outcome(store, project.id, ledger_id, "failed")
     exhausted = attempt >= MAX_SEND_ATTEMPTS
     delay = RETRY_DELAYS[min(attempt - 1, len(RETRY_DELAYS) - 1)]
-    return (
-        _transition(
-            store,
-            project.id,
-            row_id,
-            lambda current: {
+    updated = _transition(
+        store,
+        project.id,
+        row_id,
+        lambda current: (
+            {
                 **current,
                 "state": "failed" if exhausted or not retryable else "approved",
                 "last_error": f"gitlab_{result.status}",
                 "next_retry_at": None if exhausted or not retryable else int(time.time()) + delay,
                 "updated_at": int(time.time()),
-            },
-        )
-        or claimed
+            }
+            if current["state"] == "sending"
+            else None
+        ),
     )
+    _terminal_audit(store, project.id, updated)
+    return updated or claimed
 
 
 def approve(
@@ -533,7 +564,13 @@ def approve(
     edited_body: str | None = None,
     on_token_rejected: Any = None,
 ) -> dict[str, Any]:
-    """Approve (optionally edited) and send; duplicate approve is a no-op."""
+    """Approve a draft (optionally edited) and send; duplicate is a no-op.
+
+    Only a pending draft may be approved or edited. An already-approved
+    row cannot be edited (what was approved is what sends); approving
+    it again just retries the send. A failed row may be re-approved
+    unedited while attempts remain.
+    """
     row = _get(store, project.id, row_id)
     if row is None:
         raise OmnigentError("No such outbound reply", code=ErrorCode.NOT_FOUND)
@@ -548,10 +585,35 @@ def approve(
         raise OmnigentError(
             f"Reply body must be 1-{BODY_MAX} characters", code=ErrorCode.INVALID_INPUT
         )
+    if row["state"] == "failed" and int(row.get("attempts") or 0) >= MAX_SEND_ATTEMPTS:
+        raise OmnigentError(
+            "That reply exhausted its send attempts and cannot be approved",
+            code=ErrorCode.CONFLICT,
+        )
+    if row["state"] != "pending_draft" and body is not None and body != row["body"]:
+        raise OmnigentError(
+            "That reply is already approved and cannot be edited",
+            code=ErrorCode.CONFLICT,
+        )
+    channels.register_project(project.id, store)
+    if row["state"] == "approved":
+        sent = send_row(store, project, row_id, on_token_rejected=on_token_rejected)
+        if sent.get("last_error") == "service_account_missing_or_expired":
+            raise OmnigentError(
+                "Configure a service account token first; the approved reply is queued",
+                code=ErrorCode.CONFLICT,
+            )
+        return sent
     now = int(time.time())
 
     def change(current: dict[str, Any]) -> dict[str, Any] | None:
-        if current["state"] not in ("pending_draft", "approved", "failed"):
+        if current["state"] == "failed" and int(current.get("attempts") or 0) >= (
+            MAX_SEND_ATTEMPTS
+        ):
+            return None
+        if current["state"] not in ("pending_draft", "failed"):
+            return None
+        if current["state"] != "pending_draft" and body is not None and body != current["body"]:
             return None
         return {
             **current,
@@ -608,31 +670,58 @@ def reject(store: Any, project: Any, row_id: str, *, actor: str | None) -> dict[
 
 
 def drain_due(store: Any, project: Any, *, on_token_rejected: Any = None) -> int:
-    """Send due approved rows; stale sending becomes outcome_unknown."""
+    """Send due approved rows; stale sending becomes outcome_unknown.
+
+    Works from the scanned payloads (no per-row refetch), oldest first,
+    at most DRAIN_MAX_PER_TICK rows per tick; one row's failure never
+    stops the rest. Returns how many rows actually sent.
+    """
     now = int(time.time())
+    rows: list[dict[str, Any]] = []
+    after: str | None = None
+    while len(rows) < 1000:
+        page = store.list_docs(project.id, OUTBOX_KIND, after=after, limit=PAGE_MAX)
+        rows.extend(doc.payload for doc in page.items if doc.payload.get("v") == 1)
+        if page.next_cursor is None:
+            break
+        after = page.next_cursor
+    due = [
+        row
+        for row in rows
+        if (row.get("state") == "approved" and int(row.get("next_retry_at") or 0) <= now)
+        or (
+            row.get("state") == "sending"
+            and now - int(row.get("sending_since") or now) > SENDING_LEASE_SECONDS
+        )
+    ]
+    due.sort(key=lambda row: (row.get("created_at") or 0, row.get("id") or ""))
     sent = 0
-    for view in list_rows(store, project.id, limit=1000):
-        row = _get(store, project.id, view["id"])
-        if row is None:
-            continue
-        if row["state"] == "sending" and now - int(row.get("sending_since") or now) > (
-            SENDING_LEASE_SECONDS
-        ):
-            _transition(
-                store,
-                project.id,
-                row["id"],
-                lambda current: {
-                    **current,
-                    "state": "outcome_unknown",
-                    "last_error": "sending_stale",
-                    "updated_at": int(time.time()),
-                },
-            )
-            continue
-        if row["state"] == "approved" and int(row.get("next_retry_at") or 0) <= now:
-            send_row(store, project, row["id"], on_token_rejected=on_token_rejected)
-            sent += 1
+    for row in due[:DRAIN_MAX_PER_TICK]:
+        try:
+            if row.get("state") == "sending":
+                updated = _transition(
+                    store,
+                    project.id,
+                    row["id"],
+                    lambda current: (
+                        {
+                            **current,
+                            "state": "outcome_unknown",
+                            "last_error": "sending_stale",
+                            "updated_at": int(time.time()),
+                        }
+                        if current["state"] == "sending"
+                        else None
+                    ),
+                )
+                _terminal_audit(store, project.id, updated)
+                continue
+            result = send_row(store, project, row["id"], on_token_rejected=on_token_rejected)
+            if result.get("state") == "sent":
+                sent += 1
+        except Exception:
+            _logger.warning("Channel outbox drain failed for row %s", row.get("id"), exc_info=True)
+            _audit(store, project.id, "outbound_drain_error", row, None)
     return sent
 
 
