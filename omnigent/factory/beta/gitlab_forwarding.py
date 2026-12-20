@@ -69,12 +69,9 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
         expected = (
             "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
         )
-        return any(
-            len(expected) == len(candidate) and hmac.compare_digest(expected, candidate)
-            for candidate in signature.split()
-        )
+        return any(hmac.compare_digest(expected, candidate) for candidate in signature.split())
     token = headers.get("x-gitlab-token") or headers.get("X-Gitlab-Token")
-    return bool(token) and len(secret) == len(token) and hmac.compare_digest(secret, token)
+    return bool(token) and hmac.compare_digest(secret, token)
 
 
 _ACTION_MAP = {
@@ -251,12 +248,7 @@ def drain_project(factory: FactoryRuntime, project: Project, binding_for: Any) -
     """
 
     def still_linked(binding_id: str) -> bool:
-        try:
-            binding_for(binding_id)
-        except OmnigentError as error:
-            if error.code == ErrorCode.NOT_FOUND:
-                return False
-            raise
+        binding_for(binding_id)
         return True
 
     return channels.drain_project(factory.beta, project.id, still_linked=still_linked)

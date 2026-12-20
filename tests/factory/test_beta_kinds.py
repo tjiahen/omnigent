@@ -80,6 +80,26 @@ def test_duplicate_kind_codes_are_refused() -> None:
     }
     with pytest.raises(ValueError, match="kind code 950 is shared by 'first' and 'second'"):
         kinds.check_doc_kinds(registry)
+    # Codes below the feature minimum are the store's own.
+    for code in (99, 0):
+        with pytest.raises(ValueError, match=f"kind code {code} is reserved"):
+            kinds.check_doc_kinds({"only": DocKind(code=code, cap=1, key=key)})
+
+
+def test_duplicate_and_reserved_stream_codes_are_refused() -> None:
+    """Streams sharing a code, or reusing a reserved one, would mix their events."""
+    registry = {
+        "first": EventStream(code=950, ttl_days=30),
+        "second": EventStream(code=950, ttl_days=30),
+    }
+    with pytest.raises(ValueError, match="stream code 950 is shared by 'first' and 'second'"):
+        kinds.check_event_streams(registry)
+    # 101 is retired and codes below the feature minimum are the store's own.
+    for code in (101, 99, 0):
+        with pytest.raises(ValueError, match=f"stream code {code} is reserved"):
+            kinds.check_event_streams({"only": EventStream(code=code, ttl_days=30)})
+    kinds.check_event_streams({"only": EventStream(code=950, ttl_days=30)})
+
 
 
 def test_channel_kinds_reserve_board_headroom(
@@ -109,21 +129,6 @@ def test_channel_kinds_reserve_board_headroom(
 
     # A board/ticket kind can still use the reserved headroom.
     assert store.put_doc(project, "stage_moves", f"{kinds.ID.example}:1", {"v": 1})
-
-
-def test_duplicate_and_reserved_stream_codes_are_refused() -> None:
-    """Streams sharing a code, or reusing a reserved one, would mix their events."""
-    registry = {
-        "first": EventStream(code=950, ttl_days=30),
-        "second": EventStream(code=950, ttl_days=30),
-    }
-    with pytest.raises(ValueError, match="stream code 950 is shared by 'first' and 'second'"):
-        kinds.check_event_streams(registry)
-    # 101 is retired and codes below the feature minimum are the store's own.
-    for code in (101, 99, 0):
-        with pytest.raises(ValueError, match=f"stream code {code} is reserved"):
-            kinds.check_event_streams({"only": EventStream(code=code, ttl_days=30)})
-    kinds.check_event_streams({"only": EventStream(code=950, ttl_days=30)})
 
 
 def test_channel_index_cap_fits_the_project_total_cap() -> None:

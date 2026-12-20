@@ -3322,7 +3322,7 @@ def create_app(
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
-            app.state.factory.start_channel_worker(enabled=factory_background_open)
+            app.state.factory.start_channel_worker()
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
@@ -3603,7 +3603,6 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await app.state.factory_retention_task
             if app.state.factory is not None:
-                await app.state.factory.stop_channel_worker()
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
             if app.state.factory is not None:

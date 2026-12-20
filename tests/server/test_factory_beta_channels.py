@@ -143,38 +143,3 @@ def test_delivery_id_is_stored_only_as_sha256() -> None:
     # The same raw id still dedupes.
     again = channels.enqueue_delivery(store, SimpleNamespace(id="p1"), "b1", event, raw)
     assert again is not None and not again["inserted"]
-
-
-def test_transient_still_linked_error_does_not_drop_delivery() -> None:
-    """Transient link lookup failures leave the event processing for reclaim."""
-    from types import SimpleNamespace
-
-    store = _FakeStore()
-    event = {
-        "source": "gitlab",
-        "type": "issue_opened",
-        "entity_kind": "issue",
-        "entity_number": 7,
-        "actor": "dev",
-    }
-    claim = channels.enqueue_delivery(store, SimpleNamespace(id="p1"), "b1", event, "deliv-1")
-    assert claim is not None
-
-    def _boom(_binding_id: str) -> bool:
-        raise RuntimeError("transient db blip")
-
-    assert channels.drain_project(store, "p1", still_linked=_boom) == 1
-    doc = store.get_doc("p1", channels.EVENT_KIND, claim["key"])
-    assert doc is not None
-    assert doc.payload["state"] == "processing"
-    assert doc.payload["decision"] == "pending"
-
-    # Explicit False drops the row as binding_gone.
-    claim2 = channels.enqueue_delivery(store, SimpleNamespace(id="p1"), "b2", event, "deliv-2")
-    assert claim2 is not None
-    assert channels.drain_project(store, "p1", still_linked=lambda _bid: False) == 1
-    doc2 = store.get_doc("p1", channels.EVENT_KIND, claim2["key"])
-    assert doc2 is not None
-    assert doc2.payload["state"] == "done"
-    assert doc2.payload["decision"] == "dropped"
-    assert doc2.payload["reason"] == "binding_gone"

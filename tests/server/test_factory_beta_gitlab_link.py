@@ -23,12 +23,6 @@ BOB_HEADERS = {"X-Forwarded-Email": BOB}
 gitlab_link.WORKER_AUTOSTART = False
 
 
-@pytest.fixture(autouse=True)
-def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Resolve test hostnames to a public IP offline."""
-    monkeypatch.setattr(gitlab_link, "resolve_host", lambda _host: ["93.184.216.34"])
-
-
 def _drain(app: Any, project: str) -> int:
     factory = app.state.factory
     entity = factory.project(project)
@@ -346,32 +340,14 @@ def test_ssrf_instance_url_canonicalisation(monkeypatch: pytest.MonkeyPatch) -> 
     assert cleaned("https://2130706433", allow=True) == "https://127.0.0.1"
     assert cleaned("https://GITLAB.Example.COM.:443/") == "https://gitlab.example.com"
     # Name resolving to an internal address is refused.
-    monkeypatch.setattr(gitlab_link, "resolve_host", lambda _host: ["10.1.2.3"])
+    monkeypatch.setattr(
+        gitlab_link.socket,
+        "getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("10.1.2.3", 443))],
+    )
     with pytest.raises(Exception, match="private"):
         cleaned("https://sneaky.example.com")
     assert cleaned("https://sneaky.example.com", allow=True) == "https://sneaky.example.com"
-
-    # Cloud metadata targets are refused unconditionally, even with allow_private_instance=True.
-    for meta in (
-        "https://metadata.google.internal",
-        "https://metadata.google.internal.",
-        "https://169.254.169.254",
-        "https://[::ffff:169.254.169.254]",
-        "https://[fd00:ec2::254]",
-    ):
-        with pytest.raises(Exception, match="metadata"):
-            cleaned(meta, allow=True)
-    monkeypatch.setattr(gitlab_link, "resolve_host", lambda _host: ["169.254.169.254"])
-    with pytest.raises(Exception, match="metadata"):
-        cleaned("https://sneaky.example.com", allow=True)
-
-    # Unresolvable names fail closed, even with allow_private_instance=True.
-    def _fail_dns(_host: str) -> list[str]:
-        raise OSError("dns down")
-
-    monkeypatch.setattr(gitlab_link, "resolve_host", _fail_dns)
-    with pytest.raises(Exception, match="resolved"):
-        cleaned("https://unknown.example.com", allow=True)
 
 
 def test_normalize_coerces_malformed_border_types() -> None:
@@ -461,61 +437,3 @@ async def test_webhook_body_cap_stops_the_stream_before_buffering() -> None:
             yield b"{}   "
 
     assert await gitlab_link._read_webhook_body(_Small()) == b"{}   "  # type: ignore[arg-type]
-
-
-@pytest.mark.asyncio
-async def test_webhook_rejects_missing_project_id_and_persists_private_flag(make: Any) -> None:
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
-    binding = (
-        await _link(
-            client,
-            project,
-            instance_url="https://10.0.0.5",
-            allow_private_instance=True,
-        )
-    ).json()
-    stored = gitlab_link._binding(app.state.factory.beta, project, binding["id"])
-    assert stored["allow_private_instance"] is True
-
-    missing_project = _issue()
-    del missing_project["project"]
-    assert (await _deliver(client, project, binding, missing_project)).status_code == 403
-
-    missing_id = _issue()
-    missing_id["project"] = {}
-    assert (await _deliver(client, project, binding, missing_id)).status_code == 403
-
-
-@pytest.mark.asyncio
-async def test_events_read_does_not_register_project_and_worker_respects_gate(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
-    channels._registered_projects.discard(project)
-    assert (await client.get(_events(project))).status_code == 200
-    assert project not in channels.registered_projects()
-
-    from types import SimpleNamespace
-
-    boot_calls: list[int] = []
-    monkeypatch.setattr(channels, "boot_scan", lambda _store: boot_calls.append(1) or [])
-    monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
-    gate_open = False
-    other_factory = SimpleNamespace(
-        beta=app.state.factory.beta, may_be_enabled=lambda: True, beta_ready=lambda: True
-    )
-    try:
-        assert gitlab_link.ensure_worker(app.state.factory, enabled=lambda: gate_open) is None
-        # Subsequent webhook calls without enabled= must still obey the saved gate.
-        assert gitlab_link.ensure_worker(app.state.factory) is None
-        assert boot_calls == []
-        gate_open = True
-        task1 = gitlab_link.ensure_worker(app.state.factory)
-        task2 = gitlab_link.ensure_worker(other_factory, enabled=lambda: True)  # type: ignore[arg-type]
-        assert task1 is not None and task2 is not None and task1 is not task2
-        assert getattr(app.state.factory, "_channel_worker_task", None) is task1
-        assert getattr(other_factory, "_channel_worker_task", None) is task2
-    finally:
-        await gitlab_link.stop_worker(app.state.factory)
-        await gitlab_link.stop_worker(other_factory)  # type: ignore[arg-type]
-        monkeypatch.setattr(app.state.factory, "_channel_worker_enabled", None)

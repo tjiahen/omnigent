@@ -505,8 +505,6 @@ class FactoryRuntime:
             OrderedDict()
         )
         self._stop_beta_hooks: Callable[[], None] | None = None
-        self._channel_worker_task: asyncio.Task[None] | None = None
-        self._channel_worker_enabled: Callable[[], bool] | None = None
         # Set while the server shuts down, so a late cost callback can't start a new buffer.
         self._cost_buffer_closed = False
         self._session_event_sender: SessionEventSender | None = None
@@ -2095,25 +2093,18 @@ class FactoryRuntime:
         if tools.TOOLS:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
-    def start_channel_worker(
-        self, *, enabled: Callable[[], bool] | None = None
-    ) -> asyncio.Task[None] | None:
-        """Start the channel intake worker when Factory is enabled.
+    def start_channel_worker(self) -> None:
+        """Start the channel intake worker at server startup.
 
         Observe-only: it drains queued channel events into the observe
-        stream. Checks *enabled* and the Factory beta gate before any
-        query, so while Factory is off this runs no boot scan and starts
-        no task.
+        stream. The worker itself checks the Factory beta gate before
+        any query, so while Factory is off this starts nothing; boot
+        scan re-registers projects with pending rows so a restart drains
+        them without waiting for the next webhook.
         """
         from omnigent.factory.beta.gitlab_link import ensure_worker
 
-        return ensure_worker(self, enabled=enabled)
-
-    async def stop_channel_worker(self) -> None:
-        """Cancel the channel intake worker on shutdown."""
-        from omnigent.factory.beta.gitlab_link import stop_worker
-
-        await stop_worker(self)
+        ensure_worker(self)
 
     def start_beta_hooks(self) -> None:
         """Join the beta features' session callbacks once, even while Factory is off.
