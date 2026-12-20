@@ -318,14 +318,72 @@ DOC_KINDS: dict[str, DocKind] = {
         burst=200,
         project_total_cap=40_000,
     ),
+    # A project's link to one GitLab project; its payload names the claim key.
+    # Code 121 was briefly shared with mandate_outcome in an unreleased
+    # prototype; bindings written then are unreadable as bindings and must
+    # be re-linked. Never reuse 121 for a binding again.
+    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID)),
+    # Hash of instance URL + GitLab project id, so each GitLab project is linked
+    # to one Factory project in the workspace. The URL itself is in the payload.
+    "gitlab_project": DocKind(
+        code=122,
+        cap=10_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=30,
+        held_by=HeldBy("gitlab_binding", "claim_key"),
+    ),
+    # One channel event (queued, then recorded in the observe stream), keyed
+    # by a hash of binding + source + delivery id, so a duplicate delivery
+    # dedupes on this document itself.
+    "channel_event": DocKind(
+        code=126,
+        cap=20_000,
+        key=key_format(HASH),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+    ),
+    # Channel index documents, keyed by prefixed shapes: q:<due>:<hash>
+    # queue, b:<hash> business claim, s:<inv_created>:<inv_seq>:<hash>
+    # newest-first observe stream.
+    "channel_index": DocKind(
+        code=129,
+        cap=60_000,
+        key=one_of(
+            key_format(literal("q"), external_id("due", "[0-9]{10}", "1800000000"), HASH),
+            key_format(literal("b"), HASH),
+            key_format(
+                literal("s"),
+                external_id("inv_created", "[0-9]{10}", "1800000000"),
+                external_id("inv_seq", "[0-9]{20}", "0" * 20),
+                HASH,
+            ),
+        ),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+    ),
+    # Projects with channel work, so a restart boot scan finds pending rows
+    # without waiting for the next webhook. Keyed by hash of project id.
+    "channel_registry": DocKind(
+        code=133, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=30
+    ),
 }
 
 
 def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
-    """Refuse *registry* if a claim's holder isn't one of its kinds living under a project.
+    """Refuse *registry* on duplicate codes or a claim holder outside a project.
 
-    :raises ValueError: Naming the first such claim.
+    :raises ValueError: Naming the first duplicate code or such claim.
     """
+    seen: dict[int, str] = {}
+    for name, kind in registry.items():
+        if kind.code in seen:
+            raise ValueError(
+                f"kind code {kind.code} is shared by {seen[kind.code]!r} and {name!r}"
+            )
+        seen[kind.code] = name
     for name, kind in registry.items():
         holder = kind.held_by
         if holder is not None and (

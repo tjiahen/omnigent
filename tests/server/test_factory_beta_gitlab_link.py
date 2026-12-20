@@ -1,0 +1,350 @@
+"""GitLab link and observe-only intake journeys.
+
+Guards claims, secrets, signing, dedupe and the observe stream. Nothing
+acts on an event in this slice: no Lead forward, no ticket.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+
+from omnigent.factory.beta import channels, gitlab_forwarding, gitlab_link
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.test_factory_beta import ALICE, BOB
+from tests.server.test_factory_beta import make as make
+
+BOB_HEADERS = {"X-Forwarded-Email": BOB}
+# Tests drain explicitly; no worker races, no sleeps.
+gitlab_link.WORKER_AUTOSTART = False
+
+
+def _drain(app: Any, project: str) -> int:
+    factory = app.state.factory
+    entity = factory.project(project)
+    return gitlab_forwarding.drain_project(
+        factory,
+        entity,
+        lambda binding_id: gitlab_link._binding(factory.beta, project, binding_id),
+    )
+
+
+LINK_BODY = {
+    "instance_url": "https://gitlab.example.com",
+    "gitlab_project_id": 42,
+    "project_path": "group/project",
+}
+
+
+def _links(project: str) -> str:
+    return f"/v1/projects/{project}/gitlab/links"
+
+
+def _events(project: str) -> str:
+    return f"/v1/projects/{project}/factory/channels/events"
+
+
+async def _link(client: Any, project: str, **overrides: Any) -> Any:
+    return await client.post(_links(project), json={**LINK_BODY, **overrides})
+
+
+def _issue(iid: int = 7, *, confidential: bool = False, author: str = "dev") -> dict[str, Any]:
+    return {
+        "object_kind": "issue",
+        "user": {"username": author},
+        "project": {"id": 42},
+        "labels": [{"title": "bug"}],
+        "object_attributes": {
+            "iid": iid,
+            "action": "open",
+            "title": "Broken thing",
+            "description": "It broke",
+            "url": f"https://gitlab.example.com/group/project/-/issues/{iid}",
+            "confidential": confidential,
+        },
+    }
+
+
+def _pipeline(iid: int = 9, *, status: str = "failed", run_id: int = 555) -> dict[str, Any]:
+    return {
+        "object_kind": "pipeline",
+        "user": {"username": "dev"},
+        "project": {"id": 42},
+        "object_attributes": {"id": run_id, "status": status, "sha": "a" * 40, "ref": "feature"},
+        "merge_request": {
+            "iid": iid,
+            "title": "Fix",
+            "url": f"https://gitlab.example.com/group/project/-/merge_requests/{iid}",
+        },
+        "builds": [{"name": "test", "status": "failed"}],
+    }
+
+
+async def _deliver(
+    client: Any,
+    project: str,
+    binding: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    secret: str | None = None,
+    delivery: str | None = None,
+) -> Any:
+    return await client.post(
+        f"/v1/projects/{project}/gitlab/webhooks/{binding['id']}",
+        json=payload,
+        headers={
+            "X-Gitlab-Token": secret if secret is not None else binding["webhook_secret"],
+            "X-Gitlab-Event-UUID": delivery or uuid.uuid4().hex,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_changes_links_and_second_claim_conflicts(
+    make: Any, db_uri: str
+) -> None:
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_MANAGE, actor=ALICE)
+
+    refused = await client.post(_links(project), json=LINK_BODY, headers=BOB_HEADERS)
+    assert refused.status_code == 404
+
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    assert binding["state"] == "starting"
+    # Paste secret: shown once to the owner, Standard Webhooks form.
+    assert binding["webhook_secret"].startswith("whsec_")
+    assert binding["webhook_path"].endswith(f"/gitlab/webhooks/{binding['id']}")
+
+    # Readers see sanitized metadata, never the secret.
+    listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()["data"]
+    assert listed[0]["state"] == "starting"
+    assert "webhook_secret" not in listed[0]
+
+    # Linking again returns the same link; another project claiming it is 409.
+    assert (await _link(client, project)).json()["id"] == binding["id"]
+    other = (await client.post("/v1/projects", json={"name": "Other"})).json()["id"]
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        other, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    conflict = await _link(client, other)
+    assert conflict.status_code == 409, conflict.text
+
+    # Unlink frees the claim for the other project.
+    assert (await client.delete(f"{_links(project)}/{binding['id']}")).json()["deleted"]
+    assert (await _link(client, other)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_webhook_queues_then_worker_records_observe_stream(make: Any) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+
+    bad = await _deliver(client, project, binding, _issue(), secret="wrong")
+    assert bad.status_code == 403
+
+    delivery = uuid.uuid4().hex
+    first = await _deliver(client, project, binding, _issue(), delivery=delivery)
+    assert first.status_code == 200, first.text
+    assert first.json()["status"] == "accepted"  # ack-fast; work is queued
+    # Delivery dedupe: same delivery id only bumps the duplicate count.
+    duplicate = await _deliver(client, project, binding, _issue(), delivery=delivery)
+    assert duplicate.json()["status"] == "duplicate"
+    confidential = await _deliver(client, project, binding, _issue(8, confidential=True))
+    assert confidential.json()["status"] == "accepted"
+    # Business dedupe: same failed pipeline run + commit, fresh deliveries.
+    assert (await _deliver(client, project, binding, _pipeline())).json()["status"] == "accepted"
+    assert (await _deliver(client, project, binding, _pipeline())).json()["status"] == "accepted"
+
+    # Queued, not yet recorded: pending rows are visible, nothing acted.
+    stream = (await client.get(_events(project))).json()
+    assert stream["observe_only"] is True
+    assert {item["decision"] for item in stream["items"]} == {"pending"}
+
+    assert _drain(app, project) == 4
+
+    # The verified delivery activated the link.
+    listed = (await client.get(_links(project))).json()["data"]
+    assert listed[0]["state"] == "active" and listed[0]["last_delivery_at"]
+
+    stream = (await client.get(_events(project))).json()
+    by_type = {(item["type"], item["decision"]) for item in stream["items"]}
+    assert ("issue_opened", "observed") in by_type
+    assert ("issue_opened", "dropped") in by_type  # confidential
+    assert ("pipeline_failed", "observed") in by_type
+    assert ("pipeline_failed", "coalesced") in by_type  # business dedupe
+    assert stream["dropped_count"] == 1
+    assert all(item["mode"] == "observe" and item["state"] == "done" for item in stream["items"])
+    issue = next(
+        item
+        for item in stream["items"]
+        if item["decision"] == "observed" and item["type"] == "issue_opened"
+    )
+    assert issue["duplicate_count"] == 1
+    assert issue["event"]["title"] == "Broken thing"
+    dropped = next(item for item in stream["items"] if item["decision"] == "dropped")
+    assert dropped["reason"] == "confidential"
+    assert dropped["event"]["title"] == dropped["event"]["url"] == ""
+
+    # Decision filter narrows the stream.
+    filtered = (await client.get(_events(project), params={"decision": "observed"})).json()
+    assert {item["decision"] for item in filtered["items"]} == {"observed"}
+
+    # Observe-only: no ticket was created for any event.
+    tickets = app.state.factory.tickets.list_tickets(project, limit=10)
+    items = tickets.items if hasattr(tickets, "items") else tickets
+    assert len(items) == 0
+
+
+@pytest.mark.asyncio
+async def test_restart_boot_scan_drains_pending_and_stale_claim(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1_800_000_000]
+    monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    assert (await _deliver(client, project, binding, _issue())).json()["status"] == "accepted"
+    assert (await _deliver(client, project, binding, _issue(9))).json()["status"] == "accepted"
+
+    # Simulate a crash mid-drain: one row claimed, never finished, and the
+    # in-process registry lost. Boot scan must find the project durably.
+    store = app.state.factory.beta
+    due = channels.due_events(store, project)
+    assert channels.claim_processing(store, project, due[0]["key"]) is not None
+    channels._registered_projects.discard(project)
+    assert project in channels.boot_scan(store)
+
+    # Before the stale window only the unclaimed row drains.
+    assert _drain(app, project) == 1
+    # After it, the stale claim is reclaimed and recorded exactly once.
+    clock[0] += channels.STALE_PROCESSING_SECONDS + 1
+    assert _drain(app, project) == 1
+    stream = (await client.get(_events(project))).json()
+    assert [item["decision"] for item in stream["items"]] == ["observed", "observed"]
+
+
+@pytest.mark.asyncio
+async def test_factory_off_routes_absent(make: Any) -> None:
+    _app, client, project, _ = await make("", opted_in=False, people=True)
+    assert (await client.get(_links(project))).status_code == 404
+    assert (await _link(client, project)).status_code == 404
+    assert (await client.get(_events(project))).status_code == 404
+    webhook = await client.post(
+        f"/v1/projects/{project}/gitlab/webhooks/{uuid.uuid4().hex}", json=_issue()
+    )
+    assert webhook.status_code == 404
+
+
+def test_signed_webhook_standard_vector_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standard Webhooks documented vector; tamper/stale/no-fallback fail."""
+    secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+    body = b'{"test": 2432232314}'
+    headers = {
+        "webhook-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+        "webhook-timestamp": "1614265330",
+        "webhook-signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+    }
+    monkeypatch.setattr(gitlab_forwarding.time, "time", lambda: 1614265330)
+    assert gitlab_forwarding.verify_delivery(secret, headers, body)
+    # Space-separated list: any candidate may match.
+    listed = {**headers, "webhook-signature": "v1,bogus " + headers["webhook-signature"]}
+    assert gitlab_forwarding.verify_delivery(secret, listed, body)
+    # Tampered body, stale timestamp, wrong id all fail.
+    assert not gitlab_forwarding.verify_delivery(secret, headers, b'{"test": 1}')
+    monkeypatch.setattr(gitlab_forwarding.time, "time", lambda: 1614265330 + 301)
+    assert not gitlab_forwarding.verify_delivery(secret, headers, body)
+    monkeypatch.setattr(gitlab_forwarding.time, "time", lambda: 1614265330)
+    assert not gitlab_forwarding.verify_delivery(
+        secret, {**headers, "webhook-id": "msg_other"}, body
+    )
+    # Signature present: never fall back to the plain token, even if correct.
+    forged = {
+        **headers,
+        "webhook-signature": "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "x-gitlab-token": secret,
+    }
+    assert not gitlab_forwarding.verify_delivery(secret, forged, body)
+    # Legacy plain secret still works without a signature header.
+    assert gitlab_forwarding.verify_delivery(
+        "plain-secret", {"x-gitlab-token": "plain-secret"}, body
+    )
+    assert not gitlab_forwarding.verify_delivery("plain-secret", {"x-gitlab-token": "nope"}, body)
+    # Empty secret fails closed, both paths.
+    assert not gitlab_forwarding.verify_delivery("", {"x-gitlab-token": ""}, body)
+    assert not gitlab_forwarding.verify_delivery("", headers, body)
+    # New secrets are whsec_ + base64(32 bytes).
+    import base64
+
+    generated = gitlab_forwarding.new_signing_secret()
+    assert generated.startswith("whsec_")
+    assert len(base64.b64decode(generated.removeprefix("whsec_"))) == 32
+
+
+def test_confidential_note_body_never_enters_factory_language() -> None:
+    payload = {
+        "object_kind": "note",
+        "user": {"username": "dev"},
+        "project": {"id": 42},
+        "object_attributes": {
+            "note": "SECRET BODY",
+            "noteable_type": "Issue",
+            "url": "https://gitlab.example.com/group/project/-/issues/7#note_1",
+        },
+        "issue": {
+            "iid": 7,
+            "title": "Secret title",
+            "confidential": True,
+            "url": "https://gitlab.example.com/group/project/-/issues/7",
+            "labels": [{"title": "secret-label"}],
+        },
+    }
+    event = gitlab_forwarding.normalize_gitlab_event(payload)
+    assert event["confidential"] is True
+    assert event["entity_number"] == 7
+    assert event["title"] == event["body"] == event["url"] == ""
+    assert event["labels"] == []
+    summary = channels.event_summary(event, event["type"])
+    assert "SECRET" not in str(summary) and "Secret" not in str(summary)
+
+
+def test_ssrf_instance_url_canonicalisation(monkeypatch: pytest.MonkeyPatch) -> None:
+    def cleaned(url: str, allow: bool = False) -> str:
+        return gitlab_link._cleaned(
+            gitlab_link.GitLabLinkBody(
+                instance_url=url, gitlab_project_id=1, allow_private_instance=allow
+            )
+        )
+
+    for url in (
+        "https://2130706433",
+        "https://0x7f000001",
+        "https://0177.0.0.1",
+        "https://127.1",
+        "https://localhost.",
+        "https://foo.localhost",
+        "https://[::ffff:127.0.0.1]",
+        "https://10.0.0.5",
+    ):
+        with pytest.raises(Exception, match="private"):
+            cleaned(url)
+    assert cleaned("https://2130706433", allow=True) == "https://127.0.0.1"
+    assert cleaned("https://GITLAB.Example.COM.:443/") == "https://gitlab.example.com"
+    # Name resolving to an internal address is refused.
+    monkeypatch.setattr(
+        gitlab_link.socket,
+        "getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("10.1.2.3", 443))],
+    )
+    with pytest.raises(Exception, match="private"):
+        cleaned("https://sneaky.example.com")
+    assert cleaned("https://sneaky.example.com", allow=True) == "https://sneaky.example.com"
