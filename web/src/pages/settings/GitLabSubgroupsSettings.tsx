@@ -16,11 +16,12 @@ import { getCurrentIsAdmin } from "@/lib/identity";
 export function GitLabSubgroupsSettings() {
   const [data, setData] = useState<GitLabSubgroups | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [instanceUrl, setInstanceUrl] = useState("");
+  const [instanceUrl, setInstanceUrl] = useState("https://gitlab.com");
   const [groupId, setGroupId] = useState("");
   const [groupPath, setGroupPath] = useState("");
   const [token, setToken] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
+  const [expiresAt, setExpiresAt] = useState("");
   const [allowPrivate, setAllowPrivate] = useState(false);
   const [minAccessLevel, setMinAccessLevel] = useState<30 | 40 | 50>(40);
   const [busy, setBusy] = useState(false);
@@ -30,7 +31,7 @@ export function GitLabSubgroupsSettings() {
     try {
       const result = await listGitLabSubgroupsAdmin();
       setData(result);
-      if (!instanceUrl && result.env.default_instance_url) {
+      if (instanceUrl === "https://gitlab.com" && result.env.default_instance_url) {
         setInstanceUrl(result.env.default_instance_url);
       }
     } catch (error) {
@@ -48,8 +49,8 @@ export function GitLabSubgroupsSettings() {
         <p className="font-medium">GitLab subgroups</p>
         <p className="text-muted-foreground mt-1">
           Only an Omnigent admin can connect a subgroup. Ask an admin to connect it here; then
-          factory users pick repos at the admin-set access level in Channels. Instance-level
-          per-repo setup still works.
+          factory users pick repos at the admin-set access level in Channels. Single-repo
+          fallback still works.
         </p>
       </div>
     );
@@ -140,6 +141,7 @@ export function GitLabSubgroupsSettings() {
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
+                    if (!window.confirm(`Disconnect ${subgroup.group_path}? Selected repo channels will be disabled.`)) return;
                     await disconnectGitLabSubgroup(subgroup.id);
                     setNotice(
                       "Subgroup disconnected. Selected repo channels are disabled until reconnected.",
@@ -164,7 +166,7 @@ export function GitLabSubgroupsSettings() {
             aria-label="Subgroup instance URL"
             value={instanceUrl}
             onChange={(event) => setInstanceUrl(event.target.value)}
-            placeholder="https://gitlab.example.com"
+            placeholder="https://gitlab.com"
           />
         </label>
         <label className="flex flex-col gap-1">
@@ -204,7 +206,7 @@ export function GitLabSubgroupsSettings() {
             checked={allowPrivate}
             onCheckedChange={(checked) => setAllowPrivate(checked === true)}
           />
-          Private/self-hosted instance
+          Private/self-hosted instance (allow private address)
         </label>
       </div>
       <div className="flex flex-wrap items-end gap-2">
@@ -227,6 +229,15 @@ export function GitLabSubgroupsSettings() {
             placeholder="whsec_… or blank to generate"
           />
         </label>
+        <label className="flex flex-col gap-1">
+          Token expiry (optional)
+          <Input
+            aria-label="Subgroup token expiry"
+            type="date"
+            value={expiresAt}
+            onChange={(event) => setExpiresAt(event.target.value)}
+          />
+        </label>
         <Button
           size="sm"
           variant="outline"
@@ -235,8 +246,11 @@ export function GitLabSubgroupsSettings() {
             void run(async () => {
               const result = await connectGitLabSubgroup({
                 ...body(),
-                token,
+                token: token.trim(),
                 ...(webhookSecret.trim() ? { webhook_secret: webhookSecret.trim() } : {}),
+                ...(expiresAt
+                  ? { expires_at: Math.floor(new Date(`${expiresAt}T23:59:59`).getTime() / 1000) }
+                  : {}),
               });
               setToken("");
               setWebhookSecret("");

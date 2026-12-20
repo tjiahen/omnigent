@@ -1,5 +1,5 @@
-// Pick eligible repos: connected subgroup, or instance-level per-repo setup.
-import { useState } from "react";
+// Pick eligible repos: connected subgroup, or single-repo fallback.
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -40,12 +40,18 @@ export function FactorySubgroupPicker({
     retry: false,
   });
   const connected = (subgroups.data?.data ?? []).filter((item) => item.state === "connected");
-  const selectedSubgroup = connected.find((item) => item.id === subgroupId) ?? connected[0];
+  const selectedSubgroup = subgroupId
+    ? connected.find((item) => item.id === subgroupId)
+    : connected[0];
   const accessLabel = selectedSubgroup?.min_access_label ?? "Maintainer";
+  const listedFor = useRef("");
+  const listSeq = useRef(0);
 
   const list = useMutation({
-    mutationFn: () => listMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token),
-    onSuccess: (result) => {
+    mutationFn: (vars: { subgroupId: string; token: string; key: string; seq: number }) =>
+      listMaintainerRepos(projectId, vars.subgroupId, vars.token),
+    onSuccess: (result, vars) => {
+      if (vars.seq !== listSeq.current) return;
       setRepos(result.data);
       setEmptyDetail(result.empty_detail);
       setChecked(
@@ -57,10 +63,31 @@ export function FactorySubgroupPicker({
           : null,
       );
     },
-    onError: (error) => setNotice(writeErrorMessage(error)),
+    onError: (error, vars) => {
+      if (vars.seq !== listSeq.current) return;
+      listedFor.current = "";
+      setRepos([]);
+      setChecked(new Set());
+      setNotice(writeErrorMessage(error));
+    },
   });
+  useEffect(() => {
+    const selectedId = selectedSubgroup?.id;
+    const entered = token.trim();
+    if (source !== "subgroup" || !selectedId || entered.length < 8) return;
+    const key = `${selectedId}:${entered}`;
+    if (listedFor.current === key) return;
+    const timer = setTimeout(() => {
+      listedFor.current = key;
+      listSeq.current += 1;
+      list.mutate({ subgroupId: selectedId, token: entered, key, seq: listSeq.current });
+    }, 600);
+    return () => clearTimeout(timer);
+    // list identity changes each render; key guards repeat calls.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [source, selectedSubgroup?.id, token]);
   const recheck = useMutation({
-    mutationFn: () => recheckMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token),
+    mutationFn: () => recheckMaintainerRepos(projectId, selectedSubgroup?.id ?? "", token.trim()),
     onSuccess: (result) => {
       setNotice(
         result.data.length
@@ -68,14 +95,20 @@ export function FactorySubgroupPicker({
           : `${accessLabel} access still valid for selected repos.`,
       );
       void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     },
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
   const select = useMutation({
     mutationFn: () =>
-      selectSubgroupRepos(projectId, selectedSubgroup?.id ?? "", token, [...checked]),
+      selectSubgroupRepos(projectId, selectedSubgroup?.id ?? "", token.trim(), [...checked]),
     onSuccess: (result) => {
       setToken("");
+      setRepos([]);
+      setChecked(new Set());
+      setEmptyDetail(null);
+      listedFor.current = "";
+      listSeq.current += 1;
       setNotice(
         `Selected ${result.data.length} repo channel(s) in observe mode. One repo has one ingress; any per-repo webhook was disabled.`,
       );
@@ -83,20 +116,24 @@ export function FactorySubgroupPicker({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
       void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     },
-    onError: (error) => setNotice(writeErrorMessage(error)),
+    onError: (error) => {
+      setNotice(writeErrorMessage(error));
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
+    },
   });
 
   const breadcrumb =
     subgroups.data?.admin_breadcrumb ??
-    "Ask an Omnigent admin to connect the GitLab subgroup in Settings → Connections → GitLab subgroups.";
+    "Ask an Omnigent admin to connect the GitLab subgroup in Settings → Administration → GitLab subgroups.";
 
   return (
     <div className="border-border mt-4 flex flex-col gap-3 rounded-lg border p-4 text-sm">
       <div>
         <p className="font-medium">Add repos</p>
         <p className="text-muted-foreground mt-0.5">
-          Choose a connected subgroup (admin setup, one bot per subgroup) or instance-level factory
-          setup for one repo. Channels start in observe mode.
+          Pick repos from a connected subgroup, or add one repo directly. Channels start in
+          observe mode.
         </p>
         <div className="mt-2 flex flex-wrap gap-2" role="radiogroup" aria-label="Repo source">
           <Button
@@ -105,7 +142,7 @@ export function FactorySubgroupPicker({
             aria-pressed={source === "subgroup"}
             onClick={() => setSource("subgroup")}
           >
-            Connected subgroup
+            Connected subgroup (recommended)
           </Button>
           <Button
             size="sm"
@@ -113,7 +150,7 @@ export function FactorySubgroupPicker({
             aria-pressed={source === "instance"}
             onClick={() => setSource("instance")}
           >
-            Instance-level factory setup
+            Single repo fallback
           </Button>
         </div>
       </div>
@@ -121,12 +158,11 @@ export function FactorySubgroupPicker({
       {source === "instance" ? (
         <div className="flex flex-col items-start gap-2">
           <p className="text-muted-foreground">
-            Use the deployment GitLab instance setup for a single repo — for repos outside a
-            connected subgroup, or a subgroup an admin has not connected yet. Then select the repo
-            in the wizard.
+            Add one repo directly — for repos outside a connected subgroup, or a subgroup an
+            admin has not connected yet.
           </p>
           <Button size="sm" onClick={() => onInstanceSetup?.()}>
-            Select repo on this instance
+            Add single repo
           </Button>
         </div>
       ) : connected.length === 0 ? (
@@ -161,16 +197,23 @@ export function FactorySubgroupPicker({
                 setSubgroupId(event.target.value);
                 setRepos([]);
                 setChecked(new Set());
+                setEmptyDetail(null);
+                setToken("");
+                listedFor.current = "";
+                listSeq.current += 1;
               }}
             >
               {connected.map((subgroup) => (
                 <option key={subgroup.id} value={subgroup.id}>
-                  {subgroup.group_path} · connected · {subgroup.min_access_label ?? "Maintainer"}+ ·
-                  bot {subgroup.bot_username ?? "subgroup"}
+                  {subgroup.group_path} · {subgroup.min_access_label ?? "Maintainer"}+
                 </option>
               ))}
             </select>
           </label>
+          <p className="text-muted-foreground">
+            Setup detail: one bot ({selectedSubgroup?.bot_username ?? "subgroup bot"}) is shared
+            by this subgroup. Enter your token and your repos load automatically.
+          </p>
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex min-w-64 flex-1 flex-col gap-1">
               Your {accessLabel} token (checked once, not stored)
@@ -178,26 +221,51 @@ export function FactorySubgroupPicker({
                 aria-label={`${accessLabel} token for subgroup repos`}
                 type="password"
                 value={token}
-                onChange={(event) => setToken(event.target.value)}
+                onChange={(event) => {
+                  setToken(event.target.value);
+                  setRepos([]);
+                  setChecked(new Set());
+                  setEmptyDetail(null);
+                  listedFor.current = "";
+                  listSeq.current += 1;
+                }}
               />
             </label>
             <Button
               size="sm"
-              variant="outline"
-              disabled={!token || list.isPending}
-              onClick={() => list.mutate()}
-            >
-              List my {accessLabel} repos
-            </Button>
-            <Button
-              size="sm"
               variant="ghost"
               disabled={!token || recheck.isPending}
-              onClick={() => recheck.mutate()}
+              onClick={() => {
+                if (window.confirm("Recheck access? Channels you selected whose access was revoked will be disabled."))
+                  recheck.mutate();
+              }}
             >
               Recheck access
             </Button>
           </div>
+          {list.isPending && <p role="status">Loading your {accessLabel} repos…</p>}
+          {list.isError && (
+            <p role="alert">
+              {writeErrorMessage(list.error)}{" "}
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  listedFor.current = "";
+                  listSeq.current += 1;
+                  if (selectedSubgroup)
+                    list.mutate({
+                      subgroupId: selectedSubgroup.id,
+                      token: token.trim(),
+                      key: `${selectedSubgroup.id}:${token.trim()}`,
+                      seq: listSeq.current,
+                    });
+                }}
+              >
+                Retry
+              </Button>
+            </p>
+          )}
           {emptyDetail && <p>{emptyDetail}</p>}
           {repos.length > 0 && (
             <>
@@ -233,7 +301,7 @@ export function FactorySubgroupPicker({
               <div>
                 <Button
                   size="sm"
-                  disabled={checked.size === 0 || select.isPending}
+                  disabled={checked.size === 0 || select.isPending || list.isPending}
                   onClick={() => select.mutate()}
                 >
                   Select repos (observe)

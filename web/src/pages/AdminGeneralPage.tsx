@@ -23,6 +23,7 @@ import {
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
+import { GitLabSubgroupsSettings } from "@/pages/settings/GitLabSubgroupsSettings";
 
 const AGENT_DESTINATIONS: {
   id: SiblingSessionDestinations;
@@ -77,7 +78,6 @@ export function AdminGeneralPage() {
     );
   }
 
-  if (!nestedAgentsEnabled && !advisorAvailable) return null;
   return (
     <PageScroll maxWidthClassName="max-w-4xl" contentClassName="px-4 md:px-8" extraBottom="2.5rem">
       <h1 className="text-2xl font-medium">Admin settings</h1>
@@ -153,6 +153,9 @@ export function AdminGeneralPage() {
               </SettingsItem>
             </SettingsGroup>
           )}
+          <SettingsGroup title="Administration" testId="settings-group-admin-gitlab-subgroups">
+            <GitLabSubgroupsSettings />
+          </SettingsGroup>
           {(destinationError || sharingError) && (
             <div
               role="alert"

@@ -225,8 +225,8 @@ before raising caps.
 Admin setup and factory selection are separate:
 
 1. No GitLab OAuth app is needed for subgroup setup. (The env OAuth app
-   above is only for instance-level per-repo setup.)
-2. Omnigent admin opens **Settings → Sandbox Integrations → Connections
+   above is only for single-repo fallback.)
+2. Omnigent admin opens **Settings → Administration
    → GitLab subgroups** and connects each root subgroup once by pasting
    its service-account token, plus an optional webhook signing secret
    (`whsec_…`; blank generates one), and sets the minimum GitLab access needed
@@ -236,11 +236,11 @@ Admin setup and factory selection are separate:
    subgroup, shared by every factory and selected repo; repo channels
    reference that bot instead of copying its token or minting their own.
 3. Factory owner opens **Channels**, chooses **Connected subgroup** or
-   **Instance-level factory setup**, then selects the repo. For a
+   **Single repo fallback**, then selects the repo. For a
    subgroup, they enter a token once (checked against the admin-set
    floor, never stored) and select from the eligible-repo list.
    Channels start in observe mode.
-4. Instance-level per-repo setup (A) still works for repos outside a connected
+4. Single-repo fallback (A) still works for repos outside a connected
    subgroup. One repo has one active ingress: selecting a repo through
    a subgroup (C) disables its per-repo webhook first, and deliveries
    to the wrong ingress are ignored.
@@ -250,3 +250,10 @@ request. Expired subgroup tokens and missing group webhooks show
 `needs_repair` and block selection until an admin reconnects. Use
 **Recheck access** in the picker after access changes: repos below
 the subgroup floor are disabled and their deliveries ignored.
+
+**Tracer MVP.** The supported path is subgroup paste → select eligible
+repo → observe stream → flip `pipeline_failed` live → Lead envelope.
+Channels UI keeps only Stream and Intake rules; health/repair, mapper
+preset, rollback and outbox are deferred (APIs remain, UI returns on
+evidence). Safety gates stay: signed webhook, access floor, observe
+default, one ingress, budget, confidential blanking.

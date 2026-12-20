@@ -80,6 +80,7 @@ _METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
 _METADATA_IPS = {
     ipaddress.ip_address("169.254.169.254"),
     ipaddress.ip_address("fd00:ec2::254"),
+    ipaddress.ip_address("100.100.100.200"),
 }
 _INTERNAL_NETWORKS = tuple(
     ipaddress.ip_network(cidr)
@@ -146,9 +147,13 @@ def host_is_metadata(host: str) -> bool:
     if host in _METADATA_HOSTS:
         return True
     with contextlib.suppress(ValueError):
-        return _unwrap_mapped(ipaddress.ip_address(host)) in _METADATA_IPS
+        address = ipaddress.ip_address(host)
+        return address in _METADATA_IPS or getattr(address, "ipv4_mapped", None) in _METADATA_IPS
     resolved = _resolved_ips(host)
-    return bool(resolved) and any(address in _METADATA_IPS for address in resolved)
+    return bool(resolved) and any(
+        address in _METADATA_IPS or getattr(address, "ipv4_mapped", None) in _METADATA_IPS
+        for address in resolved
+    )
 
 
 def assert_safe_instance_url(instance_url: str, *, allow_private: bool = False) -> None:
@@ -580,10 +585,11 @@ def list_group_webhooks(
     *,
     bearer: bool = False,
     allow_private: bool = False,
+    page: int = 1,
 ) -> ApiResult:
     return _call(
         "GET",
-        f"{instance_url}/api/v4/groups/{group_id}/hooks?per_page=100",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks?per_page=100&page={page}",
         token,
         bearer=bearer,
         allow_private=allow_private,
@@ -653,6 +659,22 @@ def update_group_webhook(
             "note_events": True,
             "enable_ssl_verification": True,
         },
+    )
+
+
+def delete_group_webhook(
+    instance_url: str,
+    group_id: int,
+    hook_id: int,
+    token: str,
+    *,
+    allow_private: bool = False,
+) -> ApiResult:
+    return _call(
+        "DELETE",
+        f"{instance_url}/api/v4/groups/{group_id}/hooks/{hook_id}",
+        token,
+        allow_private=allow_private,
     )
 
 

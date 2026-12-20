@@ -460,7 +460,6 @@ import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
 import { WidenWindowForRightSidebarControl } from "./settings/WidenWindowForRightSidebarControl";
-import { GitLabSubgroupsSettings } from "./settings/GitLabSubgroupsSettings";
 
 // Admin-only management surfaces, rendered as the Members / Policies settings
 // sub-categories. Visible to admins in all modes (accounts, OIDC, single-user).
@@ -1680,7 +1679,6 @@ function IntegrationsSection() {
       description="External accounts your sandboxes use on your behalf."
     >
       <SettingsGroup title="Connections" testId="settings-group-integrations">
-        <GitLabSubgroupsSettings />
         {providers.map((provider) => {
           const Panel = CONNECTION_PANELS[provider];
           return Panel ? (

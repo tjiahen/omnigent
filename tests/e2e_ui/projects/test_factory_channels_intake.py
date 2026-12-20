@@ -232,6 +232,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
 
 _MAINTAINER_TOKEN = "glpat-maintainer-one-time"
 _BOT_TOKEN = "glpat-factory-bot-created"
+_SERVICE_TOKEN = "glpat-subgroup-service-account"
 
 
 class _MockGitLab:
@@ -275,11 +276,44 @@ class _MockGitLab:
                 if path == "/api/v4/user":
                     username = {
                         _BOT_TOKEN: "factory-bot",
+                        _SERVICE_TOKEN: "factory-bot",
                         _MAINTAINER_TOKEN: "maintainer",
                     }.get(token)
                     if username is None:
                         return self._reply(401, {"message": "401 Unauthorized"})
                     return self._reply(200, {"id": 7, "username": username})
+                if path == "/api/v4/groups/100" and self.command == "GET":
+                    return self._reply(200, {"id": 100, "full_path": "innersource"})
+                if path == "/api/v4/groups/100/hooks" and self.command == "GET":
+                    return self._reply(200, outer.hooks)
+                if path == "/api/v4/groups/100/hooks" and self.command == "POST":
+                    hook = {"id": 6, **payload}
+                    outer.hooks.append(hook)
+                    return self._reply(201, {"id": 6, "url": payload.get("url")})
+                if path == "/api/v4/projects" and self.command == "GET":
+                    if token != _MAINTAINER_TOKEN:
+                        return self._reply(401, {"message": "401 Unauthorized"})
+                    return self._reply(
+                        200,
+                        [
+                            {
+                                "id": 42,
+                                "path_with_namespace": "innersource/payments-api",
+                                "permissions": {
+                                    "project_access": {"access_level": 40},
+                                    "group_access": None,
+                                },
+                            },
+                            {
+                                "id": 43,
+                                "path_with_namespace": "innersource/payments-web",
+                                "permissions": {
+                                    "project_access": {"access_level": 40},
+                                    "group_access": None,
+                                },
+                            },
+                        ],
+                    )
                 if path == "/api/v4/projects/42/access_tokens" and self.command == "POST":
                     return self._reply(
                         201,
@@ -770,3 +804,156 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         expect(page.get_by_text("Edit custom mapper").first).to_be_visible(timeout=30_000)
         expect(page.get_by_text("not editable yet", exact=False).first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
+
+
+@pytest.mark.browser_context_args(
+    viewport={"width": 1400, "height": 1150},
+    record_video_size={"width": 1400, "height": 1150},
+)
+@pytest.mark.timeout(600)
+def test_channel_onboarding_admin_subgroup_to_live(
+    page: Page, channels_server: tuple[str, Path]
+) -> None:
+    """Whole flow: admin subgroup paste -> factory select repo -> live.
+
+    Mock GitLab at API border. No Lead session: flip live is final save,
+    acts on next delivery not sent.
+    """
+    base_url, _server_tmp = channels_server
+    signing_token = "whsec_" + base64.b64encode(b"o" * 32).decode()
+    with _MockGitLab() as gitlab:
+        name = f"factory-demo-{uuid.uuid4().hex[:6]}"
+        project_id = _post(
+            base_url, "/v1/projects", {"name": name, "config": {"host_type": "managed"}}
+        )["id"]
+        httpx.put(
+            f"{base_url}/v1/projects/{project_id}/factory",
+            json={"enabled": True},
+            timeout=30.0,
+            trust_env=False,
+        ).raise_for_status()
+
+        # 1. Admin: Administration subgroup paste service token + whsec.
+        page.set_default_timeout(30_000)
+        page.goto(f"{base_url}/settings/admin", wait_until="domcontentloaded")
+        expect(page.get_by_role("heading", name="Admin settings")).to_be_visible(timeout=60_000)
+        heading = page.get_by_text("GitLab subgroups (admin)")
+        expect(heading).to_be_visible(timeout=60_000)
+        heading.scroll_into_view_if_needed()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_label("Subgroup instance URL").fill(gitlab.base_url)
+        page.get_by_label("Subgroup path").fill("innersource")
+        page.get_by_label("Subgroup ID").fill("100")
+        page.get_by_label("Allow private GitLab instance").click()
+        page.get_by_label("Subgroup service-account token").fill(_SERVICE_TOKEN)
+        page.get_by_label("Subgroup webhook signing secret").fill(signing_token)
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Connect subgroup").click()
+        expect(page.get_by_text("Connected innersource", exact=False).first).to_be_visible(
+            timeout=30_000
+        )
+        expect(page.get_by_text("one subgroup bot factory-bot", exact=False).first).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
+        hooks = gitlab.captured("POST", "/groups/100/hooks")
+        assert len(hooks) == 1 and hooks[0]["token"] == _SERVICE_TOKEN
+        assert hooks[0]["body"]["signing_token"] == signing_token
+        receiver_path = urlparse(hooks[0]["body"]["url"]).path
+        assert _SERVICE_TOKEN not in page.content()
+
+        # 2. Factory user: Add repos via connected subgroup, maintainer check.
+        page.goto(
+            f"{base_url}/projects/{name}?projectId={project_id}&tab=channels",
+            wait_until="domcontentloaded",
+        )
+        expect(page.get_by_text("Add repos")).to_be_visible(timeout=60_000)
+        page.get_by_text("Add repos").scroll_into_view_if_needed()
+        page.wait_for_timeout(_BEAT_MS)
+        expect(
+            page.get_by_role("button", name="Connected subgroup (recommended)")
+        ).to_be_visible()
+        expect(page.get_by_role("button", name="Single repo fallback")).to_be_visible()
+        page.get_by_role("button", name="Single repo fallback").click()
+        expect(page.get_by_role("button", name="Add single repo")).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Connected subgroup (recommended)").click()
+        page.get_by_label("Maintainer token for subgroup repos").fill(_MAINTAINER_TOKEN)
+        # Maintainer repos auto-load after token entry; no List button.
+        expect(page.get_by_text("innersource/payments-api")).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("innersource/payments-web")).to_be_visible()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_label("Select innersource/payments-api").click()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Select repos (observe)").click()
+        expect(page.get_by_text("Selected 1 repo channel(s) in observe mode", exact=False)).to_be_visible(
+            timeout=30_000
+        )
+        page.wait_for_timeout(_BEAT_MS)
+        assert _MAINTAINER_TOKEN not in page.content()
+
+        # 3. Signed group deliveries: tracked bot MR, red pipeline observe.
+        mr_url = f"{gitlab.base_url}/innersource/payments-api/-/merge_requests/9"
+        deliveries = [
+            {
+                "object_kind": "merge_request",
+                "user": {"username": "factory-bot"},
+                "project": {"id": 42},
+                "object_attributes": {
+                    "iid": 9,
+                    "action": "open",
+                    "title": "Fix the widget",
+                    "description": "",
+                    "url": mr_url,
+                    "target_branch": "main",
+                    "draft": False,
+                },
+            },
+            {
+                "object_kind": "pipeline",
+                "user": {"username": "factory-bot"},
+                "project": {"id": 42},
+                "object_attributes": {"status": "failed", "sha": "a" * 40, "ref": "feature"},
+                "merge_request": {"iid": 9, "title": "Fix the widget", "url": mr_url},
+                "builds": [{"name": "test", "status": "failed"}],
+            },
+        ]
+        for payload in deliveries:
+            assert _signed_delivery(base_url, receiver_path, signing_token, payload) == 200
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
+            if any(
+                i["type"] == "pipeline_failed" and i["decision"] == "would_route" for i in items
+            ):
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError(f"events never settled: {items}")
+
+        page.get_by_role("link", name="Board", exact=True).click()
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("link", name="Channels", exact=True).click()
+        expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=60_000)
+        expect(page.get_by_text("Would wake Lead").first).to_be_visible()
+        expect(page.get_by_text("factory-ci").first).to_be_visible()
+        page.get_by_text("Pipeline failed").first.scroll_into_view_if_needed()
+        page.wait_for_timeout(_BEAT_MS)
+
+        # 4. Intake rules: test, flip pipeline_failed live, save.
+        page.get_by_role("button", name="Intake rules").click()
+        page.get_by_role("button", name="Edit intake").click()
+        editor = page.get_by_label("Intake YAML")
+        expect(editor).to_be_visible(timeout=30_000)
+        yaml_text = editor.input_value()
+        assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Test vs last 100").scroll_into_view_if_needed()
+        page.get_by_role("button", name="Test vs last 100").click()
+        expect(page.get_by_text("would route", exact=False).last).to_be_visible(timeout=30_000)
+        page.wait_for_timeout(_BEAT_MS)
+        editor.fill(yaml_text.replace("mode: observe", "mode: live", 1))
+        page.wait_for_timeout(_BEAT_MS)
+        page.get_by_role("button", name="Save", exact=True).click()
+        expect(page.get_by_text("intake v1", exact=False).first).to_be_visible(timeout=30_000)
+        page.wait_for_timeout(_BEAT_MS)
+        intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
+        assert intake["version"] == 1 and "mode: live" in intake["yaml"]

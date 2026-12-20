@@ -1,8 +1,8 @@
 // Channels: multiple GitLab repos per Factory project. Top switcher picks
-// the channel; left rail sections show Stream, Intake rules, Health, Setup
+// the channel; left rail sections show Stream and Intake rules (tracer MVP).
 // for it. Observe records only; live rules pipe the envelope to Lead.
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,25 +17,21 @@ import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/u
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  checkGitLabChannelHealth,
   factoryKeys,
   getChannelIntake,
   listChannelEvents,
   listGitLabLinks,
-  repairGitLabChannel,
   putChannelIntake,
-  rollbackChannelIntake,
   testChannelIntake,
   writeErrorMessage,
   type ChannelEvent,
-  type GitLabChannelHealth,
   type GitLabLink,
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
 import { FactorySubgroupPicker } from "./FactorySubgroupPicker";
 
-const SECTIONS = ["Stream", "Intake rules", "Health", "Setup"] as const;
+const SECTIONS = ["Stream", "Intake rules"] as const;
 type Section = (typeof SECTIONS)[number];
 
 const FILTERS = ["All", "Needs attention", "Observe", "Live", "Dropped"] as const;
@@ -148,13 +144,6 @@ function entityLabel(item: ChannelEvent): string {
 
 // Read-only view of the built-in GitLab preset: webhook event -> the
 // generic envelope fields intake rules and CEL conditions can use.
-const MAPPER_PRESET: [string, string][] = [
-  ["Issue opened / updated / closed", "issue_opened · issue.number, issue.labels, issue.title"],
-  ["Merge request opened / merged", "mr_opened · mr.number, mr.tracked, mr.draft"],
-  ["Pipeline failed / succeeded", "pipeline_failed · failed_jobs, run_id, commit"],
-  ["Comment added", "note_created · actor, entity number"],
-];
-
 function channelLabel(channel: GitLabLink): string {
   return channel.project_path ?? `Project ${channel.gitlab_project_id}`;
 }
@@ -184,9 +173,8 @@ export function FactoryProjectChannels({
   const [editorOpen, setEditorOpen] = useState(false);
   const [yaml, setYaml] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
-  const [confirmSave, setConfirmSave] = useState(false);
+  const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
-  const [health, setHealth] = useState<Record<string, GitLabChannelHealth>>({});
   const [selectedId, setSelectedId] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get("channel"),
   );
@@ -212,24 +200,32 @@ export function FactoryProjectChannels({
     refetchInterval: active ? 5_000 : false,
   });
 
+  const editorSeeded = useRef(false);
   useEffect(() => {
-    if (editorOpen && intake.data) setYaml(intake.data.yaml);
+    if (!editorOpen) {
+      editorSeeded.current = false;
+      setConfirmYaml(null);
+    } else if (!editorSeeded.current && intake.data) {
+      editorSeeded.current = true;
+      setYaml(intake.data.yaml);
+    }
   }, [editorOpen, intake.data]);
 
   const invalidate = () =>
     void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
   const save = useMutation({
-    mutationFn: (confirm: boolean) => putChannelIntake(projectId, yaml, confirm),
+    mutationFn: (vars: { yaml: string; confirm: boolean }) =>
+      putChannelIntake(projectId, vars.yaml, vars.confirm),
     onSuccess: (saved) => {
       setNotice(`Saved intake v${saved.version}. Live rules act on the next delivery.`);
-      setConfirmSave(false);
+      setConfirmYaml(null);
       setEditorOpen(false);
       invalidate();
     },
-    onError: (error) => {
+    onError: (error, vars) => {
       const message = writeErrorMessage(error);
       setNotice(message);
-      setConfirmSave(message.includes("Small batches"));
+      setConfirmYaml(message.includes("Small batches") ? vars.yaml : null);
     },
   });
   const test = useMutation({
@@ -241,37 +237,6 @@ export function FactoryProjectChannels({
       ),
     onError: (error) => setNotice(writeErrorMessage(error)),
   });
-  const rollback = useMutation({
-    mutationFn: (confirm: boolean) => rollbackChannelIntake(projectId, confirm),
-    onSuccess: (saved) => {
-      setYaml(saved.yaml);
-      setNotice(`Rolled back; now intake v${saved.version}.`);
-      invalidate();
-    },
-    onError: (error) => {
-      const message = writeErrorMessage(error);
-      setNotice(message);
-      setConfirmSave(message.includes("Small batches"));
-    },
-  });
-  const checkHealth = useMutation({
-    mutationFn: (linkId: string) => checkGitLabChannelHealth(projectId, linkId),
-    onSuccess: (result) => setHealth((current) => ({ ...current, [result.binding_id]: result })),
-    onError: (error) => setNotice(writeErrorMessage(error)),
-  });
-  const repairChannel = useMutation({
-    mutationFn: (linkId: string) => repairGitLabChannel(projectId, linkId),
-    onSuccess: (result) => {
-      setHealth((current) => ({ ...current, [result.binding_id]: result }));
-      setNotice(
-        (result.steps ?? []).map((step) => `${step.name}: ${step.detail}`).join(" ") ||
-          "Channel repair checked.",
-      );
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
-    },
-    onError: (error) => setNotice(writeErrorMessage(error)),
-  });
-
   const repoName = channel ? channelLabel(channel) : null;
   const visibleEvents = (events.data?.items ?? []).filter((item) => inFilter(item, filter));
   const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
@@ -525,7 +490,7 @@ export function FactoryProjectChannels({
                     to create a ticket.
                     {intake.data ? ` Intake v${intake.data.version}.` : ""}
                   </p>
-                  <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
+                  <Button size="sm" variant="outline" disabled={!canManage} onClick={() => setEditorOpen(true)}>
                     Edit intake
                   </Button>
                 </div>
@@ -542,126 +507,6 @@ export function FactoryProjectChannels({
               </div>
             )}
 
-            {section === "Health" && channel && (
-              <div className="border-border flex flex-col gap-2 rounded-lg border p-3">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="font-medium">{repoName}</span>
-                  <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs">
-                    {channel.state}
-                  </span>
-                  <span className="flex-1" />
-                  {canManage && (
-                    <>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        loading={checkHealth.isPending}
-                        onClick={() => checkHealth.mutate(channel.id)}
-                        aria-label={`Check channel health for ${repoName}`}
-                      >
-                        Check
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        loading={repairChannel.isPending}
-                        onClick={() => repairChannel.mutate(channel.id)}
-                        aria-label={`Repair channel for ${repoName}`}
-                      >
-                        Repair
-                      </Button>
-                    </>
-                  )}
-                </div>
-                <p className="text-muted-foreground text-sm">
-                  bot{" "}
-                  {channel.service_account?.configured
-                    ? botNeedsRepair
-                      ? "needs repair"
-                      : `configured (${channel.service_account.bot_username ?? "bot"})`
-                    : "not configured"}{" "}
-                  · webhook signed · last delivery{" "}
-                  {channel.last_delivery_at
-                    ? relativeTime(channel.last_delivery_at * 1000)
-                    : "never"}
-                </p>
-                {health[channel.id] ? (
-                  <ul aria-label="Channel health" className="text-sm">
-                    {health[channel.id].checks.map((item) => (
-                      <li key={item.name}>
-                        {item.ok === true ? "✓" : item.ok === false ? "✗" : "?"} {item.name}:{" "}
-                        {item.detail}
-                      </li>
-                    ))}
-                    {(health[channel.id].steps ?? []).map((step) => (
-                      <li key={`step-${step.name}`}>
-                        {step.ok === true ? "✓" : step.ok === false ? "✗" : "?"} repair {step.name}:{" "}
-                        {step.detail}
-                      </li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="text-muted-foreground text-sm">
-                    Run Check to verify the bot token, webhook and merge-gate prerequisite.
-                  </p>
-                )}
-              </div>
-            )}
-
-            {section === "Setup" && channel && (
-              <div className="flex flex-col gap-4 text-sm">
-                <dl className="grid gap-1">
-                  <div>
-                    <dt className="text-muted-foreground inline">Repo: </dt>
-                    <dd className="inline font-medium">{repoName}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-muted-foreground inline">Instance: </dt>
-                    <dd className="inline">{channel.instance_url}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-muted-foreground inline">Bot: </dt>
-                    <dd className="inline">
-                      {channel.service_account?.configured
-                        ? (channel.service_account.bot_username ?? "configured")
-                        : "not configured"}
-                    </dd>
-                  </div>
-                </dl>
-                <p>
-                  <a className="underline" href="?connections=gitlab">
-                    Manage in Connections
-                  </a>{" "}
-                  — tokens, webhook and unlink live there. Multiple GitLab channels are allowed; use
-                  the switcher above to pick one.
-                </p>
-                <div>
-                  <h3 className="font-medium">Event mapping (GitLab preset)</h3>
-                  <p className="text-muted-foreground mt-0.5">
-                    GitLab webhooks are translated into the generic envelope intake rules use. This
-                    preset is locked.
-                  </p>
-                  <table className="mt-2 w-full text-left">
-                    <tbody>
-                      {MAPPER_PRESET.map(([from, to]) => (
-                        <tr key={from} className="border-t">
-                          <td className="py-1.5 pr-3">{from}</td>
-                          <td className="text-muted-foreground py-1.5 font-mono text-xs">{to}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  <Button size="sm" variant="outline" disabled className="mt-3">
-                    Edit custom mapper
-                  </Button>
-                  <p className="text-muted-foreground mt-1 text-xs">
-                    Custom mappers are not editable yet: a mapper runs on untrusted payloads, so it
-                    needs validation and a sandboxed test mode before it can go live. The GitLab
-                    preset above covers merge requests, issues, pipelines and comments.
-                  </p>
-                </div>
-              </div>
-            )}
           </div>
         </div>
       )}
@@ -689,30 +534,28 @@ export function FactoryProjectChannels({
             aria-label="Intake YAML"
             className="min-h-72 font-mono text-xs"
             value={yaml}
-            onChange={(event) => setYaml(event.target.value)}
+            onChange={(event) => {
+              setYaml(event.target.value);
+              setConfirmYaml(null);
+            }}
           />
           <p className="text-muted-foreground text-xs">
             Webhook triggers: merge request, issue, note, pipeline · secret in Connections.
           </p>
           {notice && <p className="text-sm">{notice}</p>}
           <DialogFooter>
-            {intake.data?.has_previous && (
-              <Button variant="outline" onClick={() => rollback.mutate(confirmSave)}>
-                Rollback
-              </Button>
-            )}
             <Button variant="outline" onClick={() => test.mutate()} disabled={test.isPending}>
               Test vs last 100
             </Button>
             <Button variant="outline" onClick={() => setEditorOpen(false)}>
               Cancel
             </Button>
-            {confirmSave ? (
-              <Button onClick={() => save.mutate(true)} disabled={save.isPending}>
+            {confirmYaml === yaml ? (
+              <Button onClick={() => save.mutate({ yaml, confirm: true })} disabled={save.isPending}>
                 Confirm: flip live anyway
               </Button>
             ) : (
-              <Button onClick={() => save.mutate(false)} disabled={save.isPending}>
+              <Button onClick={() => save.mutate({ yaml, confirm: false })} disabled={save.isPending}>
                 Save
               </Button>
             )}

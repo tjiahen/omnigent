@@ -444,7 +444,10 @@ async def test_service_account_token_sealed_and_enrichment_and_outbound(
     def handler(request: Any) -> Any:
         path = request.url.path
         if path == "/api/v4/user":
-            return httpx.Response(200, json={"username": "factory-bot"})
+            token = request.headers.get("private-token", "")
+            return httpx.Response(
+                200, json={"username": "alice" if token == "maintainer-secret" else "factory-bot"}
+            )
         if path == "/api/graphql":
             return httpx.Response(
                 200,
@@ -1222,7 +1225,10 @@ async def test_channel_health_and_repair_webhook(
     def handler(request: Any) -> Any:
         path = request.url.path
         if path == "/api/v4/user":
-            return httpx.Response(200, json={"username": "factory-bot"})
+            token = request.headers.get("private-token", "")
+            return httpx.Response(
+                200, json={"username": "alice" if token == "maintainer-secret" else "factory-bot"}
+            )
         if path.endswith("/protected_branches"):
             return httpx.Response(200, json=protected)
         if path.endswith("/hooks") and request.method == "GET":
@@ -1505,7 +1511,10 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
     def handler(request: Any) -> Any:
         path = request.url.path
         if path == "/api/v4/user":
-            return httpx.Response(200, json={"username": "factory-bot"})
+            token = request.headers.get("private-token", "")
+            return httpx.Response(
+                200, json={"username": "alice" if token == "maintainer-secret" else "factory-bot"}
+            )
         if path in ("/api/v4/groups/7", "/api/v4/groups/8"):
             group_id = int(path.rsplit("/", 1)[1])
             return httpx.Response(
@@ -1516,6 +1525,8 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
                 },
             )
         if path in ("/api/v4/groups/7/hooks", "/api/v4/groups/8/hooks"):
+            if request.headers.get("private-token") == "read-only-token":
+                return httpx.Response(403, json={"message": "403 Forbidden"})
             if request.method == "GET":
                 return httpx.Response(200, json=[])
             group_hook_payloads.append(json.loads(request.content))
@@ -1540,6 +1551,7 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
                         "path_with_namespace": "innersource/dev-only",
                         "permissions": {"project_access": {"access_level": 30}},
                     },
+                    {"id": 46, "path_with_namespace": "innersource/no-permissions"},
                     {
                         "id": 45,
                         "path_with_namespace": "elsewhere/project",
@@ -1632,6 +1644,34 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
     )
     assert stored_binding is not None
     assert stored_binding.payload["service_token"] is None  # one bot, on subgroup only
+    duplicate = await client.post(
+        f"/v1/projects/{project}/gitlab/subgroups/{subgroup['id']}/repos",
+        json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [42, 42]},
+    )
+    assert duplicate.status_code == 200 and len(duplicate.json()["data"]) == 1
+    short_secret = await client.post(
+        "/v1/gitlab/subgroups",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 7,
+            "group_path": "innersource",
+            "token": "group-secret-token",
+            "webhook_secret": "short",
+        },
+    )
+    assert short_secret.status_code == 400
+    bad_reconnect = await client.post(
+        "/v1/gitlab/subgroups",
+        json={
+            "instance_url": "https://gitlab.example.com",
+            "group_id": 7,
+            "group_path": "innersource",
+            "token": "read-only-token",
+        },
+    )
+    assert bad_reconnect.status_code == 409
+    still = (await client.get("/v1/gitlab/subgroups")).json()["data"]
+    assert next(item for item in still if item["id"] == subgroup["id"])["state"] == "connected"
 
     # Existing per-repo channel switches only after its webhook is disabled.
     a_binding = (
@@ -1665,6 +1705,13 @@ async def test_subgroup_onboarding_access_floor_select_and_one_ingress(
 
     store = app.state.factory.beta
     subgroup_payload = gitlab_link._subgroup(store, subgroup["id"])
+    delivery = await client.post(
+        f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
+        json=_issue(),
+        headers={"X-Gitlab-Token": subgroup_payload["secret"]},
+    )
+    assert delivery.status_code == 200 and delivery.json()["status"] == "ignored_access_floor"
+    await client.patch(f"/v1/gitlab/subgroups/{subgroup['id']}", json={"min_access_level": 30})
     delivery = await client.post(
         f"/v1/gitlab/subgroups/{subgroup['id']}/webhooks",
         json=_issue(),
