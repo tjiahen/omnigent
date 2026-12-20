@@ -322,10 +322,17 @@ DOC_KINDS: dict[str, DocKind] = {
 
 
 def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
-    """Refuse *registry* if a claim's holder isn't one of its kinds living under a project.
+    """Refuse *registry* on duplicate codes or a claim holder outside a project.
 
-    :raises ValueError: Naming the first such claim.
+    :raises ValueError: Naming the first duplicate code or such claim.
     """
+    seen: dict[int, str] = {}
+    for name, kind in registry.items():
+        if kind.code in seen:
+            raise ValueError(
+                f"kind code {kind.code} is shared by {seen[kind.code]!r} and {name!r}"
+            )
+        seen[kind.code] = name
     for name, kind in registry.items():
         holder = kind.held_by
         if holder is not None and (
