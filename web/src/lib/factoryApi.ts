@@ -258,6 +258,52 @@ export interface FactoryTelemetry {
   reasons: string[];
 }
 
+export type FactoryKpiValueStatus = "met" | "missed" | "no_data" | "unavailable" | "not_measured";
+
+export interface FactoryKpiValuePoint {
+  day: number;
+  value: number | null;
+}
+
+/** Values and target results are computed by the server for completed UTC days. */
+export interface FactoryKpiValue {
+  name: string;
+  why: string;
+  metric: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+  value: number | null;
+  sample_size: number | null;
+  status: FactoryKpiValueStatus;
+  unavailable_reason: string | null;
+  by_day: FactoryKpiValuePoint[];
+  trend: {
+    first_day: number;
+    last_day: number;
+    value: number | null;
+    sample_size: number | null;
+    status: FactoryKpiValueStatus;
+    by_day: FactoryKpiValuePoint[];
+  } | null;
+}
+
+export interface FactoryKpiValues {
+  revision: number | null;
+  readable?: boolean;
+  unreadable_reason?: string | null;
+  first_day: number;
+  last_day: number;
+  kpis: FactoryKpiValue[];
+  approximate: boolean;
+  approximation_reasons: string[];
+  partial: boolean;
+  skipped: number;
+  skipped_by_source: Record<string, number>;
+  /** On a role's read, how its values are attributed; null or absent for the project's. */
+  role_scope?: string | null;
+}
+
 export interface FactoryMergedPr {
   v: 1;
   url: string;
@@ -300,6 +346,36 @@ export interface FactoryCommitLineStats {
   raw_added: number;
   raw_removed: number;
   files: number;
+}
+
+export const FACTORY_KPI_METRICS = {
+  merged_prs: { label: "Merged PRs", unit: "count" },
+  spend_usd: { label: "Spend", unit: "USD" },
+  tickets_shipped: { label: "Tickets shipped", unit: "count" },
+  rework_tickets: { label: "Rework tickets", unit: "count" },
+  time_to_merged_median_hours: { label: "Median time to merge", unit: "hours" },
+  time_to_merged_p90_hours: { label: "90th percentile time to merge", unit: "hours" },
+  changes_landed: { label: "Changes landed", unit: "count" },
+  daily_active_humans: { label: "Daily active people", unit: "count" },
+  spend_per_finished_ticket_usd: { label: "Spend per finished ticket", unit: "USD" },
+  none: { label: "Not measured yet", unit: "" },
+} as const;
+
+export interface FactoryKpi {
+  name: string;
+  metric: keyof typeof FACTORY_KPI_METRICS;
+  why: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+}
+
+/** Definitions only; measured values are provided separately. */
+export interface FactoryKpis {
+  revision: number | null;
+  kpis: FactoryKpi[];
+  readable?: boolean;
+  unreadable_reason?: string;
 }
 
 export interface TicketLabel {
@@ -556,15 +632,26 @@ export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
+  /** A project's values, or one role's when *identityId* names it. */
+  kpiValues: (projectId: string, days: number, identityId?: string) =>
+    identityId === undefined
+      ? (["factory", projectId, "kpi-values", days] as const)
+      : (["factory", projectId, "kpi-values", days, identityId] as const),
+  kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
+  kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
   prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
+  kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   mandateProposalState: (projectId: string, proposalId: string) =>
     ["factory", projectId, "mandate-proposal-state", proposalId] as const,
+  channels: (projectId: string) => ["factory", projectId, "channels"] as const,
+  kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ownerFilterCandidates: (projectId: string, viewer: string) =>
     [
@@ -598,6 +685,8 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  gitlabLinks: (projectId: string) => ["factory", projectId, "gitlab-links"] as const,
+  gitlabOAuthApps: (projectId: string) => ["factory", projectId, "gitlab-oauth-apps"] as const,
   connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -653,6 +742,99 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+/** Per-link GitLab event toggles; the server owns the defaults. */
+export interface GitLabPolicy {
+  issue_opened: boolean;
+  mr_lifecycle: boolean;
+  mr_updates: boolean;
+  pipeline_failed: boolean;
+  notes: boolean;
+}
+
+/** One GitLab project link; policy and webhook fields are present only for the owner. */
+export interface GitLabLink {
+  id: string;
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path: string | null;
+  state: "starting" | "active" | "needs_repair";
+  linked_at: number | null;
+  last_delivery_at: number | null;
+  linked_by?: string | null;
+  bot_username?: string | null;
+  policy?: GitLabPolicy;
+  cel_filter?: string | null;
+  /** Owner only; the token itself is never returned. */
+  service_account?: {
+    configured: boolean;
+    bot_username: string | null;
+    expires_at: number | null;
+    token_state: "ok" | "needs_repair" | null;
+  };
+  webhook_path?: string;
+  triggers?: string[];
+  /** Present once, on link and repair responses only. */
+  webhook_secret?: string;
+}
+
+/** One configured GitLab OAuth application; the secret is never returned. */
+export interface GitLabOAuthApp {
+  instance_url: string;
+  client_id: string;
+  configured: boolean;
+}
+
+/** OAuth setup state: env app (service owner) beats per-project app. */
+export interface GitLabOAuthApps {
+  data: GitLabOAuthApp[];
+  redirect_uri: string;
+  env: {
+    configured: boolean;
+    instance_url: string | null;
+    /** Owner-set OMNIGENT_GITLAB_INSTANCE; form prefill only, overridable. */
+    default_instance_url: string | null;
+  };
+  env_redirect_uri: string;
+}
+
+export type GitLabOAuthSource = "env" | "project" | "none";
+
+/** Which Connect path applies for one GitLab instance. */
+export function gitlabOAuthSource(
+  apps: GitLabOAuthApps | undefined,
+  instanceUrl: string,
+): GitLabOAuthSource {
+  const instance = instanceUrl.trim().replace(/\/$/, "");
+  if (apps?.env?.configured && (!apps.env.instance_url || apps.env.instance_url === instance)) {
+    return "env";
+  }
+  if ((apps?.data ?? []).some((app) => app.instance_url === instance)) return "project";
+  return "none";
+}
+
+/** One deterministic channel health check; ok null means unknown/retry. */
+export interface GitLabChannelHealth {
+  binding_id: string;
+  ok: boolean;
+  checked_at: number;
+  checks: { name: string; ok: boolean | null; detail: string }[];
+  bot_username: string | null;
+  bot_expiry_days: number | null;
+  webhook_url: string;
+  last_delivery_at: number | null;
+  recent_failures: number;
+  oauth_available: boolean;
+  steps?: { name: string; ok: boolean | null; action: string; detail: string }[];
+}
+
+export interface GitLabLinkInput {
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path?: string;
+  bot_username?: string;
+  allow_private_instance?: boolean;
 }
 
 export interface ProjectConnections {
@@ -827,6 +1009,19 @@ export function getFactoryTelemetry(projectId: string, days: number): Promise<Fa
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
 
+/** A project's KPI values, or one role's own when *identityId* names it. */
+export function getFactoryKpiValues(
+  projectId: string,
+  days: number,
+  signal?: AbortSignal,
+  identityId?: string,
+): Promise<FactoryKpiValues> {
+  return request(
+    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
+    { signal },
+  );
+}
+
 export function listFactoryMergedPrs(
   projectId: string,
   after: string | null = null,
@@ -861,6 +1056,24 @@ export function listFactoryLineStats(
       signal,
     },
   );
+}
+
+export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
+  return request(projectPath(projectId, "/kpis"));
+}
+
+/** Append a revision only if nobody has changed the definitions since this edit began. */
+export async function setFactoryKpis(
+  projectId: string,
+  kpis: FactoryKpi[],
+  baseRevision: number,
+): Promise<FactoryKpis> {
+  const res = await authenticatedFetch(projectPath(projectId, "/kpis"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kpis, base_revision: baseRevision }),
+  });
+  return readFactoryFormResponse(res);
 }
 
 export async function updateWorkRules(
@@ -971,6 +1184,322 @@ export function unlinkSlackChannel(
   return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
     method: "DELETE",
   });
+}
+
+/** One page of GitLab links; policy and webhook fields are returned only to the owner. */
+export function listGitLabLinks(
+  projectId: string,
+  after: string | null = null,
+): Promise<Page<GitLabLink>> {
+  return request(projectPath(projectId, `/gitlab/links${query({ after, limit: PAGE })}`));
+}
+
+/** Link a GitLab project (owner only); the response carries the webhook secret once. */
+export function linkGitLabProject(projectId: string, link: GitLabLinkInput): Promise<GitLabLink> {
+  return send(projectPath(projectId, "/gitlab/links"), "POST", link, true);
+}
+
+/** Re-issue a GitLab link's webhook secret without unlinking (owner only). */
+export function repairGitLabLink(projectId: string, linkId: string): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Set a GitLab link's event toggles and CEL filter (owner only); invalid CEL is refused. */
+export function setGitLabPolicy(
+  projectId: string,
+  linkId: string,
+  change: { policy?: Partial<GitLabPolicy>; cel_filter?: string },
+): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/policy`),
+    "PATCH",
+    change,
+    true,
+  );
+}
+
+/** Store/rotate the service account token (owner only); it is never echoed back. */
+export function setGitLabServiceAccount(
+  projectId: string,
+  linkId: string,
+  change: { token: string; expires_at?: number },
+): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
+    "PATCH",
+    change,
+    true,
+  );
+}
+
+/** Remove the service account token (owner only); inbound webhooks keep working. */
+export function removeGitLabServiceAccount(projectId: string, linkId: string): Promise<GitLabLink> {
+  return request(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
+    { method: "DELETE" },
+  );
+}
+
+/** Create the project webhook in GitLab with the service token (owner only). */
+export function createGitLabBotToken(
+  projectId: string,
+  linkId: string,
+  change: { maintainer_token: string; expires_at?: number },
+): Promise<GitLabLink & { webhook_created_by: string }> {
+  return send(
+    projectPath(
+      projectId,
+      `/gitlab/links/${encodeURIComponent(linkId)}/service-account/create-bot`,
+    ),
+    "POST",
+    change,
+    true,
+  );
+}
+
+/** OAuth apps configured for the project, plus the redirect URI to register. */
+export function listGitLabOAuthApps(projectId: string): Promise<GitLabOAuthApps> {
+  return request(projectPath(projectId, "/gitlab/oauth-app"));
+}
+
+/** Save GitLab OAuth app credentials for one instance (owner only). */
+export function setGitLabOAuthApp(
+  projectId: string,
+  change: { instance_url: string; client_id: string; client_secret: string },
+): Promise<GitLabOAuthApp & { redirect_uri: string }> {
+  return send(projectPath(projectId, "/gitlab/oauth-app"), "PUT", change, true);
+}
+
+/** Remove GitLab OAuth app credentials for one instance (owner only). */
+export function removeGitLabOAuthApp(
+  projectId: string,
+  instanceUrl: string,
+): Promise<{ deleted: boolean }> {
+  return request(
+    projectPath(projectId, `/gitlab/oauth-app?instance_url=${encodeURIComponent(instanceUrl)}`),
+    { method: "DELETE" },
+  );
+}
+
+/** Begin OAuth setup for one link; returns the GitLab authorize URL. */
+export function startGitLabOAuth(
+  projectId: string,
+  linkId: string,
+): Promise<{ authorize_url: string; redirect_uri: string; app_source?: string }> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/oauth/start`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+export function createGitLabWebhook(
+  projectId: string,
+  linkId: string,
+): Promise<{ url: string; created: boolean }> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/webhook`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Check bot token, webhook and deliveries for one channel (owner only). */
+export function checkGitLabChannelHealth(
+  projectId: string,
+  linkId: string,
+): Promise<GitLabChannelHealth> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Idempotent channel repair; steps report what was fixed or needs consent. */
+export function repairGitLabChannel(
+  projectId: string,
+  linkId: string,
+): Promise<GitLabChannelHealth> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Unlink a GitLab project from a Factory project (owner only). */
+export function unlinkGitLabProject(
+  projectId: string,
+  linkId: string,
+): Promise<{ id: string; deleted: boolean }> {
+  return request(projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}`), {
+    method: "DELETE",
+  });
+}
+
+/** One channel event decision; live rules act, observe rules only record. */
+export interface ChannelEvent {
+  source: string;
+  binding_id?: string | null;
+  external_id: string;
+  entity_key: string;
+  type: string;
+  actor: string;
+  decision:
+    | "pending"
+    | "retrying"
+    | "routed"
+    | "batched"
+    | "would_route"
+    | "would_batch"
+    | "action_failed"
+    | "escalated"
+    | "dropped"
+    | "coalesced";
+  reason: string;
+  rule: string | null;
+  mode?: string | null;
+  action?: string | null;
+  batch_id?: string | null;
+  flush_at?: number | null;
+  ticket_id?: string | null;
+  lead_session_id?: string | null;
+  duplicate_count?: number;
+  state?: string | null;
+  attempts?: number;
+  next_retry_at?: number | null;
+  last_error?: string | null;
+  escalation?: { cap: number; needs_you: boolean; attempts: unknown[] } | null;
+  config_version: number | null;
+  created_at: number;
+  outbox?: ChannelOutboxRow | null;
+  event: {
+    entity_kind: string;
+    entity_number: number | null;
+    url: string;
+    title: string;
+    status: string;
+    failed_jobs: string[];
+  };
+}
+
+export interface ChannelOutboxRow {
+  id: string;
+  ticket_id: string;
+  binding_id: string;
+  kind: string;
+  entity_number: number;
+  url: string;
+  body: string;
+  original_body: string;
+  edited: boolean;
+  actor_role: string;
+  state: string;
+  mode: string;
+  attempts: number;
+  next_retry_at: number | null;
+  last_error: string | null;
+  approved_by: string | null;
+  note_url: string | null;
+  created_at: number;
+}
+
+export function listChannelOutbox(
+  projectId: string,
+): Promise<{ items: ChannelOutboxRow[]; mode: string }> {
+  return request(projectPath(projectId, "/factory/channels/outbox"));
+}
+
+export function approveChannelOutbox(
+  projectId: string,
+  rowId: string,
+  body?: string,
+): Promise<ChannelOutboxRow> {
+  return send(
+    projectPath(projectId, `/factory/channels/outbox/${rowId}/approve`),
+    "POST",
+    body === undefined ? {} : { body },
+    true,
+  );
+}
+
+export function rejectChannelOutbox(projectId: string, rowId: string): Promise<ChannelOutboxRow> {
+  return send(projectPath(projectId, `/factory/channels/outbox/${rowId}/reject`), "POST", {}, true);
+}
+
+export interface ChannelIntake {
+  yaml: string;
+  version: number;
+  updated_by?: string | null;
+  updated_at?: number | null;
+  has_previous?: boolean;
+  observe_only: boolean;
+}
+
+export function listChannelEvents(
+  projectId: string,
+  decision: string | null = null,
+): Promise<{
+  items: ChannelEvent[];
+  next_offset: number | null;
+  dropped_count: number;
+  observe_only: boolean;
+}> {
+  return request(
+    projectPath(projectId, `/factory/channels/events${query({ decision, limit: PAGE })}`),
+  );
+}
+
+export function getChannelIntake(projectId: string): Promise<ChannelIntake> {
+  return request(projectPath(projectId, "/factory/channels/intake"));
+}
+
+export function putChannelIntake(
+  projectId: string,
+  yaml: string,
+  confirmMultiLive = false,
+): Promise<ChannelIntake> {
+  return send(
+    projectPath(projectId, "/factory/channels/intake"),
+    "PUT",
+    { yaml, confirm_multi_live: confirmMultiLive },
+    true,
+  );
+}
+
+export function rollbackChannelIntake(
+  projectId: string,
+  confirmMultiLive = false,
+): Promise<ChannelIntake> {
+  return send(
+    projectPath(projectId, "/factory/channels/intake/rollback"),
+    "POST",
+    { confirm_multi_live: confirmMultiLive },
+    true,
+  );
+}
+
+export function testChannelIntake(
+  projectId: string,
+  yaml: string,
+): Promise<{
+  tested: number;
+  would_route: number;
+  dropped: number;
+  coalesced: number;
+  changed: number;
+}> {
+  return send(projectPath(projectId, "/factory/channels/intake/test"), "POST", { yaml });
 }
 
 export function getTicketSummary(

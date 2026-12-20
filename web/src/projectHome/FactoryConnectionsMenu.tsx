@@ -1,10 +1,11 @@
-import { lazy, Suspense, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PlugIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FactoryGitLabLinksSettings } from "./FactoryGitLabLinksSettings";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
@@ -39,6 +40,7 @@ interface ConnectionsProps {
   initialStage?: { id: string; name: string };
   owner: boolean;
   slackAvailable?: boolean;
+  gitlabAvailable?: boolean;
   compact?: boolean;
 }
 
@@ -51,6 +53,18 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [slackOpen, setSlackOpen] = useState(false);
+  const [gitlabOpen, setGitlabOpen] = useState(
+    () => new URLSearchParams(window.location.search).get("connections") === "gitlab",
+  );
+  useEffect(() => {
+    const onPop = () => {
+      if (new URLSearchParams(window.location.search).get("connections") === "gitlab") {
+        setGitlabOpen(true);
+      }
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
   const [source, setSource] = useState<Source | null>(null);
   const preset =
     source &&
@@ -76,7 +90,12 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     staleTime: 30_000,
   });
   if (slackOpen && (!factoryOn || !props.slackAvailable)) setSlackOpen(false);
-  if (!factoryOn || (props.owner && !sourcesAvailable && !props.slackAvailable)) return null;
+  if (gitlabOpen && (!factoryOn || !props.gitlabAvailable)) setGitlabOpen(false);
+  if (
+    !factoryOn ||
+    (props.owner && !sourcesAvailable && !props.slackAvailable && !props.gitlabAvailable)
+  )
+    return null;
   return (
     <>
       <Popover open={open} onOpenChange={setOpen}>
@@ -118,6 +137,10 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                   setOpen(false);
                   setSlackOpen(true);
                 }}
+                onOpenGitLabSettings={() => {
+                  setOpen(false);
+                  setGitlabOpen(true);
+                }}
               />
             ) : (
               <ReaderConnections
@@ -129,6 +152,11 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                 onOpenSlackSettings={() => {
                   setOpen(false);
                   setSlackOpen(true);
+                }}
+                gitlabAvailable={props.gitlabAvailable === true}
+                onOpenGitLabSettings={() => {
+                  setOpen(false);
+                  setGitlabOpen(true);
                 }}
               />
             ))}
@@ -148,6 +176,23 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               <DialogTitle>Connections · Slack channels</DialogTitle>
             </DialogHeader>
             <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
+          </DialogContent>
+        </Dialog>
+      )}
+      {props.gitlabAvailable && gitlabOpen && (
+        <Dialog open onOpenChange={setGitlabOpen}>
+          <DialogContent
+            className="max-h-[85vh] overflow-y-auto sm:max-w-xl"
+            aria-describedby={undefined}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              triggerRef.current?.focus();
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>Connections · GitLab projects</DialogTitle>
+            </DialogHeader>
+            <FactoryGitLabLinksSettings projectId={props.projectId} canManage={props.owner} />
           </DialogContent>
         </Dialog>
       )}
@@ -182,6 +227,8 @@ function ReaderConnections({
   retry,
   slackAvailable,
   onOpenSlackSettings,
+  gitlabAvailable,
+  onOpenGitLabSettings,
 }: {
   connections: ProjectConnections | null | undefined;
   pending: boolean;
@@ -189,6 +236,8 @@ function ReaderConnections({
   retry: () => void;
   slackAvailable: boolean;
   onOpenSlackSettings: () => void;
+  gitlabAvailable: boolean;
+  onOpenGitLabSettings: () => void;
 }) {
   if (pending) {
     return (
@@ -243,6 +292,22 @@ function ReaderConnections({
           size="sm"
           disabled={!slackAvailable}
           onClick={onOpenSlackSettings}
+          aria-label="View Slack channels"
+        >
+          View
+        </Button>
+      </div>
+      <div className="flex items-center justify-between gap-3 border-t pt-2">
+        <div>
+          <p className="font-medium">GitLab projects</p>
+          <p className="text-muted-foreground">Linked projects send events to the Lead</p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!gitlabAvailable}
+          onClick={onOpenGitLabSettings}
+          aria-label="View GitLab projects"
         >
           View
         </Button>
@@ -262,11 +327,14 @@ function OwnerConnections({
   initialStage,
   onSetup,
   onOpenSlackSettings,
+  onOpenGitLabSettings,
   slackAvailable,
+  gitlabAvailable,
   sourcesAvailable,
 }: ConnectionsProps & {
   onSetup: (source: Source) => void;
   onOpenSlackSettings: () => void;
+  onOpenGitLabSettings: () => void;
   sourcesAvailable: boolean;
 }) {
   return (
@@ -283,6 +351,17 @@ function OwnerConnections({
           onClick={onOpenSlackSettings}
         >
           Manage channel links
+        </Button>
+      </section>
+      <section aria-label="GitLab" className="space-y-2 border-t pt-3 text-sm">
+        <h3 className="font-medium">GitLab</h3>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!gitlabAvailable}
+          onClick={onOpenGitLabSettings}
+        >
+          Manage project links
         </Button>
       </section>
     </>
