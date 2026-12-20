@@ -156,7 +156,7 @@ class DocKind:
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
     :param project_total_cap: Shared total allowed when this kind inserts a new key.
-        Build rows stop at 40,000 so ordinary writes retain headroom.
+        High-volume rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
@@ -320,6 +320,65 @@ DOC_KINDS: dict[str, DocKind] = {
         writes_per_second=100,
         burst=200,
         project_total_cap=40_000,
+    ),
+    # A project's link to one GitLab project; its payload names the claim key.
+    # Code 121 was briefly shared with mandate_outcome in an unreleased
+    # prototype; bindings written then are unreadable as bindings and must
+    # be re-linked. Never reuse 121 for a binding again.
+    "gitlab_binding": DocKind(code=128, cap=50, key=key_format(ID), project_total_cap=40_000),
+    # Hash of instance URL + GitLab project id, so each GitLab project is linked
+    # to one Factory project in the workspace. The URL itself is in the payload.
+    "gitlab_project": DocKind(
+        code=122,
+        cap=10_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=30,
+        held_by=HeldBy("gitlab_binding", "claim_key"),
+    ),
+    # Codes 123-125, 127 and 130-132 are reserved for later channel
+    # slices; never give them to another kind in the meantime.
+    # One channel event (queued, then recorded in the observe stream), keyed
+    # by a hash of binding + source + delivery id, so a duplicate delivery
+    # dedupes on this document itself. TTL 30d is the dedupe/replay and
+    # observe-history window (as slack_thread/slack_msg); shorter would
+    # reopen duplicate deliveries and business-claim coalescing.
+    "channel_event": DocKind(
+        code=126,
+        cap=20_000,
+        key=key_format(HASH),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+        project_total_cap=40_000,
+    ),
+    # Channel index documents, keyed by prefixed shapes: q:<due>:<hash>
+    # queue, b:<hash> business claim, s:<inv_created>:<inv_seq>:<hash>
+    # newest-first observe stream.
+    "channel_index": DocKind(
+        code=129,
+        # At most the shared 40k channel total these rows insert under;
+        # ~1-2 index rows per event against channel_event's 20k cap.
+        cap=40_000,
+        key=one_of(
+            key_format(literal("q"), external_id("due", "[0-9]{10}", "1800000000"), HASH),
+            key_format(literal("b"), HASH),
+            key_format(
+                literal("s"),
+                external_id("inv_created", "[0-9]{10}", "1800000000"),
+                external_id("inv_seq", "[0-9]{20}", "0" * 20),
+                HASH,
+            ),
+        ),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+        project_total_cap=40_000,
+    ),
+    # Projects with channel work, so a restart boot scan finds pending rows
+    # without waiting for the next webhook. Keyed by hash of project id.
+    "channel_registry": DocKind(
+        code=133, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=30
     ),
 }
 
