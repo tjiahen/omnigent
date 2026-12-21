@@ -823,11 +823,12 @@ def ensure_worker(
                             "Channels drain skipped inactive/deleted project %s", project_id
                         )
                         return 0
+
                     return int(
                         drain_project(
                             factory,
                             project,
-                            lambda binding_id: _binding(factory.beta, project_id, binding_id),
+                            lambda binding_id: _binding_for(factory.beta, project_id, binding_id),
                             lead_deliver=make_lead_deliver(project_id, project.user_id),
                             lead_is_local=lead_is_local,
                         )

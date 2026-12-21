@@ -29,7 +29,7 @@ def _context(event: dict[str, Any], *, is_bot: bool = False) -> dict[str, Any]:
 
 def test_yaml_validation() -> None:
     rules = channels.parse_intake_yaml(channels.DEFAULT_YAML)
-    assert list(rules) == ["factory-ci", "work-item-to-lead"]
+    assert list(rules) == ["factory-ci", "work-item-to-lead", "slack-mention"]
     assert rules["factory-ci"].id == "factory-ci"
     assert rules["factory-ci"].name == "factory-ci"
     assert rules["factory-ci"].source == "gitlab"
@@ -481,7 +481,7 @@ def test_do_only_defaults_template_rejection_and_envelope() -> None:
     message = channels.lead_message("factory-ci", 3, [summary], "Keep MRs green.")
     assert "pipeline_failed on pipeline !9: Fix by dev in g/p on feature" in message
     assert "run 123" in message and "failed jobs: test" in message
-    assert message.index("GITLAB_EVENT") < message.index("Instruction: Keep MRs green.")
+    assert message.index("CHANNEL_EVENT") < message.index("Instruction: Keep MRs green.")
 
 
 def test_unknown_key_error_names_line() -> None:

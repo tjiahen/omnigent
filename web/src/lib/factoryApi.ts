@@ -1138,6 +1138,45 @@ export function updateGitLabSubgroup(
   return send(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, "PATCH", change, true);
 }
 
+export interface SlackWorkspace {
+  id: string;
+  team_id: string | null;
+  team_name: string | null;
+  bot_user_id: string | null;
+  state: string;
+  signing_secret_configured: boolean;
+  bot_token_configured: boolean;
+  admin_token_configured: boolean;
+  events_path: string;
+}
+
+export function listSlackWorkspacesAdmin(): Promise<{ data: SlackWorkspace[] }> {
+  return request("/v1/slack/workspaces");
+}
+
+export function connectSlackWorkspace(change: {
+  bot_token: string;
+  signing_secret: string;
+  admin_token?: string;
+}): Promise<SlackWorkspace> {
+  return send("/v1/slack/workspaces", "POST", change, true);
+}
+
+export function disconnectSlackWorkspace(id: string): Promise<SlackWorkspace> {
+  return request(`/v1/slack/workspaces/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function listProjectSlackWorkspaces(projectId: string): Promise<{ data: SlackWorkspace[] }> {
+  return request(projectPath(projectId, "/slack/workspaces"));
+}
+
+export function connectSlackChannel(
+  projectId: string,
+  change: { workspace_id: string; channel_id: string; user_token: string },
+): Promise<{ id: string; channel_name: string | null; events_path: string }> {
+  return send(projectPath(projectId, "/slack/channel-intake/connect"), "POST", change, true);
+}
+
 export function listProjectGitLabSubgroups(projectId: string): Promise<GitLabSubgroups> {
   return request(projectPath(projectId, "/gitlab/subgroups"));
 }

@@ -41,6 +41,7 @@ import {
 import { relativeTime } from "@/lib/relativeTime";
 import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
 import { FactorySubgroupPicker } from "./FactorySubgroupPicker";
+import { FactorySlackConnectDialog } from "./FactorySlackConnectDialog";
 
 const SECTIONS = ["Stream", "Intake rules"] as const;
 type Section = (typeof SECTIONS)[number];
@@ -188,6 +189,7 @@ export function FactoryProjectChannels({
   const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [addChannelOpen, setAddChannelOpen] = useState(false);
+  const [addSlackOpen, setAddSlackOpen] = useState(false);
   const [verifiedYaml, setVerifiedYaml] = useState<string | null>(null);
   const [unlinkOpen, setUnlinkOpen] = useState(false);
   const [unlinkError, setUnlinkError] = useState<string | null>(null);
@@ -219,7 +221,7 @@ export function FactoryProjectChannels({
   const events = useQuery({
     queryKey: [...factoryKeys.channels(projectId), channel?.id ?? "none"],
     queryFn: () => listChannelEvents(projectId, null, channel?.id ?? null),
-    enabled: active && channel !== null,
+    enabled: active,
     refetchInterval: active ? 5_000 : false,
   });
 
@@ -409,6 +411,11 @@ export function FactoryProjectChannels({
               </Button>
             )}
             {canManage && (
+              <Button size="sm" variant="outline" onClick={() => setAddSlackOpen(true)}>
+                Add Slack
+              </Button>
+            )}
+            {canManage && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button type="button" variant="ghost" size="icon-sm" aria-label="Channel actions">
@@ -449,6 +456,15 @@ export function FactoryProjectChannels({
         )}
       </div>
       {oauthMessage && <p className="mt-2 text-sm">{oauthMessage}</p>}
+      <FactorySlackConnectDialog
+        projectId={projectId}
+        open={addSlackOpen}
+        onOpenChange={setAddSlackOpen}
+        onConnected={(message) => {
+          setNotice(message);
+          invalidate();
+        }}
+      />
       {notice && !editingIntake && (
         <div className="mt-2 flex flex-col gap-1">
           <p role="status" className="text-sm">
@@ -466,9 +482,14 @@ export function FactoryProjectChannels({
             red pipelines will show up here before anything acts.
           </p>
           {canManage && (
-            <Button size="sm" onClick={openAddRepo}>
-              Add repo
-            </Button>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={openAddRepo}>
+                Add repo
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setAddSlackOpen(true)}>
+                Add Slack
+              </Button>
+            </div>
           )}
         </div>
       ) : (
@@ -551,7 +572,11 @@ export function FactoryProjectChannels({
                               </td>
                               <td className="py-1.5 pr-2 whitespace-nowrap">
                                 <span className="bg-muted text-muted-foreground mr-1.5 rounded px-1.5 py-0.5 text-xs">
-                                  {item.source === "gitlab" ? "GitLab" : item.source}
+                                  {item.source === "gitlab"
+                                    ? "GitLab"
+                                    : item.source === "slack"
+                                      ? "Slack"
+                                      : item.source}
                                 </span>
                                 {EVENT_LABEL[item.type] ?? item.type.replaceAll("_", " ")}
                               </td>

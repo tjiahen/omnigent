@@ -276,7 +276,7 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByText("New channel")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
-    expect(screen.queryByText(/Slack/)).not.toBeTruthy();
+    expect(screen.getAllByText(/Slack/).length).toBeGreaterThan(0);
     // Readable stream: plain event, pipeline id + MR, would-wake decision.
     expect(await screen.findByText("Pipeline failed")).toBeTruthy();
     expect(screen.getByText("Pipeline #123 · MR !9")).toBeTruthy();
@@ -322,7 +322,7 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByRole("dialog", { name: "Add repo" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Connect a single repo →" }));
     expect(await screen.findByText("New channel")).toBeTruthy();
-    expect(screen.queryByText(/Slack/)).not.toBeTruthy();
+    expect(screen.getAllByText(/Slack/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/Custom webhook mapper/)).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /GitLab — merge requests/ }));
     expect(screen.getByLabelText("GitLab.com (default)")).toBeChecked();
