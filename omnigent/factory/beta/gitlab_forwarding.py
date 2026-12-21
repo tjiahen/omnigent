@@ -572,6 +572,8 @@ def _revoked(binding: dict[str, Any]) -> bool:
         binding.get("token_state") == "removed"
         or binding.get("state") == "disabled"
         or binding.get("repo_state") == "disabled"
+        or binding.get("workspace_state") == "disconnected"
+        or (binding.get("desired_state") not in (None, "active"))
     )
 
 
@@ -1018,7 +1020,7 @@ def process_event(
             legacy_done=True,
         )
         return
-    if binding.get("state") == "disabled" or binding.get("repo_state") == "disabled":
+    if _revoked(binding):
         # Unlinked while queued: terminal, no Lead wake, no legacy ticket.
         channels.finish_event(
             store,
@@ -1031,8 +1033,9 @@ def process_event(
             suppress_legacy=True,
         )
         return
-    mapped = _mapped_ticket(store, project.id, binding, event)
-    event["tracked"] = mapped is not None
+    if event.get("source") == "gitlab":
+        mapped = _mapped_ticket(store, project.id, binding, event)
+        event["tracked"] = mapped is not None
     claim = {"key": key, "payload": payload, "entity_key": payload.get("entity_key")}
     # A stale processing claim whose live action may already have landed is
     # never re-acted: outcome unknown beats a duplicate Lead wake.
@@ -1073,7 +1076,7 @@ def process_event(
     current_payload = current.payload if current is not None else {}
     if current_payload.get("state") in ("pending", "retrying", "failed", "done", "batched"):
         return
-    if suppress:
+    if suppress or event.get("source") != "gitlab":
         channels.finish_event(store, project.id, key, channels_done=True, legacy_done=True)
         return
     try:
