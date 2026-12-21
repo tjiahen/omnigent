@@ -39,7 +39,7 @@ def test_yaml_validation() -> None:
     assert rules["factory-ci"].when == "mr.tracked && !mr.draft"
     assert rules["work-item-to-lead"].source == "gitlab"
     assert rules["work-item-to-lead"].event_type == "issue_opened"
-    assert rules["work-item-to-lead"].batch_window is None
+    assert rules["work-item-to-lead"].batch_window == 600
     assert rules["work-item-to-lead"].mode == "observe"
     assert rules["work-item-to-lead"].when is None
     assert rules["work-item-to-lead"].action == "lead_forward"
@@ -118,7 +118,8 @@ def test_gate_decisions() -> None:
         "labels": ["factory"],
         "confidential": False,
     }
-    assert channels.decide(rules, _context(issue), None)["decision"] == "would_route"
+    assert channels.decide(rules, _context(issue), None)["decision"] == "would_batch"
+    assert channels.decide(rules, _context(issue), None)["reason"] == "batch_600s"
     assert channels.decide(rules, _context(issue), "confidential")["reason"] == "confidential"
     assert channels.decide(rules, _context(issue), "bot_event")["decision"] == "dropped"
     green = {**tracked, "status": "success", "type": "pipeline_succeeded"}
@@ -287,6 +288,7 @@ async def test_live_lead_cel_false_and_lead_failure(
 
     lead_yaml = (
         "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n"
+        "    batch: immediate\n"
         "    when: \"'factory' in issue.labels\"\n    do: lead\n"
     )
     assert (

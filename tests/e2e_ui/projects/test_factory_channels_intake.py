@@ -532,6 +532,7 @@ def test_channels_full_process_create_bot_signed_intake(
                     "    mode: observe\n"
                     "  work-item-to-lead:\n"
                     "    mode: live\n"
+                    "    batch: immediate\n"
                     "    when: \"'factory' in issue.labels\"\n"
                     "    do: lead\n"
                 ),

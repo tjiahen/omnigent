@@ -38,7 +38,10 @@ async def _save_intake(client: Any, project: str, yaml: str) -> None:
     assert response.status_code == 200, response.text
 
 
-LIVE_LEAD = "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n    do: lead\n"
+LIVE_LEAD = (
+    "version: 1\nautomations:\n  work-item-to-lead:\n"
+    "    mode: live\n    batch: immediate\n    do: lead\n"
+)
 
 # Tests drain explicitly with an injected clock; no worker races, no sleeps.
 gitlab_link.WORKER_AUTOSTART = False
@@ -360,7 +363,8 @@ async def test_default_observe_admits_nothing(make: Any) -> None:
     tickets = app.state.factory.tickets.list_tickets(project, limit=10)
     assert len(tickets.items if hasattr(tickets, "items") else tickets) == 0
     stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
-    assert stream["items"][0]["decision"] == "would_route"
+    assert stream["items"][0]["decision"] == "would_batch"
+    assert stream["items"][0]["reason"] == "batch_600s"
 
 
 @pytest.mark.asyncio

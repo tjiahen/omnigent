@@ -153,7 +153,7 @@ BUILTIN_AUTOMATIONS: dict[str, AutomationPreset] = {
         source="gitlab",
         event_type="issue_opened",
         when=None,
-        batch_window=None,
+        batch_window=600,
         do="Triage with external_ref. Lead decides ticket.",
     ),
 }
@@ -161,8 +161,7 @@ BUILTIN_AUTOMATIONS: dict[str, AutomationPreset] = {
 
 DEFAULT_YAML = """\
 # Pick built-in automation IDs and their mode; custom IDs add on: + do:.
-# Built-ins: factory-ci (gitlab/pipeline_failed, tracked non-draft MRs,
-# batch 10m) and work-item-to-lead (gitlab/issue_opened, immediate).
+# Both built-ins start in observe mode and batch for 10m.
 # Override any knob inline (when:, batch: immediate | 5m, do: |).
 version: 1
 automations:

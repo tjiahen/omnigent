@@ -334,7 +334,7 @@ async def test_observe_shadow_and_kill_switch(make: Any, monkeypatch: pytest.Mon
     assert all("11" not in ticket.title for ticket in items)
     stream = (await client.get(base + "/events")).json()
     issue_rows = [item for item in stream["items"] if item["type"] == "issue_opened"]
-    assert issue_rows and issue_rows[0]["decision"] in ("would_route", "dropped")
+    assert issue_rows and issue_rows[0]["decision"] in ("would_batch", "would_route", "dropped")
 
     # Kill switch: queue a live batch, flip to observe, flush is suppressed.
     clock = [1_800_000_000]
