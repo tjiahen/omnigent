@@ -69,6 +69,7 @@ RETRY_DELAYS = (30, 120, 600, 1800)
 MAX_ATTEMPTS = 5
 STALE_PROCESSING_SECONDS = 180
 BATCH_LEASE_SECONDS = 180
+REMOTE_HOST_FALLBACK_SECONDS = 30
 DUE_PAGE = 200
 INDEX_SCAN_MAX = 1_000
 EVICT_BATCH_MAX = 100
@@ -1596,6 +1597,47 @@ def schedule_retry(
     return True
 
 
+def defer_event_for_remote_host(
+    store: Any,
+    project_id: str,
+    key: str,
+    *,
+    expect_token: str | None = None,
+) -> bool:
+    """Release a live Lead event back to pending without spending an attempt.
+
+    Lets the replica holding Lead's host claim it on its next tick while
+    recording ``remote_wait_since`` so a fallback claim still runs after
+    ``REMOTE_HOST_FALLBACK_SECONDS`` if the owner never picks it up.
+    """
+    captured: dict[str, Any] = {}
+
+    def release(payload: dict[str, Any]) -> dict[str, Any] | None:
+        captured.clear()
+        if expect_token is not None and payload.get("claim_token") != expect_token:
+            return None
+        now = now_seconds()
+        updated = {
+            **payload,
+            "state": "pending",
+            "attempts": max(0, int(payload.get("attempts") or 0) - 1),
+            "processing_started_at": None,
+            "stale_reclaim": False,
+            "remote_wait_since": int(payload.get("remote_wait_since") or now),
+            "next_retry_at": now,
+        }
+        captured.update(updated)
+        return updated
+
+    try:
+        if store.update_doc(project_id, EVENT_KIND, key, release) and captured:
+            _sync_event_index(store, project_id, key, captured)
+            return True
+    except Exception:
+        _logger.warning("Couldn't defer a channel event for remote host", exc_info=True)
+    return False
+
+
 def finish_event(
     store: Any, project_id: str, key: str, *, expect_token: str | None = None, **fields: Any
 ) -> bool:
@@ -1898,6 +1940,41 @@ def retry_batch(store: Any, project_id: str, batch: dict[str, Any], reason: str)
                 next_retry_at=next_retry,
             )
     return True
+
+
+def defer_batch_for_remote_host(store: Any, project_id: str, batch: dict[str, Any]) -> bool:
+    """Release a claimed batch back to pending without spending an attempt."""
+    token = batch.get("claim_token")
+    captured: dict[str, Any] = {}
+
+    def release(payload: dict[str, Any]) -> dict[str, Any] | None:
+        captured.clear()
+        if token is not None and payload.get("claim_token") != token:
+            return None
+        now = now_seconds()
+        updated = {
+            **payload,
+            "state": "pending",
+            "attempts": max(0, int(payload.get("attempts") or 0) - 1),
+            "remote_wait_since": int(payload.get("remote_wait_since") or now),
+            "next_retry_at": now,
+        }
+        captured.update(updated)
+        return updated
+
+    try:
+        if store.update_doc(project_id, BATCH_KIND, batch["key"], release) and captured:
+            due = int(captured["next_retry_at"])
+            _index_put(
+                store,
+                project_id,
+                _due_index_key("f", due, batch["key"]),
+                {"batch_key": batch["key"]},
+            )
+            return True
+    except Exception:
+        _logger.warning("Couldn't defer a channel batch for remote host", exc_info=True)
+    return False
 
 
 def finish_batch(store: Any, project_id: str, batch: dict[str, Any], **outcome: Any) -> bool:

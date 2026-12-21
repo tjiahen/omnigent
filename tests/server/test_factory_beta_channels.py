@@ -1025,3 +1025,126 @@ def test_register_project_refreshes_registry_ttl_daily(monkeypatch: pytest.Monke
     channels.register_project(pid, store)
     assert len(writes) == 2 and writes[1]["last_seen_at"] == 1_800_086_400
     channels._registered_projects.discard(pid)
+
+
+@pytest.mark.asyncio
+async def test_lead_only_host_affinity_defers_without_stalling_observe_or_spending_attempts(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.beta import gitlab_link
+
+    clock = [1_800_000_000]
+    monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
+    delivered: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            delivered.append(stable_id) or ("lead-session", None)
+        ),
+    )
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/factory/channels"
+    factory = app.state.factory
+    lead_session = SimpleNamespace(id="lead-session", host_id="host-a")
+    monkeypatch.setattr(gitlab_forwarding, "project_router", lambda f, p: "lead")
+    monkeypatch.setattr(factory, "live_identity_session", lambda p, i: lead_session)
+
+    def drain_as(local_host: str) -> int:
+        return gitlab_forwarding.drain_project(
+            factory,
+            factory.project(project),
+            lambda bid: gitlab_link._binding(factory.beta, project, bid),
+            lead_deliver=lambda sid, text, stable_id: True,
+            host_is_local=lambda host_id: host_id == local_host,
+        )
+
+    # 1. Observe event completes immediately on a non-owner replica.
+    await _deliver(client, project, binding, _issue(1))
+    drain_as("host-b")
+    stream = (await client.get(base + "/events")).json()["items"]
+    obs = [item for item in stream if item["entity_key"].endswith(":1")]
+    assert obs and obs[0]["decision"] == "would_batch" and obs[0]["state"] == "done"
+    assert not delivered
+
+    # 2. Live immediate Lead event defers on non-owner without spending an attempt,
+    #    skips claiming on repeat ticks, and delivers immediately on the owner replica.
+    live_immediate = (
+        "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n"
+        "    batch: immediate\n    do: lead\n"
+    )
+    assert (
+        await client.put(
+            base + "/intake", json={"yaml": live_immediate, "confirm_multi_live": True}
+        )
+    ).status_code == 200
+    await _deliver(client, project, binding, _issue(2))
+    drain_as("host-b")
+    stream = (await client.get(base + "/events")).json()["items"]
+    ev2 = next(item for item in stream if item["entity_key"].endswith(":2"))
+    assert ev2["state"] == "pending" and ev2["attempts"] == 0
+    raw_ev2 = next(
+        item
+        for item in channels._all_events(factory.beta, project)
+        if item["entity_key"].endswith(":2")
+    )
+    assert raw_ev2["remote_wait_since"] == clock[0]
+    assert not delivered
+
+    claims: list[str] = []
+    real_claim = channels.claim_processing
+
+    def spy_claim(store: Any, pid: str, key: str) -> Any:
+        claims.append(key)
+        return real_claim(store, pid, key)
+
+    monkeypatch.setattr(channels, "claim_processing", spy_claim)
+    clock[0] += 5
+    drain_as("host-b")
+    assert claims == [] and not delivered
+
+    drain_as("host-a")
+    assert len(delivered) == 1
+    stream = (await client.get(base + "/events")).json()["items"]
+    ev2 = next(item for item in stream if item["entity_key"].endswith(":2"))
+    assert ev2["decision"] == "routed" and ev2["state"] == "done" and ev2["attempts"] == 1
+
+    # 3. Fallback: if the owner never picks it up, non-owner delivers after 30s.
+    await _deliver(client, project, binding, _issue(3))
+    drain_as("host-b")
+    assert len(delivered) == 1
+    clock[0] += channels.REMOTE_HOST_FALLBACK_SECONDS
+    drain_as("host-b")
+    assert len(delivered) == 2
+
+    # 4. Batched live Lead event defers on non-owner without spending an attempt
+    #    and flushes immediately on the owner replica.
+    live_batched = (
+        "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n"
+        "    batch: 10s\n    do: lead\n"
+    )
+    assert (
+        await client.put(base + "/intake", json={"yaml": live_batched, "confirm_multi_live": True})
+    ).status_code == 200
+    await _deliver(client, project, binding, _issue(4))
+    drain_as("host-b")  # joins batch (flush_at = now + 10)
+    batch_claims: list[str] = []
+    real_batch_claim = channels.claim_batch_flush
+
+    def spy_batch_claim(store: Any, pid: str, key: str, **kwargs: Any) -> Any:
+        batch_claims.append(key)
+        return real_batch_claim(store, pid, key, **kwargs)
+
+    monkeypatch.setattr(channels, "claim_batch_flush", spy_batch_claim)
+    clock[0] += 11
+    drain_as("host-b")  # due, non-owner skips without claiming
+    assert batch_claims == [] and len(delivered) == 2
+    drain_as("host-a")  # owner flushes immediately
+    assert len(delivered) == 3
+    stream = (await client.get(base + "/events")).json()["items"]
+    ev4 = next(item for item in stream if item["entity_key"].endswith(":4"))
+    assert ev4["decision"] == "routed" and ev4["state"] == "done"

@@ -769,6 +769,13 @@ def ensure_worker(
 
         return lead_deliver
 
+    host_registry = getattr(app.state, "host_registry", None)
+    host_is_local = (
+        None
+        if host_registry is None or getattr(app.state, "host_sharded", False)
+        else (lambda host_id: host_registry.get(host_id) is not None)
+    )
+
     async def run() -> None:
         semaphore = asyncio.Semaphore(WORKER_MAX_PROJECTS)
 
@@ -787,6 +794,7 @@ def ensure_worker(
                         project,
                         lambda binding_id: _binding(factory.beta, project_id, binding_id),
                         lead_deliver=make_lead_deliver(project_id, project.user_id),
+                        host_is_local=host_is_local,
                     )
 
                 try:
