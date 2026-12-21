@@ -638,10 +638,10 @@ export function FactoryProjectChannels({
                       Pick built-in automation IDs (factory-ci, work-item-to-lead) and their mode,
                       or add a custom ID with on: gitlab/&lt;event&gt; and do: (supports multiline
                       do: |). Event context is attached automatically, no templating in do:. Saved
-                      in project settings{intake.data ? ` · v${intake.data.version}` : ""}. Both
-                      built-ins batch 10m by default (factory-ci on tracked non-draft MRs); custom
-                      rules deliver immediately unless batch: is set (batch: immediate, batch: 5m,
-                      or batch: {"{ window: 5m, max: 20 }"}).
+                      in project settings{intake.data ? ` · v${intake.data.version}` : ""}. All
+                      rules batch 10m by default (factory-ci scopes to tracked non-draft MRs);
+                      override with batch: immediate, batch: 5m, or batch:{" "}
+                      {"{ window: 5m, max: 20 }"}.
                     </p>
                     <Textarea
                       aria-label="Intake YAML"

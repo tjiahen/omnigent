@@ -63,6 +63,7 @@ KNOWN_EVENTS = frozenset(
 MAX_YAML_BYTES = 16_000
 STREAM_SCAN_MAX = 1_000
 BATCH_WINDOW_MIN, BATCH_WINDOW_MAX = 10, 86_400
+DEFAULT_BATCH_WINDOW = 600
 BATCH_MAX_MIN, BATCH_MAX_MAX, BATCH_MAX_DEFAULT = 1, 100, 20
 RETRY_DELAYS = (30, 120, 600, 1800)
 MAX_ATTEMPTS = 5
@@ -136,8 +137,8 @@ class AutomationPreset:
     source: str
     event_type: str
     when: str | None
-    batch_window: int | None
     do: str
+    batch_window: int | None = DEFAULT_BATCH_WINDOW
     max_attempts: int = 3
 
 
@@ -146,14 +147,12 @@ BUILTIN_AUTOMATIONS: dict[str, AutomationPreset] = {
         source="gitlab",
         event_type="pipeline_failed",
         when="mr.tracked && !mr.draft",
-        batch_window=600,
         do="Keep factory MRs green. Human merges.",
     ),
     "work-item-to-lead": AutomationPreset(
         source="gitlab",
         event_type="issue_opened",
         when=None,
-        batch_window=600,
         do="Triage with external_ref. Lead decides ticket.",
     ),
 }
@@ -161,7 +160,7 @@ BUILTIN_AUTOMATIONS: dict[str, AutomationPreset] = {
 
 DEFAULT_YAML = """\
 # Pick built-in automation IDs and their mode; custom IDs add on: + do:.
-# Both built-ins start in observe mode and batch for 10m.
+# Every rule starts in observe mode and batches for 10m by default.
 # Override any knob inline (when:, batch: immediate | 5m, do: |).
 version: 1
 automations:
@@ -467,7 +466,7 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
             rule_id,
             raw.get("batch"),
             text,
-            default_window=preset.batch_window if preset is not None else None,
+            default_window=preset.batch_window if preset is not None else DEFAULT_BATCH_WINDOW,
         )
         max_attempts = raw.get("max_attempts", preset.max_attempts if preset is not None else 3)
         if type(max_attempts) is not int or not 1 <= max_attempts <= 10:

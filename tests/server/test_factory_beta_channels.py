@@ -854,6 +854,7 @@ def test_yaml_rejects_unknown_alias_duplicate_and_matches_tab() -> None:
     assert list(rules) == ["mr-triage"]
     assert rules["mr-triage"].event_type == "mr_opened"
     assert rules["mr-triage"].source == "gitlab"
+    assert rules["mr-triage"].batch_window == 600
 
 
 @pytest.mark.asyncio
@@ -883,6 +884,7 @@ async def test_multi_automation_fanout_dedupe_kill_switch_and_test_endpoint(
         "    on: gitlab/pipeline_failed\n"
         "    when: \"actor.username == 'renovate-bot'\"\n"
         "    mode: observe\n"
+        "    batch: immediate\n"
         "    do: Fix mechanical Renovate CI failures.\n"
     )
     saved = await client.put(
