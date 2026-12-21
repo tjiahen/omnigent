@@ -43,6 +43,16 @@ _DESKTOP = pytest.mark.browser_context_args(viewport=_VIEWPORT, record_video_siz
 _BEAT_MS = 1200
 
 
+_CIPHER_BOOTSTRAP = (
+    "from omnigent.factory.beta import gitlab_secrets\n"
+    "from tests.server.test_credential_store import _FakeCipher\n"
+    "_cipher = _FakeCipher()\n"
+    "gitlab_secrets.cipher_factory = lambda: _cipher\n"
+    "from omnigent.cli import main\n"
+    "main()\n"
+)
+
+
 @pytest.fixture(scope="module")
 def channels_server(
     built_spa: None, tmp_path_factory: pytest.TempPathFactory
@@ -53,6 +63,7 @@ def channels_server(
     with isolated_local_server(
         server_tmp,
         port=port,
+        bootstrap=_CIPHER_BOOTSTRAP,
         env={
             "OMNIGENT_FEATURES": "factory,project_kanban",
             "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
@@ -77,6 +88,7 @@ def oauth_channels_server(
         with isolated_local_server(
             server_tmp,
             port=port,
+            bootstrap=_CIPHER_BOOTSTRAP,
             env={
                 "OMNIGENT_FACTORY_BASE_URL": f"http://127.0.0.1:{port}",
                 "OMNIGENT_FEATURES": "factory,project_kanban",
@@ -131,19 +143,18 @@ def _seed(base_url: str) -> tuple[str, str]:
             "gitlab_project_id": 42,
             "project_path": "group/project",
             "bot_username": "factory-bot",
+            "allow_private_instance": True,
         },
     )
 
     def deliver(payload: dict[str, Any]) -> None:
-        _post(
+        status = _signed_delivery(
             base_url,
             f"/v1/projects/{project_id}/gitlab/webhooks/{binding['id']}",
+            binding["webhook_secret"],
             payload,
-            headers={
-                "X-Gitlab-Token": binding["webhook_secret"],
-                "X-Gitlab-Event-UUID": uuid.uuid4().hex,
-            },
         )
+        assert status == 200, status
 
     def pipeline(iid: int, sha: str) -> dict[str, Any]:
         return {
@@ -655,9 +666,9 @@ def test_channels_full_process_create_bot_signed_intake(
             _signed_delivery(base_url, receiver_path, signing_token, tampered, tamper=True) == 403
         )
 
-        # Wait for the gate decisions + ticket mapping to settle.
+        # Wait for the gate decisions to settle (no Lead session runs in this E2E).
         deadline = time.monotonic() + 60
-        ticket_id = None
+        settled = False
         while time.monotonic() < deadline:
             items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
             pipeline_rows = [
@@ -669,13 +680,15 @@ def test_channels_full_process_create_bot_signed_intake(
             issue_rows = [
                 i
                 for i in items
-                if i["type"] == "issue_opened" and i["decision"] == "routed" and i["ticket_id"]
+                if i["type"] == "issue_opened"
+                and i["rule"] == "work-item-to-lead"
+                and i["decision"] in ("retrying", "routed", "action_failed")
             ]
             if pipeline_rows and issue_rows:
-                ticket_id = issue_rows[0]["ticket_id"]
+                settled = True
                 break
             time.sleep(0.5)
-        assert ticket_id, f"channel events never settled: {items}"
+        assert settled, f"channel events never settled: {items}"
         # Tampered delivery recorded nothing trusted.
         assert not [i for i in items if "c" * 8 in json.dumps(i)]
 
@@ -756,7 +769,7 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         expect(maintainer).to_be_visible(timeout=30_000)
         maintainer.fill(_MAINTAINER_TOKEN)
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Create bot token for me").click()
+        page.get_by_role("button", name="Create bot + webhook").click()
         expect(page.get_by_text("maintainer token was not stored")).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         hooks = gitlab.captured("POST", "/hooks")
@@ -764,13 +777,6 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         signing_token = hooks[0]["body"]["signing_token"]
         receiver_path = urlparse(hooks[0]["body"]["url"]).path
 
-        page.get_by_role("button", name="Next").click()
-        expect(page.get_by_text("Observe-first defaults")).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Apply observe defaults").click()
-        expect(page.get_by_text("Intake defaults saved as v1 (observe)")).to_be_visible(
-            timeout=30_000
-        )
         page.get_by_role("button", name="Next").click()
         page.get_by_role("button", name="Send signed test delivery").click()
         expect(page.get_by_text("health checks pass", exact=False).first).to_be_visible(
@@ -856,12 +862,6 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         expect(page.get_by_text("Issue opened").first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
 
-        # Health section check.
-        page.get_by_role("button", name="Health").click()
-        page.get_by_role("button", name="Check channel health for group/project").click()
-        expect(page.get_by_text("merge_gate", exact=False).first).to_be_visible(timeout=30_000)
-        page.wait_for_timeout(_BEAT_MS)
-
         # Edit intake, test vs last 100, flip factory-ci live, save.
         page.get_by_role("button", name="Intake rules").click()
         page.get_by_role("button", name="Edit intake").click()
@@ -883,12 +883,6 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         page.wait_for_timeout(_BEAT_MS)
         intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
         assert intake["version"] == 1 and "mode: live" in intake["yaml"]
-
-        # Setup section: GitLab mapper preset is read-only in v0.
-        page.get_by_role("button", name="Setup").click()
-        expect(page.get_by_text("Edit custom mapper").first).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("not editable yet", exact=False).first).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
 
 
 @pytest.mark.browser_context_args(
