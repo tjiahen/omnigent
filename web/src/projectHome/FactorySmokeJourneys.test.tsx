@@ -2394,7 +2394,11 @@ it("combines and clears board filters beside the header's grouping control", asy
   mountBoard();
   const controls = within(await screen.findByRole("region", { name: "Board controls" }));
   const views = within(controls.getByRole("navigation", { name: "Project views" }));
-  expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual(["Board", "Config"]);
+  expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual([
+    "Board",
+    "Config",
+    "Channels",
+  ]);
   // One Filter menu beside Group holds the filters; no selection shows every ticket.
   const funnel = controls.getByRole("button", { name: "Filter tickets" });
   expect(funnel.nextElementSibling).toBe(

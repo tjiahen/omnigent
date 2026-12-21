@@ -20,6 +20,7 @@ def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
         "socket.getaddrinfo",
         lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
     )
+    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "http://test")
 
 
 def _context(event: dict[str, Any], *, is_bot: bool = False) -> dict[str, Any]:

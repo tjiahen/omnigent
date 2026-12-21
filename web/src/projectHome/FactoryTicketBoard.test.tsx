@@ -2204,7 +2204,11 @@ describe("Factory project navigation", () => {
     const recorded = serveNavigation(true);
     renderHome(true, "/projects/Payments?tab=summary&section=prs&folder=notes");
     const views = within(await screen.findByRole("navigation", { name: "Project views" }));
-    expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual(["Board", "Config"]);
+    expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Board",
+      "Config",
+      "Channels",
+    ]);
     expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByRole("link", { name: "Summary" })).toBeNull();
     expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
