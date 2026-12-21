@@ -30,6 +30,15 @@ def _context(event: dict[str, Any], *, is_bot: bool = False) -> dict[str, Any]:
 def test_yaml_validation() -> None:
     rules = channels.parse_intake_yaml(channels.DEFAULT_YAML)
     assert rules["pipeline_failed"].name == "factory-ci"
+    assert rules["pipeline_failed"].batch_window == 600
+    assert rules["issue_opened"].batch_window is None
+    immediate = channels.parse_intake_yaml(
+        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
+        "      do: lead\n      batch: immediate\n"
+    )
+    assert immediate["pipeline_failed"].batch_window is None
+    assert immediate["pipeline_failed"].name == "factory-ci"
+    assert immediate["pipeline_failed"].when == "mr.tracked && !mr.draft"
     batched = channels.parse_intake_yaml(
         "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
         "      do: lead\n      batch: {window: 5m, max: 3}\n"
@@ -76,8 +85,8 @@ def test_gate_decisions() -> None:
         "labels": [],
     }
     outcome = channels.decide(rules, _context(tracked, is_bot=True), None)
-    assert outcome["decision"] == "would_route"
-    assert outcome["reason"] == "mode_observe"
+    assert outcome["decision"] == "would_batch"
+    assert outcome["reason"] == "batch_600s"
     assert outcome["rule"] == "factory-ci"
     untracked = {**tracked, "tracked": False}
     assert channels.decide(rules, _context(untracked), None)["reason"] == "cel_false"
@@ -130,7 +139,9 @@ async def test_observe_stream_and_intake_api(make: Any, monkeypatch: pytest.Monk
     invalid = await client.put(base + "/intake", json={"yaml": "version: 2\nintake: {}"})
     assert invalid.status_code == 400
 
-    live_yaml = channels.DEFAULT_YAML.replace("mode: observe", "mode: live", 1)
+    live_yaml = channels.DEFAULT_YAML.replace(
+        "mode: observe", "mode: live\n      batch: immediate", 1
+    )
     saved = await client.put(
         base + "/intake", json={"yaml": live_yaml, "confirm_multi_live": True}
     )
@@ -225,10 +236,12 @@ def _bot_mr(iid: int) -> dict[str, Any]:
 
 
 def _live_yaml(extra: str = "") -> str:
+    default_batch = "" if "batch:" in extra else "      batch: immediate\n"
     return (
         "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
         "      name: factory-ci\n      mode: live\n"
         '      when: "mr.tracked && !mr.draft"\n'
+        + default_batch
         + extra
         + "      do: |\n        Keep factory MRs green. Human merges.\n"
     )
@@ -402,8 +415,12 @@ def test_do_only_defaults_template_rejection_and_envelope() -> None:
         "      do: Keep factory MRs green. Human merges.\n"
     )
     rule = rules["pipeline_failed"]
-    assert rule.mode == "observe" and rule.when is None and rule.batch_window is None
-    assert rule.name == "gitlab.pipeline_failed" and rule.action == "lead_forward"
+    assert (
+        rule.mode == "observe"
+        and rule.when == "mr.tracked && !mr.draft"
+        and rule.batch_window == 600
+    )
+    assert rule.name == "factory-ci" and rule.action == "lead_forward"
     with pytest.raises(ValueError, match="templating"):
         channels.parse_intake_yaml(
             "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      do: 'Fix MR {{mr.iid}}'\n"

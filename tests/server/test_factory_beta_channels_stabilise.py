@@ -151,3 +151,37 @@ async def test_revocation_flip_unlink_token_remove(
     stream = (await client.get(base + "/events")).json()
     gone = [i for i in stream["items"] if i["reason"] == "disabled"]
     assert gone and gone[0]["decision"] == "dropped"
+
+
+@pytest.mark.asyncio
+async def test_worker_rescans_registry_for_cross_replica_projects(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Periodic boot_scan lets a sibling replica discover newly registered projects."""
+    import asyncio
+    import contextlib
+
+    from omnigent.factory.beta import gitlab_link
+
+    app, _client, project, _ = await make("factory", opted_in=True, people=True)
+    channels._registered_projects.clear()
+    monkeypatch.setattr(gitlab_link, "WORKER_AUTOSTART", True)
+    monkeypatch.setattr(gitlab_link, "WORKER_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(gitlab_link, "WORKER_RESCAN_SECONDS", 0.02)
+    monkeypatch.setattr(gitlab_link, "_worker_task", None)
+    task = gitlab_link.ensure_worker(app, app.state.factory, enabled=lambda: True)
+    assert task is not None
+    try:
+        # Register after startup boot_scan so only the periodic rescan finds it.
+        channels.register_project(project, app.state.factory.beta)
+        channels._registered_projects.clear()
+        for _ in range(50):
+            if project in channels.registered_projects():
+                break
+            await asyncio.sleep(0.01)
+        assert project in channels.registered_projects()
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        monkeypatch.setattr(gitlab_link, "_worker_task", None)

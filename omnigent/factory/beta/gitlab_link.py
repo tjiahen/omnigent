@@ -76,6 +76,7 @@ _logger = logging.getLogger(__name__)
 # Tests turn this off and drain explicitly with an injected clock.
 WORKER_AUTOSTART = True
 WORKER_TICK_SECONDS = 2.0
+WORKER_RESCAN_SECONDS = 30.0
 WORKER_MAX_PROJECTS = 4
 _worker_task: asyncio.Task[None] | None = None
 
@@ -793,7 +794,14 @@ def ensure_worker(
                 except Exception:
                     _logger.warning("Channels worker drain failed", exc_info=True)
 
+        last_scan = time.monotonic()
         while _channel_intake_enabled(app, enabled) and _worker_gate_open(factory, enabled):
+            if time.monotonic() - last_scan >= WORKER_RESCAN_SECONDS:
+                try:
+                    await asyncio.to_thread(channels.boot_scan, factory.beta)
+                except Exception:
+                    _logger.warning("Channels registry rescan failed", exc_info=True)
+                last_scan = time.monotonic()
             await asyncio.gather(
                 *(drain_one(project_id) for project_id in channels.registered_projects())
             )

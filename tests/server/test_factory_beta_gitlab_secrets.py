@@ -373,3 +373,21 @@ def test_failed_update_restores_overwritten_and_cleared_secrets(
     binding = gitlab_link._raw_binding(store, "b" * 32, binding_id)
     assert binding["service_token"] == "glpat-legacy-bot"  # clear undone
     assert binding["secret"] == "whsec-legacy-signing"  # overwrite undone
+
+
+def test_vault_cipher_is_cached_and_invalidated_on_env_change(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(db_uri)
+    monkeypatch.setattr(gitlab_secrets, "cipher_factory", None)
+    monkeypatch.setattr(gitlab_secrets, "_cached_env_cipher", None)
+    monkeypatch.setenv("OMNIGENT_CREDENTIAL_CIPHER", "vault")
+    monkeypatch.setenv("OMNIGENT_CREDENTIAL_VAULT_KEY", "omnigent-credentials")
+    first = gitlab_secrets._credentials(store)
+    second = gitlab_secrets._credentials(store)
+    assert first is second
+    assert first._cipher is second._cipher
+    monkeypatch.setenv("OMNIGENT_CREDENTIAL_VAULT_KEY", "omnigent-credentials-v2")
+    third = gitlab_secrets._credentials(store)
+    assert third is not first
+    assert third._cipher is not first._cipher

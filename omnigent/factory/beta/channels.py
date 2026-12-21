@@ -127,19 +127,34 @@ def now_seconds() -> int:
     return int(time.time())
 
 
+@dataclass(frozen=True)
+class EventDefaults:
+    """Per-event implementation defaults hidden behind the small YAML interface."""
+
+    name: str | None = None
+    when: str | None = None
+    batch_window: int | None = None
+
+
+EVENT_DEFAULTS: dict[str, EventDefaults] = {
+    "pipeline_failed": EventDefaults(
+        name="factory-ci",
+        when="mr.tracked && !mr.draft",
+        batch_window=600,
+    ),
+}
+
+
 DEFAULT_YAML = """\
-# Common case is two lines; name/mode/when/batch are optional knobs.
-#   pipeline_failed:
-#     do: Keep factory MRs green. Human merges.
-# Defaults: mode observe, no when = always, no batch = immediate.
-# Event context is attached automatically; do: has no templating.
+# Common case is two lines; mode/when/batch/name are optional knobs.
+# Built-in defaults: mode observe; pipeline_failed batches 10m on tracked
+# non-draft MRs; other events deliver immediately. Override with
+# batch: immediate or batch: 5m.
 version: 1
 intake:
   gitlab:
     pipeline_failed:
-      name: factory-ci
       mode: observe
-      when: "mr.tracked && !mr.draft"
       do: Keep factory MRs green. Human merges.
     issue_opened:
       mode: observe
@@ -163,9 +178,17 @@ class Rule:
         return "ignore" if self.do == "ignore" else "lead_forward"
 
 
-def _parse_batch(event_type: str, raw: object, text: str = "") -> tuple[int | None, int]:
-    """Batch window seconds and max from ``batch: 5m`` or a mapping."""
+def _parse_batch(
+    event_type: str,
+    raw: object,
+    text: str = "",
+    *,
+    default_window: int | None = None,
+) -> tuple[int | None, int]:
+    """Batch window seconds and max from ``batch: 5m``, ``immediate``, or a mapping."""
     if raw is None:
+        return default_window, BATCH_MAX_DEFAULT
+    if raw == "immediate" or raw is False:
         return None, BATCH_MAX_DEFAULT
     window: object = raw
     maximum: object = BATCH_MAX_DEFAULT
@@ -176,7 +199,9 @@ def _parse_batch(event_type: str, raw: object, text: str = "") -> tuple[int | No
         window, maximum = raw.get("window"), raw.get("max", BATCH_MAX_DEFAULT)
     match = re.fullmatch(r"(\d+)(s|m|h)", window) if isinstance(window, str) else None
     if match is None:
-        raise ValueError(f"Rule {event_type}: batch window must look like 30s, 5m or 1h")
+        raise ValueError(
+            f"Rule {event_type}: batch window must look like immediate, 30s, 5m or 1h"
+        )
     seconds = int(match.group(1)) * {"s": 1, "m": 60, "h": 3600}[match.group(2)]
     if not BATCH_WINDOW_MIN <= seconds <= BATCH_WINDOW_MAX:
         raise ValueError(f"Rule {event_type}: batch window must be 10s to 24h")
@@ -346,7 +371,15 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
                 f"Rule {event_type}: do does not support templating; "
                 "event context is attached automatically"
             )
-        when = raw.get("when")
+        event_type = event_type.replace("merge_request_", "mr_", 1)
+        if event_type not in KNOWN_EVENTS:
+            raise ValueError(
+                f"Rule {event_type}: unknown event; use one of {sorted(KNOWN_EVENTS)}"
+            )
+        if event_type in rules:
+            raise ValueError(f"duplicate rule for event {event_type} (mr_/merge_request_ alias?)")
+        defaults = EVENT_DEFAULTS.get(event_type, EventDefaults())
+        when = raw.get("when", defaults.when)
         if when is not None:
             if not isinstance(when, str) or not when.strip():
                 raise ValueError(f"Rule {event_type}: when must be a CEL expression")
@@ -361,20 +394,15 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
                 raise ValueError(f"Rule {event_type}: {error}") from error
             except Exception:  # noqa: BLE001 - sample-only failure; runtime fails closed.
                 pass
-        name = raw.get("name", f"gitlab.{event_type}")
+        name = raw.get("name", defaults.name or f"gitlab.{event_type}")
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"Rule {event_type}: name must be text")
-        batch_window, batch_max = _parse_batch(event_type, raw.get("batch"), text)
+        batch_window, batch_max = _parse_batch(
+            event_type, raw.get("batch"), text, default_window=defaults.batch_window
+        )
         max_attempts = raw.get("max_attempts", 3)
         if type(max_attempts) is not int or not 1 <= max_attempts <= 10:
             raise ValueError(f"Rule {event_type}: max_attempts must be 1 to 10")
-        event_type = event_type.replace("merge_request_", "mr_", 1)
-        if event_type not in KNOWN_EVENTS:
-            raise ValueError(
-                f"Rule {event_type}: unknown event; use one of {sorted(KNOWN_EVENTS)}"
-            )
-        if event_type in rules:
-            raise ValueError(f"duplicate rule for event {event_type} (mr_/merge_request_ alias?)")
         if name.strip() in seen_names:
             raise ValueError(f"duplicate rule name {name.strip()!r}")
         seen_names.add(name.strip())

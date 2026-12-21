@@ -15,6 +15,7 @@ moves into the credential store and the doc is rewritten reference-only.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -48,12 +49,29 @@ SECRET_FIELDS = (
 cipher_factory: Callable[[], SecretCipher | None] | None = None
 
 _stores: dict[str, CredentialStore] = {}
+_cached_env_cipher: tuple[tuple[str, ...], SecretCipher | None] | None = None
+
+
+def _env_key() -> tuple[str, ...]:
+    return (
+        os.environ.get("OMNIGENT_CREDENTIAL_CIPHER", ""),
+        os.environ.get("OMNIGENT_CREDENTIAL_VAULT_KEY", ""),
+        os.environ.get("OMNIGENT_CREDENTIAL_VAULT_MOUNT", ""),
+        os.environ.get("VAULT_ADDR", ""),
+        os.environ.get("VAULT_TOKEN", ""),
+        os.environ.get("OMNIGENT_CREDENTIAL_KMS_KEY_ID", ""),
+        os.environ.get("AWS_REGION", ""),
+    )
 
 
 def _cipher() -> SecretCipher | None:
     if cipher_factory is not None:
         return cipher_factory()
-    return build_secret_cipher()
+    global _cached_env_cipher
+    key = _env_key()
+    if _cached_env_cipher is None or _cached_env_cipher[0] != key:
+        _cached_env_cipher = (key, build_secret_cipher())
+    return _cached_env_cipher[1]
 
 
 def _unavailable() -> OmnigentError:

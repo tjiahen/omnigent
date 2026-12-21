@@ -638,9 +638,10 @@ export function FactoryProjectChannels({
                       Common case is two lines (pipeline_failed: do: …); name, mode, when and batch
                       are optional knobs. Event context is attached automatically, no templating in
                       do:. Saved in project settings
-                      {intake.data ? ` · v${intake.data.version}` : ""}. mode: live acts on the next
-                      delivery; add batch: 5m or batch: {"{ window: 5m, max: 20 }"} to digest events
-                      per rule and entity.
+                      {intake.data ? ` · v${intake.data.version}` : ""}. pipeline_failed batches 10m
+                      by default on tracked non-draft MRs; other events deliver immediately.
+                      Override per rule with batch: immediate, batch: 5m, or batch:{" "}
+                      {"{ window: 5m, max: 20 }"}.
                     </p>
                     <Textarea
                       aria-label="Intake YAML"

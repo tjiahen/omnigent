@@ -261,7 +261,8 @@ async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
     await _save_intake(
         client,
         project,
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      mode: live\n      do: lead\n",
+        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
+        "      mode: live\n      batch: immediate\n      do: lead\n",
     )
 
     untracked = await _deliver(client, project, binding, _pipeline(99))
@@ -480,7 +481,7 @@ async def test_service_account_token_encrypted_and_enrichment(
     assert notes == [] and labels == []
     stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()
     pipeline_rows = [row for row in stream["items"] if row["type"] == "pipeline_failed"]
-    assert pipeline_rows and pipeline_rows[0]["decision"] == "would_route"
+    assert pipeline_rows and pipeline_rows[0]["decision"] == "would_batch"
 
     again = await _deliver(client, project, binding, _pipeline(9), delivery="red-2")
     assert again.json()["status"] == "accepted"
