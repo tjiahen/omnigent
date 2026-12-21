@@ -988,3 +988,40 @@ async def test_multi_automation_fanout_dedupe_kill_switch_and_test_endpoint(
         i for i in stream if i["rule"] == "renovate-ci" and i["reason"] == "suppressed_by_mode"
     ]
     assert suppressed and suppressed[0]["decision"] == "dropped"
+
+
+def test_register_project_refreshes_registry_ttl_daily(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    clock = [1_800_000_000]
+    monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
+    docs: dict[str, dict[str, Any]] = {}
+    writes: list[dict[str, Any]] = []
+
+    class _RegistryStore:
+        def get_doc(self, scope: str, kind: str, key: str) -> Any:
+            payload = docs.get(key)
+            return SimpleNamespace(payload=dict(payload)) if payload is not None else None
+
+        def put_doc(self, scope: str, kind: str, key: str, payload: dict[str, Any]) -> bool:
+            assert kind == channels.REGISTRY_KIND
+            docs[key] = dict(payload)
+            writes.append(dict(payload))
+            return True
+
+    store = _RegistryStore()
+    pid = "proj-ttl-test"
+    key = channels._hash(pid)
+    # Legacy row without last_seen_at gets refreshed immediately.
+    docs[key] = {"v": 1, "project_id": pid}
+    channels.register_project(pid, store)
+    assert len(writes) == 1 and writes[0]["last_seen_at"] == 1_800_000_000
+    # Within 1 day: no redundant write.
+    clock[0] += channels.REGISTRY_REFRESH_SECONDS - 1
+    channels.register_project(pid, store)
+    assert len(writes) == 1
+    # At/past 1 day: put_doc runs again to reset expires_day.
+    clock[0] += 1
+    channels.register_project(pid, store)
+    assert len(writes) == 2 and writes[1]["last_seen_at"] == 1_800_086_400
+    channels._registered_projects.discard(pid)

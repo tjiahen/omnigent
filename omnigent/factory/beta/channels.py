@@ -79,21 +79,29 @@ TERMINAL_DECISIONS = frozenset({"observed", "would_route", "would_batch", "dropp
 # re-registers projects with pending rows without the next webhook.
 _registered_projects: set[str] = set()
 REGISTRY_KIND = "channel_registry"
+REGISTRY_REFRESH_SECONDS = 86_400
 
 
 def register_project(project_id: str, store: Any = None) -> None:
     _registered_projects.add(project_id)
-    if store is not None:
-        try:
-            store.put_doc(
-                WORKSPACE_SCOPE,
-                REGISTRY_KIND,
-                _hash(project_id),
-                {"v": 1, "project_id": project_id},
-                insert_only=True,
-            )
-        except Exception:
-            _logger.warning("Couldn't write channel registry entry", exc_info=True)
+    if store is None:
+        return
+    try:
+        now = now_seconds()
+        key = _hash(project_id)
+        existing = store.get_doc(WORKSPACE_SCOPE, REGISTRY_KIND, key)
+        last_seen = existing.payload.get("last_seen_at") if existing is not None else None
+        if isinstance(last_seen, int) and (now - last_seen) < REGISTRY_REFRESH_SECONDS:
+            return
+        # put_doc (not update_doc) resets expires_day so active projects stay discoverable.
+        store.put_doc(
+            WORKSPACE_SCOPE,
+            REGISTRY_KIND,
+            key,
+            {"v": 1, "project_id": project_id, "last_seen_at": now},
+        )
+    except Exception:
+        _logger.warning("Couldn't write channel registry entry", exc_info=True)
 
 
 def registered_projects() -> list[str]:
