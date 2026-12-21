@@ -77,16 +77,16 @@ def test_confidential_note_body_never_enters_factory_language() -> None:
 
 def test_cel_matches_banned_and_length_capped() -> None:
     evil = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
-        "      when: \"actor.username.matches('^(a+)+$')\"\n"
+        "version: 1\nautomations:\n  work-item-to-lead:\n"
+        "    when: \"actor.username.matches('^(a+)+$')\"\n"
     )
     start = time.monotonic()
     with pytest.raises(ValueError, match="matches"):
         channels.parse_intake_yaml(evil)
     assert time.monotonic() - start < 1
     long_yaml = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
-        f'      when: "{"mr.tracked && " * 100}mr.tracked"\n'
+        "version: 1\nautomations:\n  work-item-to-lead:\n"
+        f'    when: "{"mr.tracked && " * 100}mr.tracked"\n'
     )
     with pytest.raises(ValueError, match="too long"):
         channels.parse_intake_yaml(long_yaml)
@@ -340,9 +340,7 @@ async def test_observe_shadow_and_kill_switch(make: Any, monkeypatch: pytest.Mon
     clock = [1_800_000_000]
     monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
     live_batch = (
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        "      name: factory-ci\n      mode: live\n      batch: 5m\n"
-        '      when: "mr.tracked && !mr.draft"\n      do: Fix it.\n'
+        "version: 1\nautomations:\n  factory-ci:\n    mode: live\n    batch: 5m\n    do: Fix it.\n"
     )
     assert (
         await client.put(base + "/intake", json={"yaml": live_batch, "confirm_multi_live": True})
@@ -449,8 +447,9 @@ def test_batch_join_callback_replay_is_not_false_success(
     monkeypatch.setattr(channels, "now_seconds", lambda: 1_800_000_000)
     monkeypatch.setattr(channels.time, "sleep", lambda seconds: None)
     rule = channels.Rule(
+        id="factory-ci",
+        source="gitlab",
         event_type="pipeline_failed",
-        name="factory-ci",
         mode="live",
         when=None,
         do="Fix",
@@ -516,9 +515,7 @@ async def test_join_during_flush_retries_into_next_batch(
     binding = (await _link(client, project)).json()
     base = f"/v1/projects/{project}/factory/channels"
     live_batch = (
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        "      name: factory-ci\n      mode: live\n      batch: 5m\n"
-        '      when: "mr.tracked && !mr.draft"\n      do: Fix it.\n'
+        "version: 1\nautomations:\n  factory-ci:\n    mode: live\n    batch: 5m\n    do: Fix it.\n"
     )
     assert (
         await client.put(base + "/intake", json={"yaml": live_batch, "confirm_multi_live": True})
@@ -697,8 +694,9 @@ def test_batch_append_stops_at_max() -> None:
 
     store = _FakeStore()
     rule = channels.Rule(
+        id="factory-ci",
+        source="gitlab",
         event_type="pipeline_failed",
-        name="factory-ci",
         mode="live",
         when=None,
         do="Fix",
@@ -731,13 +729,14 @@ def test_batch_append_stops_at_max() -> None:
 
 
 def test_observe_proof_is_bound_to_the_rule_fingerprint() -> None:
-    """Observe evidence covers event+name+when+do+batch, not just the name."""
+    """Observe evidence covers source+event+id+when+do+batch, not just the ID."""
     from dataclasses import replace
 
     store = _FakeStore()
     rule = channels.Rule(
+        id="factory-ci",
+        source="gitlab",
         event_type="pipeline_failed",
-        name="factory-ci",
         mode="observe",
         when="mr.tracked",
         do="Fix it",
@@ -749,8 +748,9 @@ def test_observe_proof_is_bound_to_the_rule_fingerprint() -> None:
     # Going live with the identical rule keeps the proof (mode excluded).
     assert channels.observe_count(store, "p1", replace(rule, mode="live")) == 1
     for changed in (
+        replace(rule, source="other"),
         replace(rule, event_type="issue_opened"),
-        replace(rule, name="other"),
+        replace(rule, id="other"),
         replace(rule, when="mr.draft"),
         replace(rule, when=None),
         replace(rule, do="Something else"),

@@ -38,7 +38,9 @@ SETTING_KEY = "channel_intake"
 EVENT_KIND = "channel_event"
 BATCH_KIND = "channel_batch"
 INDEX_KIND = "channel_index"
-RULE_KEYS = frozenset({"name", "mode", "when", "do", "batch", "max_attempts"})
+KNOWN_SOURCES = frozenset({"gitlab"})
+RULE_KEYS = frozenset({"on", "mode", "when", "do", "batch", "max_attempts"})
+AUTOMATION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 #: Factory events a rule may name; anything else is a typo that would
 #: silently never fire. ``merge_request_*`` is an alias for ``mr_*``.
 KNOWN_EVENTS = frozenset(
@@ -128,50 +130,64 @@ def now_seconds() -> int:
 
 
 @dataclass(frozen=True)
-class EventDefaults:
-    """Per-event implementation defaults hidden behind the small YAML interface."""
+class AutomationPreset:
+    """Built-in automation defaults hidden behind the narrow YAML interface."""
 
-    name: str | None = None
-    when: str | None = None
-    batch_window: int | None = None
+    source: str
+    event_type: str
+    when: str | None
+    batch_window: int | None
+    do: str
+    max_attempts: int = 3
 
 
-EVENT_DEFAULTS: dict[str, EventDefaults] = {
-    "pipeline_failed": EventDefaults(
-        name="factory-ci",
+BUILTIN_AUTOMATIONS: dict[str, AutomationPreset] = {
+    "factory-ci": AutomationPreset(
+        source="gitlab",
+        event_type="pipeline_failed",
         when="mr.tracked && !mr.draft",
         batch_window=600,
+        do="Keep factory MRs green. Human merges.",
+    ),
+    "work-item-to-lead": AutomationPreset(
+        source="gitlab",
+        event_type="issue_opened",
+        when=None,
+        batch_window=None,
+        do="Triage with external_ref. Lead decides ticket.",
     ),
 }
 
 
 DEFAULT_YAML = """\
-# Common case is two lines; mode/when/batch/name are optional knobs.
-# Built-in defaults: mode observe; pipeline_failed batches 10m on tracked
-# non-draft MRs; other events deliver immediately. Override with
-# batch: immediate or batch: 5m.
+# Pick built-in automation IDs and their mode; custom IDs add on: + do:.
+# Built-ins: factory-ci (gitlab/pipeline_failed, tracked non-draft MRs,
+# batch 10m) and work-item-to-lead (gitlab/issue_opened, immediate).
+# Override any knob inline (when:, batch: immediate | 5m, do: |).
 version: 1
-intake:
-  gitlab:
-    pipeline_failed:
-      mode: observe
-      do: Keep factory MRs green. Human merges.
-    issue_opened:
-      mode: observe
-      do: Triage with external_ref. Lead decides ticket.
+automations:
+  factory-ci:
+    mode: observe
+  work-item-to-lead:
+    mode: observe
 """
 
 
 @dataclass(frozen=True)
 class Rule:
+    id: str
+    source: str
     event_type: str
-    name: str
     mode: str
     when: str | None
     do: str
     batch_window: int | None = None
     batch_max: int = BATCH_MAX_DEFAULT
     max_attempts: int = 3
+
+    @property
+    def name(self) -> str:
+        return self.id
 
     @property
     def action(self) -> str:
@@ -291,7 +307,18 @@ def _unknown(text: str, where: str, keys: set[Any]) -> ValueError:
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses duplicate mapping keys instead of last-wins."""
+    """SafeLoader that refuses duplicate keys and treats ``on`` as text (YAML 1.2 bools)."""
+
+
+_UniqueKeyLoader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_UniqueKeyLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
+    list("tTfF"),
+)
 
 
 def _construct_unique_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any]:
@@ -313,8 +340,34 @@ _UniqueKeyLoader.add_constructor(
 )
 
 
+def _parse_on(rule_id: str, raw: object) -> tuple[str, str]:
+    """Parse ``<source>/<event_type>`` into validated ``(source, event_type)``."""
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError(
+            f"Automation {rule_id}: on must look like <source>/<event> "
+            "(e.g. gitlab/pipeline_failed)"
+        )
+    source, ev_type = (part.strip() for part in raw.split("/", 1))
+    if not source or not ev_type:
+        raise ValueError(
+            f"Automation {rule_id}: on must look like <source>/<event> "
+            "(e.g. gitlab/pipeline_failed)"
+        )
+    if source not in KNOWN_SOURCES:
+        raise ValueError(
+            f"Automation {rule_id}: unknown source {source!r}; use one of {sorted(KNOWN_SOURCES)}"
+        )
+    event_type = ev_type.replace("merge_request_", "mr_", 1)
+    if event_type not in KNOWN_EVENTS:
+        raise ValueError(
+            f"Automation {rule_id}: unknown event {event_type!r}; "
+            f"use one of {sorted(KNOWN_EVENTS)}"
+        )
+    return source, event_type
+
+
 def parse_intake_yaml(text: object) -> dict[str, Rule]:
-    """Validated rules by event type from intake YAML text.
+    """Validated rules keyed by automation ID from intake YAML text.
 
     :raises ValueError: With a message naming the first problem.
     """
@@ -328,7 +381,7 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
         raise ValueError(f"Intake YAML does not parse: {error}") from error
     if not isinstance(document, dict):
         raise ValueError("Intake YAML must be a mapping")
-    unknown = set(document) - {"version", "intake", "budget"}
+    unknown = set(document) - {"version", "automations", "budget"}
     if unknown:
         raise _unknown(text, "Intake YAML", unknown)
     budget = document.get("budget")
@@ -340,74 +393,96 @@ def parse_intake_yaml(text: object) -> dict[str, Rule]:
             raise ValueError("budget.wakes_per_day must be 1 to 10000")
     if type(document.get("version")) is not int or document.get("version") != 1:
         raise ValueError("Intake YAML version must be 1")
-    intake = document.get("intake")
-    if not isinstance(intake, dict) or set(intake) - {"gitlab"}:
-        raise ValueError("intake must map sources; only gitlab is supported in slice 0")
-    gitlab = intake.get("gitlab") or {}
-    if not isinstance(gitlab, dict):
-        raise ValueError("intake.gitlab must map event types to rules")
+    automations = document.get("automations")
+    if automations is None:
+        automations = {}
+    if not isinstance(automations, dict):
+        raise ValueError("automations must map automation IDs to rules")
     rules: dict[str, Rule] = {}
-    seen_names: set[str] = set()
-    for event_type, raw in gitlab.items():
-        if not isinstance(event_type, str) or not isinstance(raw, dict):
-            raise ValueError("Each intake.gitlab rule must be a mapping")
+    for rule_id, raw in automations.items():
+        if not isinstance(rule_id, str) or not AUTOMATION_ID_RE.fullmatch(rule_id):
+            raise ValueError(
+                f"Automation id {rule_id!r} must be lowercase letters, digits, '-' or '_'"
+            )
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"Automation {rule_id}: must be a mapping")
         unknown = set(raw) - RULE_KEYS
         if unknown:
-            raise _unknown(text, f"Rule {event_type}", unknown)
+            raise _unknown(text, f"Automation {rule_id}", unknown)
+        preset = BUILTIN_AUTOMATIONS.get(rule_id)
+        if "on" in raw:
+            source, event_type = _parse_on(rule_id, raw["on"])
+        elif preset is not None:
+            source, event_type = preset.source, preset.event_type
+        else:
+            raise ValueError(
+                f"Automation {rule_id}: on is required for custom automations "
+                "(e.g. gitlab/pipeline_failed)"
+            )
         mode = raw.get("mode", "observe")
         if mode not in ("observe", "live"):
-            raise ValueError(f"Rule {event_type}: mode must be observe or live")
-        do = raw.get("do")
-        if not isinstance(do, str) or not do.strip():
-            raise ValueError(f"Rule {event_type}: do is required")
-        if do.strip() == "ticket":
-            raise ValueError(
-                f"Rule {event_type}: do: ticket is not supported; live rules pipe the "
-                "event envelope (with external_ref) to Lead — use do: lead or an "
-                "instruction, and Lead decides whether to create a ticket"
-            )
-        if "{{" in do or "}}" in do:
-            raise ValueError(
-                f"Rule {event_type}: do does not support templating; "
-                "event context is attached automatically"
-            )
-        event_type = event_type.replace("merge_request_", "mr_", 1)
-        if event_type not in KNOWN_EVENTS:
-            raise ValueError(
-                f"Rule {event_type}: unknown event; use one of {sorted(KNOWN_EVENTS)}"
-            )
-        if event_type in rules:
-            raise ValueError(f"duplicate rule for event {event_type} (mr_/merge_request_ alias?)")
-        defaults = EVENT_DEFAULTS.get(event_type, EventDefaults())
-        when = raw.get("when", defaults.when)
+            raise ValueError(f"Automation {rule_id}: mode must be observe or live")
+        if "do" in raw:
+            do = raw["do"]
+            if not isinstance(do, str) or not do.strip():
+                raise ValueError(f"Automation {rule_id}: do is required")
+            if do.strip() == "ticket":
+                raise ValueError(
+                    f"Automation {rule_id}: do: ticket is not supported; live rules pipe the "
+                    "event envelope (with external_ref) to Lead — use do: lead or an "
+                    "instruction, and Lead decides whether to create a ticket"
+                )
+            if "{{" in do or "}}" in do:
+                raise ValueError(
+                    f"Automation {rule_id}: do does not support templating; "
+                    "event context is attached automatically"
+                )
+            do = do.strip()
+        elif preset is not None:
+            do = preset.do
+        else:
+            raise ValueError(f"Automation {rule_id}: do is required for custom automations")
+        if "when" in raw:
+            when = raw["when"]
+        else:
+            when = preset.when if preset is not None else None
         if when is not None:
             if not isinstance(when, str) or not when.strip():
-                raise ValueError(f"Rule {event_type}: when must be a CEL expression")
+                raise ValueError(f"Automation {rule_id}: when must be a CEL expression")
             try:
                 _validate_cel_names(when)
                 _cel_compile(when)
             except Exception as error:
-                raise ValueError(f"Rule {event_type}: when is not valid CEL ({error})") from error
+                raise ValueError(
+                    f"Automation {rule_id}: when is not valid CEL ({error})"
+                ) from error
             try:
                 _cel_evaluate(when, _sample_context())
             except ValueError as error:
-                raise ValueError(f"Rule {event_type}: {error}") from error
+                raise ValueError(f"Automation {rule_id}: {error}") from error
             except Exception:  # noqa: BLE001 - sample-only failure; runtime fails closed.
                 pass
-        name = raw.get("name", defaults.name or f"gitlab.{event_type}")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"Rule {event_type}: name must be text")
         batch_window, batch_max = _parse_batch(
-            event_type, raw.get("batch"), text, default_window=defaults.batch_window
+            rule_id,
+            raw.get("batch"),
+            text,
+            default_window=preset.batch_window if preset is not None else None,
         )
-        max_attempts = raw.get("max_attempts", 3)
+        max_attempts = raw.get("max_attempts", preset.max_attempts if preset is not None else 3)
         if type(max_attempts) is not int or not 1 <= max_attempts <= 10:
-            raise ValueError(f"Rule {event_type}: max_attempts must be 1 to 10")
-        if name.strip() in seen_names:
-            raise ValueError(f"duplicate rule name {name.strip()!r}")
-        seen_names.add(name.strip())
-        rules[event_type] = Rule(
-            event_type, name.strip(), mode, when, do.strip(), batch_window, batch_max, max_attempts
+            raise ValueError(f"Automation {rule_id}: max_attempts must be 1 to 10")
+        rules[rule_id] = Rule(
+            id=rule_id,
+            source=source,
+            event_type=event_type,
+            mode=mode,
+            when=when,
+            do=do,
+            batch_window=batch_window,
+            batch_max=batch_max,
+            max_attempts=max_attempts,
         )
     return rules
 
@@ -462,7 +537,7 @@ def intake_configured(project: Any) -> bool:
     return isinstance(setting, dict) and isinstance(setting.get("yaml"), str)
 
 
-def current_rule(project: Any, event_type: str) -> Rule | None:
+def current_rule(project: Any, rule_id: str) -> Rule | None:
     """The rule as configured now, for kill-switch rechecks at act time.
 
     Unconfigured or invalid config has no live rule, so queued live
@@ -471,7 +546,7 @@ def current_rule(project: Any, event_type: str) -> Rule | None:
     if not intake_configured(project):
         return None
     try:
-        return current_config(project)[2].get(event_type)
+        return current_config(project)[2].get(rule_id)
     except ValueError:
         return None
 
@@ -560,22 +635,41 @@ def cel_context(event: dict[str, Any], *, is_bot: bool) -> dict[str, Any]:
     }
 
 
-def decide(
-    rules: dict[str, Rule], context: dict[str, Any], hard_reason: str | None
+def matching_rules(
+    rules: dict[str, Rule],
+    source: str,
+    ev_type: str,
+    *,
+    pinned_rule_id: str | None = None,
+) -> list[Rule]:
+    """Rules targeting ``(source, ev_type)``, or only ``pinned_rule_id`` when pinned."""
+    if pinned_rule_id is not None:
+        rule = rules.get(pinned_rule_id)
+        return (
+            [rule]
+            if rule is not None and rule.source == source and rule.event_type == ev_type
+            else []
+        )
+    return [
+        rule for rule in rules.values() if rule.source == source and rule.event_type == ev_type
+    ]
+
+
+def decide_for_rule(
+    rule: Rule | None, context: dict[str, Any], hard_reason: str | None
 ) -> dict[str, Any]:
-    """Gate decision for one Factory event; acting happens in the worker."""
+    """Gate decision for one ``(event, rule)`` pair; acting happens in the worker."""
     dropped = {"decision": "dropped", "rule": None, "mode": None, "action": None}
-    if context["event"]["type"] == "unmapped_event":
+    type_name = context["event"]["type"]
+    if type_name == "unmapped_event":
         return {**dropped, "reason": "unmapped_event"}
     if hard_reason:
         return {**dropped, "reason": hard_reason}
-    rule = rules.get(context["event"]["type"])
     if rule is None:
-        if context["event"]["type"] in ("pipeline_succeeded", "pipeline_updated"):
+        if type_name in ("pipeline_succeeded", "pipeline_updated"):
             return {**dropped, "decision": "coalesced", "reason": "state_update"}
         return {**dropped, "reason": "no_rule"}
-    base = {"rule": rule.name, "mode": rule.mode, "action": rule.action}
-    type_name = context["event"]["type"]
+    base = {"rule": rule.id, "mode": rule.mode, "action": rule.action}
     required = None
     if type_name.startswith(("pipeline_", "mr_")) and not context["mr"]["number"]:
         required = "mr.number"
@@ -603,6 +697,25 @@ def decide(
     if rule.batch_window is not None:
         return {**base, "decision": "batched", "reason": f"batch_{rule.batch_window}s"}
     return {**base, "decision": "routed", "reason": "mode_live"}
+
+
+def decide_all(
+    rules: dict[str, Rule], context: dict[str, Any], hard_reason: str | None
+) -> list[dict[str, Any]]:
+    """Gate decisions for every automation matching one Factory event."""
+    if context["event"]["type"] == "unmapped_event" or hard_reason:
+        return [decide_for_rule(None, context, hard_reason)]
+    matches = matching_rules(rules, context["event"]["source"], context["event"]["type"])
+    if not matches:
+        return [decide_for_rule(None, context, None)]
+    return [decide_for_rule(rule, context, None) for rule in matches]
+
+
+def decide(
+    rules: dict[str, Rule], context: dict[str, Any], hard_reason: str | None
+) -> dict[str, Any]:
+    """First gate decision for one Factory event; acting happens in the worker."""
+    return decide_all(rules, context, hard_reason)[0]
 
 
 def hard_rule_reason(event: dict[str, Any], bot_username: str | None) -> str | None:
@@ -640,8 +753,10 @@ def event_summary(event: dict[str, Any], type_name: str) -> dict[str, Any]:
     }
 
 
-def _event_key(binding_id: str, source: str, external_id: str) -> str:
-    return _hash(binding_id, source, external_id)
+def _event_key(binding_id: str, source: str, external_id: str, rule_id: str | None = None) -> str:
+    if rule_id is None:
+        return _hash(binding_id, source, external_id)
+    return _hash(binding_id, source, external_id, rule_id)
 
 
 def _due_index_key(prefix: str, due: int, hashed: str) -> str:
@@ -1017,15 +1132,16 @@ def _reset_attempts(store: Any, project_id: str, entity_key: str) -> None:
 
 
 def rule_fingerprint(rule: Rule) -> str:
-    """Observe-proof identity: event+name+when+do+batch (mode excluded).
+    """Observe-proof identity: source+event+id+when+do+batch (mode excluded).
 
     Evidence gathered in observe only proves the exact rule that was
     observed; editing when/do/batch (or renaming) resets the proof, so
     a changed rule must be observed again before it may go live.
     """
     return _hash(
+        rule.source,
         rule.event_type,
-        rule.name,
+        rule.id,
         rule.when or "",
         rule.do,
         rule.batch_window or 0,
@@ -1160,6 +1276,70 @@ def enqueue_delivery(
         return None
 
 
+def _enqueue_fanout_sibling(
+    store: Any,
+    project: Any,
+    claim: dict[str, Any],
+    event: dict[str, Any],
+    rule_id: str,
+) -> None:
+    """Insert an idempotent sibling row pinned to *rule_id* for multi-match fan-out."""
+    parent = claim["payload"]
+    binding_id = parent.get("binding_id") or ""
+    source = parent.get("source") or event.get("source") or "unknown"
+    external_id = parent.get("external_id") or ""
+    key = _event_key(binding_id, source, external_id, rule_id)
+    now = now_seconds()
+    sibling = {
+        "v": 1,
+        "source": source,
+        "external_id": external_id,
+        "entity_key": parent.get("entity_key") or claim.get("entity_key"),
+        "type": parent.get("type") or event_type(event),
+        "actor": parent.get("actor") or event.get("actor") or "",
+        "decision": "pending",
+        "state": "pending",
+        "attempts": 0,
+        "next_retry_at": now,
+        "last_error": None,
+        "reason": "queued",
+        "rule": rule_id,
+        "mode": None,
+        "action": None,
+        "config_version": None,
+        "business_key": None,
+        "duplicate_count": 0,
+        "created_at": now,
+        "seq": time.time_ns(),
+        "binding_id": binding_id,
+        "delivery_id": parent.get("delivery_id") or external_id,
+        "pinned_rule_id": rule_id,
+        "parent_event_key": claim["key"],
+        "channels_done": False,
+        "legacy_done": False,
+        "pending_event": dict(event),
+        "event": parent.get("event") or event_summary(event, event_type(event)),
+    }
+    try:
+        try:
+            inserted = store.put_doc(project.id, EVENT_KIND, key, sibling, insert_only=True)
+        except BetaCapError:
+            evicted = evict_oldest_terminal(store, project.id, binding_id=binding_id)
+            if not evicted:
+                raise
+            inserted = store.put_doc(project.id, EVENT_KIND, key, sibling, insert_only=True)
+        if inserted:
+            indexed = _sync_event_index(store, project.id, key, sibling)
+            indexed = _sync_stream_index(store, project.id, key, sibling) and indexed
+            if not indexed:
+                evict_oldest_terminal(store, project.id, binding_id=binding_id)
+                _sync_event_index(store, project.id, key, sibling)
+                _sync_stream_index(store, project.id, key, sibling)
+        register_project(project.id, store)
+    except Exception:
+        _logger.warning("Couldn't enqueue fan-out sibling for rule %s", rule_id, exc_info=True)
+
+
 def decide_and_record(
     store: Any,
     project: Any,
@@ -1196,11 +1376,26 @@ def decide_and_record(
     bot = binding.get("bot_username")
     context = cel_context(event, is_bot=bool(bot and event.get("actor") == bot))
     hard = hard_rule_reason(event, bot)
-    outcome = decide(rules, context, hard)
-    rule = rules.get(context["event"]["type"])
+    if context["event"]["type"] == "unmapped_event" or hard:
+        rule = None
+        outcome = decide_for_rule(None, context, hard)
+    else:
+        pinned = claim["payload"].get("pinned_rule_id")
+        matches = matching_rules(
+            rules,
+            context["event"]["source"],
+            context["event"]["type"],
+            pinned_rule_id=pinned,
+        )
+        if len(matches) > 1:
+            for sib_rule in matches[1:]:
+                _enqueue_fanout_sibling(store, project, claim, event, sib_rule.id)
+        rule = matches[0] if matches else None
+        outcome = decide_for_rule(rule, context, None)
     business_key = None
     if (
-        context["event"]["type"] == "pipeline_failed"
+        rule is not None
+        and context["event"]["type"] == "pipeline_failed"
         and event.get("run_id") is not None
         and event.get("commit")
     ):
@@ -1212,12 +1407,13 @@ def decide_and_record(
                     binding.get("gitlab_project_id"),
                     event["run_id"],
                     event["commit"],
+                    rule.id,
                 )
             ).encode()
         ).hexdigest()[:32]
     if business_key and outcome["decision"] in ("routed", "batched"):
         # Atomic claim: insert-only wins; a fresh delivery of the same
-        # pipeline+commit coalesces instead of acting a second time.
+        # pipeline+commit+automation coalesces instead of acting a second time.
         external_id = claim["payload"].get("external_id")
         won = store.put_doc(
             project.id,
@@ -1252,7 +1448,9 @@ def decide_and_record(
     update_event(store, project.id, claim["key"], **fields)
     if outcome["decision"] in ("would_route", "would_batch") and rule is not None:
         _bump_observe_count(store, project.id, rule)
-    if context["event"]["type"] == "pipeline_succeeded":
+    if context["event"]["type"] == "pipeline_succeeded" and not claim["payload"].get(
+        "parent_event_key"
+    ):
         _reset_attempts(store, project.id, claim["payload"].get("entity_key") or "")
     return {**claim, "payload": {**claim["payload"], **fields}, "rule": rule, "version": version}
 
@@ -1953,9 +2151,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             # Small batches: one rule live at a time, with observe evidence.
             newly_live = [
                 rule
-                for event_type, rule in new_rules.items()
+                for rule_id, rule in new_rules.items()
                 if rule.mode == "live"
-                and (event_type not in old_rules or old_rules[event_type].mode != "live")
+                and (rule_id not in old_rules or old_rules[rule_id].mode != "live")
             ]
             store = request.app.state.factory.beta
             observe_counts = {
@@ -2032,9 +2230,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 old_rules = {}
             newly_live = [
                 rule
-                for event_type, rule in new_rules.items()
+                for rule_id, rule in new_rules.items()
                 if rule.mode == "live"
-                and (event_type not in old_rules or old_rules[event_type].mode != "live")
+                and (rule_id not in old_rules or old_rules[rule_id].mode != "live")
             ]
             store = request.app.state.factory.beta
             observe_counts = {
@@ -2096,19 +2294,22 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             events = _all_events(request.app.state.factory.beta, caller.project.id)[:100]
             results = []
             for item in events:
+                if item.get("parent_event_key"):
+                    continue  # Fan-out siblings share the primary event's context.
                 if not isinstance(item.get("context"), dict):
                     continue  # Pending rows have no gate context yet.
-                outcome = decide(rules, item["context"], item.get("hard_reason"))
-                results.append(
-                    {
-                        "external_id": item.get("external_id"),
-                        "type": item.get("type"),
-                        "before": item.get("decision"),
-                        "after": outcome["decision"],
-                        "reason": outcome["reason"],
-                        "rule": outcome["rule"],
-                    }
-                )
+                outcomes = decide_all(rules, item["context"], item.get("hard_reason"))
+                for index, outcome in enumerate(outcomes):
+                    results.append(
+                        {
+                            "external_id": item.get("external_id"),
+                            "type": item.get("type"),
+                            "before": item.get("decision") if index == 0 else None,
+                            "after": outcome["decision"],
+                            "reason": outcome["reason"],
+                            "rule": outcome["rule"],
+                        }
+                    )
             return {
                 "tested": len(results),
                 "would_route": sum(

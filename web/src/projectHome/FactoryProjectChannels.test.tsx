@@ -38,7 +38,7 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
     observe_only: false,
   })),
   getChannelIntake: vi.fn(async () => ({
-    yaml: "version: 1\nintake:\n  gitlab: {}\n",
+    yaml: "version: 1\nautomations: {}\n",
     version: 0,
     has_previous: false,
     observe_only: false,

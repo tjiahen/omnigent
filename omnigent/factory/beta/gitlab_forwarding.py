@@ -558,11 +558,12 @@ def _flush_batch(
     lead_deliver: Any,
 ) -> None:
     # Kill switch: queued work rechecks current config before acting.
-    current = channels.current_rule(project, batch.get("event_type") or "")
+    current = channels.current_rule(project, batch.get("rule") or "")
     latest = batch.get("latest_event") or {}
     if (
         current is None
         or current.mode != "live"
+        or current.event_type != batch.get("event_type")
         or _revoked(binding)
         or channels.hard_rule_reason(latest, binding.get("bot_username"))
     ):
@@ -576,7 +577,7 @@ def _flush_batch(
         return
     batch = {
         **batch,
-        "rule": current.name,
+        "rule": current.id,
         "do": current.do,
         "action": current.action,
         "max_attempts": current.max_attempts,
@@ -671,7 +672,8 @@ def _channels_stage(
         # run ticket-mapping maintenance (not admission).
         bot = binding.get("bot_username")
         tracking_only = bool(
-            bot
+            not payload.get("parent_event_key")
+            and bot
             and event.get("actor") == bot
             and event.get("entity_kind") == "mr"
             and event.get("action") in ("opened", "reopened")
@@ -682,10 +684,13 @@ def _channels_stage(
         )
         return suppress
     # Kill switch: retrying/queued live work rechecks current config.
-    current = channels.current_rule(project, payload["type"])
+    current = channels.current_rule(project, payload.get("rule") or "")
+    source = payload.get("source") or "gitlab"
     if (
         current is None
         or current.mode != "live"
+        or current.event_type != payload["type"]
+        or current.source != source
         or _revoked(binding)
         or channels.hard_rule_reason(event, binding.get("bot_username"))
     ):
@@ -702,8 +707,9 @@ def _channels_stage(
         )
         return True
     rule = channels.Rule(
+        id=current.id,
+        source=current.source,
         event_type=payload["type"],
-        name=current.name,
         mode="live",
         when=None,
         do=current.do,
@@ -927,7 +933,10 @@ def process_event(
     store = factory.beta
     binding_id = payload.get("binding_id") or ""
     key = payload.get("key") or channels._event_key(
-        binding_id, payload.get("source") or "gitlab", payload["external_id"]
+        binding_id,
+        payload.get("source") or "gitlab",
+        payload["external_id"],
+        payload.get("pinned_rule_id"),
     )
     event = dict(payload.get("pending_event") or {})
     try:
@@ -1039,16 +1048,26 @@ def drain_project(
     store = factory.beta
     channels.ensure_index(store, project.id)
     processed = 0
-    for item in channels.due_events(store, project.id):
-        claimed = channels.claim_processing(
-            store,
-            project.id,
-            item["key"],
-        )
-        if claimed is None:
-            continue
-        process_event(factory, project, claimed, binding_for, lead_deliver)
-        processed += 1
+    seen_keys: set[str] = set()
+    while processed < channels.DUE_PAGE:
+        due = [
+            item for item in channels.due_events(store, project.id) if item["key"] not in seen_keys
+        ]
+        if not due:
+            break
+        for item in due:
+            seen_keys.add(item["key"])
+            claimed = channels.claim_processing(
+                store,
+                project.id,
+                item["key"],
+            )
+            if claimed is None:
+                continue
+            process_event(factory, project, claimed, binding_for, lead_deliver)
+            processed += 1
+            if processed >= channels.DUE_PAGE:
+                break
     for batch in channels.pending_batches(store, project.id):
         claimed_batch = channels.claim_batch_flush(store, project.id, batch["key"])
         if claimed_batch is None:

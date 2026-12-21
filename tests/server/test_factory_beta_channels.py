@@ -29,44 +29,62 @@ def _context(event: dict[str, Any], *, is_bot: bool = False) -> dict[str, Any]:
 
 def test_yaml_validation() -> None:
     rules = channels.parse_intake_yaml(channels.DEFAULT_YAML)
-    assert rules["pipeline_failed"].name == "factory-ci"
-    assert rules["pipeline_failed"].batch_window == 600
-    assert rules["issue_opened"].batch_window is None
-    immediate = channels.parse_intake_yaml(
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        "      do: lead\n      batch: immediate\n"
+    assert list(rules) == ["factory-ci", "work-item-to-lead"]
+    assert rules["factory-ci"].id == "factory-ci"
+    assert rules["factory-ci"].name == "factory-ci"
+    assert rules["factory-ci"].source == "gitlab"
+    assert rules["factory-ci"].event_type == "pipeline_failed"
+    assert rules["factory-ci"].batch_window == 600
+    assert rules["factory-ci"].mode == "observe"
+    assert rules["factory-ci"].when == "mr.tracked && !mr.draft"
+    assert rules["work-item-to-lead"].source == "gitlab"
+    assert rules["work-item-to-lead"].event_type == "issue_opened"
+    assert rules["work-item-to-lead"].batch_window is None
+    assert rules["work-item-to-lead"].mode == "observe"
+    assert rules["work-item-to-lead"].when is None
+    assert rules["work-item-to-lead"].action == "lead_forward"
+    # Inline overrides on a built-in ID (empty entry, batch, multiline do, when: null).
+    bare = channels.parse_intake_yaml("version: 1\nautomations:\n  factory-ci:\n")
+    assert bare["factory-ci"].batch_window == 600
+    assert bare["factory-ci"].when == "mr.tracked && !mr.draft"
+    assert bare["factory-ci"].do == "Keep factory MRs green. Human merges."
+    overridden = channels.parse_intake_yaml(
+        "version: 1\nautomations:\n  factory-ci:\n"
+        "    batch: immediate\n    when: null\n"
+        "    do: |\n      Keep CI green.\n      Never merge.\n"
     )
-    assert immediate["pipeline_failed"].batch_window is None
-    assert immediate["pipeline_failed"].name == "factory-ci"
-    assert immediate["pipeline_failed"].when == "mr.tracked && !mr.draft"
+    assert overridden["factory-ci"].batch_window is None
+    assert overridden["factory-ci"].when is None
+    assert overridden["factory-ci"].do == "Keep CI green.\nNever merge."
     batched = channels.parse_intake_yaml(
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        "      do: lead\n      batch: {window: 5m, max: 3}\n"
+        "version: 1\nautomations:\n  factory-ci:\n    batch: {window: 5m, max: 3}\n"
     )
-    assert batched["pipeline_failed"].batch_window == 300
-    assert batched["pipeline_failed"].batch_max == 3
-    assert rules["pipeline_failed"].mode == "observe"
-    assert rules["pipeline_failed"].when == "mr.tracked && !mr.draft"
-    assert rules["issue_opened"].mode == "observe"
-    assert rules["issue_opened"].when is None
-    assert rules["issue_opened"].action == "lead_forward"
+    assert batched["factory-ci"].batch_window == 300
+    assert batched["factory-ci"].batch_max == 3
+    # Empty automations disables all intake.
+    assert channels.parse_intake_yaml("version: 1\nautomations: {}\n") == {}
     with pytest.raises(
         ValueError, match=r"do: ticket is not supported.*external_ref.*Lead decides"
     ):
         channels.parse_intake_yaml(
-            "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: ticket\n"
+            "version: 1\nautomations:\n  work-item-to-lead:\n    do: ticket\n"
         )
     for bad in (
-        "version: 2\nintake: {gitlab: {}}",
-        "version: 1\nintake: {gitlab: {x: {do: lead, bogus: 1}}}",
-        "version: 1\nintake: {gitlab: {x: {mode: auto, do: lead}}}",
-        "version: 1\nintake: {gitlab: {x: {mode: observe}}}",
-        "version: 1\nintake: {gitlab: {x: {do: lead, when: 'mr.'}}}",
-        "version: 1\nintake: {slack: {mention: {do: lead}}}",
+        "version: 2\nautomations: {}",
+        "version: 1\nintake: {gitlab: {}}",
+        "version: 1\nautomations: {factory-ci: {bogus: 1}}",
+        "version: 1\nautomations: {factory-ci: {mode: auto}}",
+        "version: 1\nautomations: {custom-rule: {mode: observe, do: lead}}",
+        "version: 1\nautomations: {custom-rule: {on: gitlab/issue_opened, mode: observe}}",
+        "version: 1\nautomations: {custom-rule: {on: pipeline_failed, do: lead}}",
+        "version: 1\nautomations: {custom-rule: {on: slack/mention, do: lead}}",
+        "version: 1\nautomations: {custom-rule: {on: gitlab/nope, do: lead}}",
+        "version: 1\nautomations: {'Bad ID': {on: gitlab/issue_opened, do: lead}}",
+        "version: 1\nautomations: {factory-ci: {when: 'mr.'}}",
         "not: [valid",
-        "version: 1\nintake: {gitlab: {x: {do: lead, batch: 5x}}}",
-        "version: 1\nintake: {gitlab: {x: {do: lead, batch: 25h}}}",
-        "version: 1\nintake: {gitlab: {x: {do: lead, batch: {window: 5m, max: 101}}}}",
+        "version: 1\nautomations: {factory-ci: {batch: 5x}}",
+        "version: 1\nautomations: {factory-ci: {batch: 25h}}",
+        "version: 1\nautomations: {factory-ci: {batch: {window: 5m, max: 101}}}",
     ):
         with pytest.raises(ValueError):
             channels.parse_intake_yaml(bad)
@@ -107,8 +125,8 @@ def test_gate_decisions() -> None:
     assert channels.decide(rules, _context(green), None)["decision"] == "coalesced"
     # CEL that compiles against the sample but fails on a real context fails closed.
     rules = channels.parse_intake_yaml(
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
-        "      when: \"issue.labels[0] == 'factory'\"\n"
+        "version: 1\nautomations:\n  work-item-to-lead:\n"
+        "    when: \"issue.labels[0] == 'factory'\"\n"
     )
     no_labels = {**issue, "labels": []}
     outcome = channels.decide(rules, _context(no_labels), None)
@@ -136,11 +154,11 @@ async def test_observe_stream_and_intake_api(make: Any, monkeypatch: pytest.Monk
     intake = resp.json()
     assert intake["version"] == 0 and intake["observe_only"] is False
 
-    invalid = await client.put(base + "/intake", json={"yaml": "version: 2\nintake: {}"})
+    invalid = await client.put(base + "/intake", json={"yaml": "version: 2\nautomations: {}"})
     assert invalid.status_code == 400
 
     live_yaml = channels.DEFAULT_YAML.replace(
-        "mode: observe", "mode: live\n      batch: immediate", 1
+        "mode: observe", "mode: live\n    batch: immediate", 1
     )
     saved = await client.put(
         base + "/intake", json={"yaml": live_yaml, "confirm_multi_live": True}
@@ -236,14 +254,18 @@ def _bot_mr(iid: int) -> dict[str, Any]:
 
 
 def _live_yaml(extra: str = "") -> str:
-    default_batch = "" if "batch:" in extra else "      batch: immediate\n"
+    indented = "\n".join(
+        f"    {line.lstrip()}" if line.strip() else "" for line in extra.splitlines()
+    )
+    if indented:
+        indented += "\n"
+    default_batch = "" if "batch:" in extra else "    batch: immediate\n"
     return (
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        "      name: factory-ci\n      mode: live\n"
-        '      when: "mr.tracked && !mr.draft"\n'
+        "version: 1\nautomations:\n  factory-ci:\n"
+        "    mode: live\n"
         + default_batch
-        + extra
-        + "      do: |\n        Keep factory MRs green. Human merges.\n"
+        + indented
+        + "    do: |\n      Keep factory MRs green. Human merges.\n"
     )
 
 
@@ -264,8 +286,8 @@ async def test_live_lead_cel_false_and_lead_failure(
     base = f"/v1/projects/{project}/factory/channels"
 
     lead_yaml = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n"
-        "      when: \"'factory' in issue.labels\"\n      do: lead\n"
+        "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n"
+        "    when: \"'factory' in issue.labels\"\n    do: lead\n"
     )
     assert (
         await client.put(base + "/intake", json={"yaml": lead_yaml, "confirm_multi_live": True})
@@ -411,23 +433,23 @@ async def test_batching_window_max_entities_and_observe(
 
 def test_do_only_defaults_template_rejection_and_envelope() -> None:
     rules = channels.parse_intake_yaml(
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        "      do: Keep factory MRs green. Human merges.\n"
+        "version: 1\nautomations:\n  factory-ci:\n    do: Keep factory MRs green. Human merges.\n"
     )
-    rule = rules["pipeline_failed"]
+    rule = rules["factory-ci"]
     assert (
         rule.mode == "observe"
         and rule.when == "mr.tracked && !mr.draft"
         and rule.batch_window == 600
     )
-    assert rule.name == "factory-ci" and rule.action == "lead_forward"
+    assert rule.id == "factory-ci" and rule.name == "factory-ci" and rule.action == "lead_forward"
     with pytest.raises(ValueError, match="templating"):
         channels.parse_intake_yaml(
-            "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n      do: 'Fix MR {{mr.iid}}'\n"
+            "version: 1\nautomations:\n  factory-ci:\n    do: 'Fix MR {{mr.iid}}'\n"
         )
     # Missing required mapped field fails closed, no forward.
     context = _context(
         {
+            "source": "gitlab",
             "type": "pipeline_failed",
             "entity_kind": "pipeline",
             "status": "failed",
@@ -461,10 +483,9 @@ def test_do_only_defaults_template_rejection_and_envelope() -> None:
 
 
 def test_unknown_key_error_names_line() -> None:
-    with pytest.raises(ValueError, match=r"bogus \(line 5\)"):
+    with pytest.raises(ValueError, match=r"bogus \(line 4\)"):
         channels.parse_intake_yaml(
-            "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-            "      bogus: 1\n      do: lead\n"
+            "version: 1\nautomations:\n  factory-ci:\n    bogus: 1\n    do: lead\n"
         )
 
 
@@ -607,7 +628,7 @@ def test_acl_fake_preset_and_cel_names(monkeypatch: pytest.MonkeyPatch) -> None:
     # no GitLab payload anywhere.
     rules = channels.parse_intake_yaml(_live_yaml())
     event = {
-        "source": "fake",
+        "source": "gitlab",
         "type": "pipeline_failed",
         "entity_kind": "pipeline",
         "entity_number": 9,
@@ -654,12 +675,10 @@ def test_acl_fake_preset_and_cel_names(monkeypatch: pytest.MonkeyPatch) -> None:
     for bad in ("object_attributes.iid == 1", "mr.iid == 1", "builds[0] == 'x'"):
         with pytest.raises(ValueError, match="unknown CEL"):
             channels.parse_intake_yaml(
-                "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-                f'      do: lead\n      when: "{bad}"\n'
+                f'version: 1\nautomations:\n  factory-ci:\n    when: "{bad}"\n'
             )
     channels.parse_intake_yaml(
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        '      do: lead\n      when: "mr.number == 9 && mr.tracked"\n'
+        'version: 1\nautomations:\n  factory-ci:\n    when: "mr.number == 9 && mr.tracked"\n'
     )
 
 
@@ -778,7 +797,7 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
     two_live = channels.DEFAULT_YAML.replace("mode: observe", "mode: live")
     blocked = await client.put(base + "/intake", json={"yaml": two_live})
     assert blocked.status_code == 409
-    assert "factory-ci" in blocked.text and "issue_opened" in blocked.text
+    assert "factory-ci" in blocked.text and "work-item-to-lead" in blocked.text
     confirmed = await client.put(
         base + "/intake", json={"yaml": two_live, "confirm_multi_live": True}
     )
@@ -794,9 +813,7 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
     assert direct.status_code == 200, direct.text
     # One rule with zero observe decisions warns and needs confirm.
     await client.put(base + "/intake", json={"yaml": channels.DEFAULT_YAML})
-    issue_live = (
-        "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: lead\n"
-    )
+    issue_live = "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n"
     warned = await client.put(base + "/intake", json={"yaml": issue_live})
     assert warned.status_code == 409 and "observe decisions: 0" in warned.text
     ok = await client.put(base + "/intake", json={"yaml": issue_live, "confirm_multi_live": True})
@@ -804,41 +821,166 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
 
 
 def test_yaml_rejects_unknown_alias_duplicate_and_matches_tab() -> None:
-    """Typos, alias collisions, duplicate names/keys and matches() all refuse."""
+    """Typos, unknown sources, duplicate keys and matches() all refuse."""
 
     def yaml_for(body: str) -> str:
-        return f"version: 1\nintake:\n  gitlab:\n{body}"
+        return f"version: 1\nautomations:\n{body}"
 
     with pytest.raises(ValueError, match="unknown event"):
-        channels.parse_intake_yaml(yaml_for("    pipeline_faild:\n      do: lead\n"))
-    with pytest.raises(ValueError, match="duplicate rule for event"):
         channels.parse_intake_yaml(
-            yaml_for("    mr_opened:\n      do: lead\n    merge_request_opened:\n      do: lead\n")
-        )
-    with pytest.raises(ValueError, match="duplicate rule name"):
-        channels.parse_intake_yaml(
-            yaml_for(
-                "    issue_opened:\n      name: same\n      do: lead\n"
-                "    mr_opened:\n      name: same\n      do: lead\n"
-            )
+            yaml_for("  my-ci:\n    on: gitlab/pipeline_faild\n    do: lead\n")
         )
     with pytest.raises(ValueError, match="duplicate key"):
         channels.parse_intake_yaml(
-            yaml_for("    issue_opened:\n      do: lead\n      do: ignore\n")
+            yaml_for("  work-item-to-lead:\n    do: lead\n    do: ignore\n")
         )
     with pytest.raises(ValueError, match="duplicate key"):
         channels.parse_intake_yaml(
-            "version: 1\nversion: 1\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
+            "version: 1\nversion: 1\nautomations:\n  work-item-to-lead:\n    do: lead\n"
         )
     for when in ("mr.labels.matches\t('x')", "matches\n('x')", "matches ('x')"):
         with pytest.raises(ValueError, match="matches"):
-            channels.parse_intake_yaml(
-                yaml_for(f'    issue_opened:\n      do: lead\n      when: "{when}"\n')
-            )
+            channels.parse_intake_yaml(yaml_for(f'  work-item-to-lead:\n    when: "{when}"\n'))
     with pytest.raises(ValueError, match="version must be 1"):
         channels.parse_intake_yaml(
-            "version: true\nintake:\n  gitlab:\n    issue_opened:\n      do: lead\n"
+            "version: true\nautomations:\n  work-item-to-lead:\n    do: lead\n"
         )
-    # The merge_request_ alias alone still works and normalises.
-    rules = channels.parse_intake_yaml(yaml_for("    merge_request_opened:\n      do: lead\n"))
-    assert list(rules) == ["mr_opened"]
+    # The merge_request_ alias in on: still normalises to mr_.
+    rules = channels.parse_intake_yaml(
+        yaml_for("  mr-triage:\n    on: gitlab/merge_request_opened\n    do: lead\n")
+    )
+    assert list(rules) == ["mr-triage"]
+    assert rules["mr-triage"].event_type == "mr_opened"
+    assert rules["mr-triage"].source == "gitlab"
+
+
+@pytest.mark.asyncio
+async def test_multi_automation_fanout_dedupe_kill_switch_and_test_endpoint(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/factory/channels"
+
+    # Two automations on gitlab/pipeline_failed: factory-ci live, renovate-ci observe.
+    fanout_yaml = (
+        "version: 1\n"
+        "automations:\n"
+        "  factory-ci:\n"
+        "    mode: live\n"
+        "    batch: immediate\n"
+        "  renovate-ci:\n"
+        "    on: gitlab/pipeline_failed\n"
+        "    when: \"actor.username == 'renovate-bot'\"\n"
+        "    mode: observe\n"
+        "    do: Fix mechanical Renovate CI failures.\n"
+    )
+    saved = await client.put(
+        base + "/intake", json={"yaml": fanout_yaml, "confirm_multi_live": True}
+    )
+    assert saved.status_code == 200, saved.text
+    await _deliver(client, project, binding, _bot_mr(9))
+    _drain(app, project)
+
+    payload = _pipeline(9)
+    payload["object_attributes"]["id"] = 501
+    payload["user"]["username"] = "renovate-bot"
+    await _deliver(client, project, binding, payload)
+    _drain(app, project)
+
+    assert len(forwards) == 1
+    assert "factory-ci" in forwards[0]
+    stream = (await client.get(base + "/events")).json()["items"]
+    red = {i["rule"]: i for i in stream if i["type"] == "pipeline_failed"}
+    assert set(red) == {"factory-ci", "renovate-ci"}
+    assert red["factory-ci"]["decision"] == "routed"
+    assert red["renovate-ci"]["decision"] == "would_route"
+    # Verify fan-out sibling row in store carries parent_event_key without altering _event_view.
+    stored_docs = app.state.factory.beta.list_docs(project, channels.EVENT_KIND, limit=50).items
+    sibling_docs = [
+        d.payload
+        for d in stored_docs
+        if d.payload.get("rule") == "renovate-ci" and d.payload.get("type") == "pipeline_failed"
+    ]
+    assert sibling_docs and sibling_docs[0].get("parent_event_key") is not None
+
+    # POST /intake/test reports both matching automations for one event.
+    tested = await client.post(base + "/intake/test", json={"yaml": fanout_yaml})
+    assert tested.status_code == 200, tested.text
+    p501 = [
+        r
+        for r in tested.json()["results"]
+        if r["type"] == "pipeline_failed" and r["rule"] in ("factory-ci", "renovate-ci")
+    ]
+    assert {r["rule"] for r in p501} == {"factory-ci", "renovate-ci"}
+
+    # Two live automations on the same (pipeline_id, sha) have independent dedupe claims.
+    both_live = fanout_yaml.replace("mode: observe", "mode: live")
+    assert (
+        await client.put(base + "/intake", json={"yaml": both_live, "confirm_multi_live": True})
+    ).status_code == 200
+    payload2 = _pipeline(9)
+    payload2["object_attributes"]["id"] = 502
+    payload2["object_attributes"]["sha"] = "c" * 40
+    payload2["user"]["username"] = "renovate-bot"
+    await _deliver(client, project, binding, payload2)
+    _drain(app, project)
+    assert len(forwards) == 3  # both factory-ci and renovate-ci acted once
+    # Duplicate (pipeline_id, sha) with a fresh delivery UUID coalesces both independently.
+    await _deliver(client, project, binding, payload2)
+    _drain(app, project)
+    assert len(forwards) == 3
+    stream = (await client.get(base + "/events")).json()["items"]
+    coalesced = [i for i in stream if i["reason"] == "duplicate_business_key"]
+    assert {i["rule"] for i in coalesced} == {"factory-ci", "renovate-ci"}
+
+    # Independent kill-switch: batch renovate-ci while live, pause it, factory-ci still fires.
+    clock = [1_800_000_000]
+    monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
+    batched_renovate = (
+        "version: 1\n"
+        "automations:\n"
+        "  factory-ci:\n"
+        "    mode: live\n"
+        "    batch: immediate\n"
+        "  renovate-ci:\n"
+        "    on: gitlab/pipeline_failed\n"
+        "    when: \"actor.username == 'renovate-bot'\"\n"
+        "    mode: live\n"
+        "    batch: 5m\n"
+        "    do: Fix mechanical Renovate CI failures.\n"
+    )
+    assert (
+        await client.put(
+            base + "/intake", json={"yaml": batched_renovate, "confirm_multi_live": True}
+        )
+    ).status_code == 200
+    payload3 = _pipeline(9)
+    payload3["object_attributes"]["id"] = 503
+    payload3["object_attributes"]["sha"] = "d" * 40
+    payload3["user"]["username"] = "renovate-bot"
+    await _deliver(client, project, binding, payload3)
+    _drain(app, project)
+    assert len(forwards) == 4  # factory-ci fired immediately; renovate-ci is batched
+    # Pause renovate-ci only; factory-ci remains live.
+    paused_renovate = batched_renovate.replace(
+        "when: \"actor.username == 'renovate-bot'\"\n    mode: live",
+        "when: \"actor.username == 'renovate-bot'\"\n    mode: observe",
+    )
+    assert (await client.put(base + "/intake", json={"yaml": paused_renovate})).status_code == 200
+    clock[0] += 301
+    _drain(app, project)
+    assert len(forwards) == 4  # queued renovate-ci batch was suppressed by observe flip
+    stream = (await client.get(base + "/events")).json()["items"]
+    suppressed = [
+        i for i in stream if i["rule"] == "renovate-ci" and i["reason"] == "suppressed_by_mode"
+    ]
+    assert suppressed and suppressed[0]["decision"] == "dropped"

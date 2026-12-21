@@ -198,13 +198,13 @@ def _seed(base_url: str) -> tuple[str, str]:
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
-        # Default observe is a true shadow: would_route, nothing acts.
+        # Default observe is a true shadow: would_batch (10m default), nothing acts.
         matched = [
             i
             for i in items
             if i["type"] == "pipeline_failed"
             and i["entity_key"].endswith("gitlab:pipeline:9")
-            and i["decision"] in ("would_route", "retrying", "routed")
+            and i["decision"] in ("would_batch", "would_route", "retrying", "routed")
         ]
         if matched and len([i for i in items if i["decision"] == "dropped"]) >= 2:
             return project_id, name
@@ -227,7 +227,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     # Channel switcher + readable stream state:
     # tracked red CI matched factory-ci in observe, noise dropped.
     expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=30_000)
-    expect(page.get_by_text("Would wake Lead").first).to_be_visible()
+    expect(page.get_by_text("Would batch").first).to_be_visible()
     expect(page.get_by_text("factory-ci").first).to_be_visible()
     expect(page.get_by_text("Dropped noise:")).to_be_visible()
     page.wait_for_timeout(_BEAT_MS)
@@ -237,7 +237,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     editor = page.get_by_label("Intake YAML")
     expect(editor).to_be_visible(timeout=30_000)
     yaml_text = editor.input_value()
-    assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
+    assert "factory-ci:" in yaml_text and "mode: observe" in yaml_text
     page.wait_for_timeout(_BEAT_MS)
 
     page.get_by_role("button", name="Verify").click()
@@ -527,17 +527,13 @@ def test_channels_full_process_create_bot_signed_intake(
             json={
                 "yaml": (
                     "version: 1\n"
-                    "intake:\n"
-                    "  gitlab:\n"
-                    "    pipeline_failed:\n"
-                    "      name: factory-ci\n"
-                    "      mode: observe\n"
-                    '      when: "mr.tracked && !mr.draft"\n'
-                    "      do: Keep factory MRs green. Human merges.\n"
-                    "    issue_opened:\n"
-                    "      mode: live\n"
-                    "      when: \"'factory' in issue.labels\"\n"
-                    "      do: lead\n"
+                    "automations:\n"
+                    "  factory-ci:\n"
+                    "    mode: observe\n"
+                    "  work-item-to-lead:\n"
+                    "    mode: live\n"
+                    "    when: \"'factory' in issue.labels\"\n"
+                    "    do: lead\n"
                 ),
                 "confirm_multi_live": True,
             },
@@ -666,7 +662,8 @@ def test_channels_full_process_create_bot_signed_intake(
             pipeline_rows = [
                 i
                 for i in items
-                if i["type"] == "pipeline_failed" and i["decision"] == "would_route"
+                if i["type"] == "pipeline_failed"
+                and i["decision"] in ("would_batch", "would_route")
             ]
             issue_rows = [
                 i
@@ -834,7 +831,8 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         while time.monotonic() < deadline:
             items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
             if any(
-                i["type"] == "pipeline_failed" and i["decision"] == "would_route" for i in items
+                i["type"] == "pipeline_failed" and i["decision"] in ("would_batch", "would_route")
+                for i in items
             ) and any(i["type"] == "issue_opened" for i in items):
                 break
             time.sleep(0.5)
@@ -846,7 +844,7 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         page.get_by_role("link", name="Channels", exact=True).click()
         expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=60_000)
         expect(page.get_by_text("factory-ci").first).to_be_visible()
-        expect(page.get_by_text("Would wake Lead").first).to_be_visible()
+        expect(page.get_by_text("Would batch").first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="Observe", exact=True).click()
         expect(page.get_by_text("Pipeline failed").first).to_be_visible()
@@ -1039,7 +1037,8 @@ def test_channel_onboarding_admin_subgroup_to_live(
         while time.monotonic() < deadline:
             items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
             if any(
-                i["type"] == "pipeline_failed" and i["decision"] == "would_route" for i in items
+                i["type"] == "pipeline_failed" and i["decision"] in ("would_batch", "would_route")
+                for i in items
             ):
                 break
             time.sleep(0.5)
@@ -1050,7 +1049,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("link", name="Channels", exact=True).click()
         expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=60_000)
-        expect(page.get_by_text("Would wake Lead").first).to_be_visible()
+        expect(page.get_by_text("Would batch").first).to_be_visible()
         expect(page.get_by_text("factory-ci").first).to_be_visible()
         page.get_by_text("Pipeline failed").first.scroll_into_view_if_needed()
         page.wait_for_timeout(_BEAT_MS * 3)
@@ -1062,7 +1061,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         expect(editor).to_be_visible(timeout=30_000)
         assert page.get_by_role("dialog").count() == 0
         yaml_text = editor.input_value()
-        assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
+        assert "factory-ci:" in yaml_text and "mode: observe" in yaml_text
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="Verify").scroll_into_view_if_needed()
         page.get_by_role("button", name="Verify").click()

@@ -38,7 +38,7 @@ async def _save_intake(client: Any, project: str, yaml: str) -> None:
     assert response.status_code == 200, response.text
 
 
-LIVE_LEAD = "version: 1\nintake:\n  gitlab:\n    issue_opened:\n      mode: live\n      do: lead\n"
+LIVE_LEAD = "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n    do: lead\n"
 
 # Tests drain explicitly with an injected clock; no worker races, no sleeps.
 gitlab_link.WORKER_AUTOSTART = False
@@ -261,8 +261,8 @@ async def test_red_ci_on_tracked_bot_mr_and_untracked_ignored(
     await _save_intake(
         client,
         project,
-        "version: 1\nintake:\n  gitlab:\n    pipeline_failed:\n"
-        "      mode: live\n      batch: immediate\n      do: lead\n",
+        "version: 1\nautomations:\n  factory-ci:\n"
+        "    mode: live\n    batch: immediate\n    do: lead\n",
     )
 
     untracked = await _deliver(client, project, binding, _pipeline(99))

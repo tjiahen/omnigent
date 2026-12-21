@@ -635,13 +635,13 @@ export function FactoryProjectChannels({
                 {editingIntake ? (
                   <>
                     <p className="text-muted-foreground text-sm">
-                      Common case is two lines (pipeline_failed: do: …); name, mode, when and batch
-                      are optional knobs. Event context is attached automatically, no templating in
-                      do:. Saved in project settings
-                      {intake.data ? ` · v${intake.data.version}` : ""}. pipeline_failed batches 10m
-                      by default on tracked non-draft MRs; other events deliver immediately.
-                      Override per rule with batch: immediate, batch: 5m, or batch:{" "}
-                      {"{ window: 5m, max: 20 }"}.
+                      Pick built-in automation IDs (factory-ci, work-item-to-lead) and their mode,
+                      or add a custom ID with on: gitlab/&lt;event&gt; and do: (supports multiline
+                      do: |). Event context is attached automatically, no templating in do:. Saved
+                      in project settings{intake.data ? ` · v${intake.data.version}` : ""}.
+                      factory-ci batches 10m on tracked non-draft MRs; work-item-to-lead and custom
+                      rules deliver immediately unless batch: is set (batch: immediate, batch: 5m,
+                      or batch: {"{ window: 5m, max: 20 }"}).
                     </p>
                     <Textarea
                       aria-label="Intake YAML"
