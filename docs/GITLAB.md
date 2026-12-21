@@ -153,23 +153,29 @@ Factory GitLab subgroups connect best with one deployment-level OAuth
 application, so an admin can connect a subgroup and factory users can
 link their GitLab identity without a maintainer token:
 
-1. Set the Factory address GitLab calls back. Webhook receivers and
-   the OAuth redirect derive from it; setup never guesses it from a
-   browser request:
+1. Set the Factory address GitLab calls back. When `OMNIGENT_DOMAIN` is
+   set (same as OIDC and GitHub App), Omnigent derives
+   `https://<OMNIGENT_DOMAIN>` automatically; set
+   `OMNIGENT_FACTORY_BASE_URL` when overriding for local HTTP, custom
+   ports, or subpaths. Webhook receivers and the OAuth redirect derive
+   from it; setup never guesses it from a browser request:
 
    ```sh
-   OMNIGENT_FACTORY_BASE_URL=https://factory.example.com
+   OMNIGENT_DOMAIN=factory.example.com
+   # Or explicit override (wins over OMNIGENT_DOMAIN):
+   # OMNIGENT_FACTORY_BASE_URL=https://factory.example.com
    ```
 
-   Required for GitLab channel setup (fail closed when unset/invalid).
-   With GitLab.com it must be public HTTPS — GitLab.com cannot deliver
-   to a private/local Factory address. Self-managed GitLab on the same
-   network may use a private address. IP whitelisting is hosting/network
-   configuration, not application code; signed webhooks still verify.
+   Required for GitLab channel setup (fail closed when both are unset or
+   invalid). With GitLab.com it must be public HTTPS — GitLab.com cannot
+   deliver to a private/local Factory address. Self-managed GitLab on
+   the same network may use a private address. IP whitelisting is
+   hosting/network configuration, not application code; signed webhooks
+   still verify.
 2. In GitLab, register an application (Admin or group **Settings →
    Applications**) with scope `api` and redirect URI
    `https://factory.example.com/v1/gitlab/oauth/callback`
-   (`<OMNIGENT_FACTORY_BASE_URL>/v1/gitlab/oauth/callback`).
+   (`<https://<OMNIGENT_DOMAIN> or OMNIGENT_FACTORY_BASE_URL>/v1/gitlab/oauth/callback`).
 3. Set on the Omnigent server (secret store, never the UI):
 
    ```sh
@@ -307,8 +313,10 @@ them later needs an alias or migration, not a rename:
   prototype codes and are never reused. Secret values live in the
   connections table under `provider=factory_gitlab`; documents carry
   references only.
-- Env: `OMNIGENT_FACTORY_BASE_URL` (required GitLab callback address;
-  webhook + OAuth redirect derive from it, never the browser request),
+- Env: `OMNIGENT_DOMAIN` / `OMNIGENT_FACTORY_BASE_URL` (GitLab callback
+  address; derives `https://<OMNIGENT_DOMAIN>` by default, with
+  `OMNIGENT_FACTORY_BASE_URL` overriding it; webhook + OAuth redirect
+  derive from it, never the browser request),
   `OMNIGENT_GITLAB_INSTANCE`,
   `OMNIGENT_GITLAB_OAUTH_CLIENT_ID`,
   `OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET`. Worker kill switch is the

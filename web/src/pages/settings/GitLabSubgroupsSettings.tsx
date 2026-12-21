@@ -145,7 +145,8 @@ export function GitLabSubgroupsSettings() {
     Boolean(groupPath.trim()) &&
     (instanceKind !== "self-managed" || Boolean(selfManagedUrl.trim()));
   const redirectUri =
-    data?.env.factory_redirect_uri ?? "Set OMNIGENT_FACTORY_BASE_URL, restart, then reload";
+    data?.env.factory_redirect_uri ??
+    "Set OMNIGENT_DOMAIN or OMNIGENT_FACTORY_BASE_URL, restart, then reload";
   const factoryBaseUrlError = data?.env.factory_base_url_error;
   const selectedInstanceUrl =
     instanceKind === "public" ? PUBLIC_GITLAB_URL : selfManagedUrl.trim().replace(/\/$/, "");

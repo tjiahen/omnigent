@@ -2030,28 +2030,65 @@ async def test_subgroup_repair_admin_only_and_unlink_keeps_group_webhook(
 async def test_factory_base_url_required_and_public_for_gitlab_com(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Setup fails closed without configured base; private + GitLab.com stops."""
+    """Setup derives https://<OMNIGENT_DOMAIN> or overrides via OMNIGENT_FACTORY_BASE_URL."""
     _app, client, project, _ = await make("factory", opted_in=True, people=True)
     monkeypatch.delenv("OMNIGENT_FACTORY_BASE_URL", raising=False)
+    monkeypatch.delenv("OMNIGENT_DOMAIN", raising=False)
+    monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH", raising=False)
     refused = await _link(client, project)
     assert refused.status_code == 400, refused.text
-    assert "OMNIGENT_FACTORY_BASE_URL" in refused.text
+    assert "OMNIGENT_DOMAIN" in refused.text and "OMNIGENT_FACTORY_BASE_URL" in refused.text
     assert "restart" in refused.text
 
-    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "https://127.0.0.1")
-    private = await _link(client, project, instance_url="https://gitlab.com")
-    assert private.status_code == 400, private.text
-    assert "GitLab.com cannot reach" in private.text
+    monkeypatch.setenv("OMNIGENT_DOMAIN", "https://factory.example.com/bad")
+    bad_domain = await _link(client, project, instance_url="https://gitlab.com")
+    assert bad_domain.status_code == 400, bad_domain.text
+    assert "OMNIGENT_DOMAIN is invalid" in bad_domain.text
 
-    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "https://factory.example.com/")
-    created = await _link(client, project, instance_url="https://gitlab.com")
-    assert created.status_code == 200, created.text
-    assert created.json()["webhook_url"] == (
-        f"https://factory.example.com/v1/projects/{project}/gitlab/webhooks/{created.json()['id']}"
+    monkeypatch.setenv("OMNIGENT_DOMAIN", "factory.example.com")
+    from_domain = await _link(client, project, instance_url="https://gitlab.com")
+    assert from_domain.status_code == 200, from_domain.text
+    assert from_domain.json()["webhook_url"] == (
+        f"https://factory.example.com/v1/projects/{project}/gitlab/webhooks/{from_domain.json()['id']}"
     )
     assert (
         gitlab_link._fixed_oauth_redirect_uri(gitlab_link._factory_base_url("https://gitlab.com"))
         == "https://factory.example.com/v1/gitlab/oauth/callback"
+    )
+
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/omnigent")
+    assert (
+        gitlab_link._fixed_oauth_redirect_uri(gitlab_link._factory_base_url("https://gitlab.com"))
+        == "https://factory.example.com/omnigent/v1/gitlab/oauth/callback"
+    )
+    monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH", raising=False)
+
+    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "https://127.0.0.1")
+    private = await _link(
+        client,
+        project,
+        instance_url="https://gitlab.com",
+        gitlab_project_id=43,
+        project_path="group/two",
+    )
+    assert private.status_code == 400, private.text
+    assert "GitLab.com cannot reach" in private.text
+
+    monkeypatch.setenv("OMNIGENT_FACTORY_BASE_URL", "https://override.example.com/")
+    created = await _link(
+        client,
+        project,
+        instance_url="https://gitlab.com",
+        gitlab_project_id=44,
+        project_path="group/three",
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["webhook_url"] == (
+        f"https://override.example.com/v1/projects/{project}/gitlab/webhooks/{created.json()['id']}"
+    )
+    assert (
+        gitlab_link._fixed_oauth_redirect_uri(gitlab_link._factory_base_url("https://gitlab.com"))
+        == "https://override.example.com/v1/gitlab/oauth/callback"
     )
 
 

@@ -813,6 +813,8 @@ def _hash_key(value: str) -> str:
 # admins connect subgroups and factory users link identity. The secret is read here and never
 # serialised to the UI or logs.
 ENV_FACTORY_BASE_URL = "OMNIGENT_FACTORY_BASE_URL"
+ENV_DOMAIN = "OMNIGENT_DOMAIN"
+ENV_WEB_BASE_PATH = "OMNIGENT_WEB_BASE_PATH"
 ENV_GITLAB_INSTANCE = "OMNIGENT_GITLAB_INSTANCE"
 ENV_GITLAB_OAUTH_CLIENT_ID = "OMNIGENT_GITLAB_OAUTH_CLIENT_ID"
 ENV_GITLAB_OAUTH_CLIENT_SECRET = "OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET"
@@ -890,20 +892,43 @@ def _canonical_factory_base_url(raw: str) -> str | None:
     return f"{parsed.scheme}://{netloc}{path}"
 
 
+def _raw_factory_base_url() -> tuple[str, str]:
+    """Resolve the configured Factory callback base URL and its env var name.
+
+    Explicit ``OMNIGENT_FACTORY_BASE_URL`` wins (useful for local HTTP or
+    custom ports). Otherwise derive ``https://<OMNIGENT_DOMAIN>`` (plus
+    ``OMNIGENT_WEB_BASE_PATH`` when set), matching OIDC, GitHub App, and
+    Databricks App. Never derives from a browser request origin.
+    """
+    explicit = os.environ.get(ENV_FACTORY_BASE_URL, "").strip()
+    if explicit:
+        return explicit, ENV_FACTORY_BASE_URL
+    domain = os.environ.get(ENV_DOMAIN, "").strip()
+    if domain:
+        if any(sep in domain for sep in ("://", "/", "?", "#")) or any(
+            ch.isspace() for ch in domain
+        ):
+            return "invalid://", ENV_DOMAIN
+        raw_path = os.environ.get(ENV_WEB_BASE_PATH, "").strip().rstrip("/")
+        base_path = f"/{raw_path.lstrip('/')}" if raw_path and raw_path != "/" else ""
+        return f"https://{domain}{base_path}", ENV_DOMAIN
+    return "", ENV_FACTORY_BASE_URL
+
+
 def _factory_base_url_error(instance_url: str | None = None) -> str | None:
     """Why setup cannot use the configured Factory address, if it cannot."""
-    raw = os.environ.get(ENV_FACTORY_BASE_URL, "").strip()
+    raw, source = _raw_factory_base_url()
     if not raw:
         return (
             "Factory base URL is not configured. Set "
-            f"{ENV_FACTORY_BASE_URL} to the address GitLab can reach "
+            f"{ENV_DOMAIN} or {ENV_FACTORY_BASE_URL} to the address GitLab can reach "
             "(for example https://factory.example.com), restart the server, "
             "then retry setup."
         )
     base_url = _canonical_factory_base_url(raw)
     if base_url is None:
         return (
-            f"{ENV_FACTORY_BASE_URL} is invalid. Set it to the Factory "
+            f"{source} is invalid. Set {ENV_DOMAIN} or {ENV_FACTORY_BASE_URL} to the Factory "
             "address GitLab can reach (for example "
             "https://factory.example.com), restart the server, then retry setup."
         )
@@ -915,7 +940,7 @@ def _factory_base_url_error(instance_url: str | None = None) -> str | None:
             return (
                 "Factory address is private, local or not HTTPS, so "
                 "GitLab.com cannot reach it. Set "
-                f"{ENV_FACTORY_BASE_URL} to a public HTTPS address, restart "
+                f"{ENV_DOMAIN} or {ENV_FACTORY_BASE_URL} to a public HTTPS address, restart "
                 "the server, then retry setup."
             )
     return None
@@ -932,14 +957,16 @@ def _factory_base_url(instance_url: str | None = None) -> str:
     error = _factory_base_url_error(instance_url)
     if error is not None:
         raise _invalid(error)
-    base_url = _canonical_factory_base_url(os.environ.get(ENV_FACTORY_BASE_URL, ""))
+    raw, _ = _raw_factory_base_url()
+    base_url = _canonical_factory_base_url(raw)
     assert base_url is not None  # _factory_base_url_error just validated it.
     return base_url
 
 
 def _configured_factory_base_url() -> str | None:
     """Canonical configured address without setup gating (unlink/health)."""
-    return _canonical_factory_base_url(os.environ.get(ENV_FACTORY_BASE_URL, ""))
+    raw, _ = _raw_factory_base_url()
+    return _canonical_factory_base_url(raw)
 
 
 def _factory_base_url_status() -> dict[str, Any]:
@@ -1020,7 +1047,8 @@ def warn_if_env_oauth_unset() -> None:
     _logger.warning(
         "GitLab channel OAuth app not configured; subgroup setup falls back to "
         "token paste. Set %s, %s and %s (register the app in GitLab with "
-        "redirect URI <OMNIGENT_FACTORY_BASE_URL>/v1/gitlab/oauth/callback) to enable "
+        "redirect URI <OMNIGENT_DOMAIN or OMNIGENT_FACTORY_BASE_URL>"
+        "/v1/gitlab/oauth/callback) to enable "
         "subgroup OAuth.",
         ENV_GITLAB_INSTANCE,
         ENV_GITLAB_OAUTH_CLIENT_ID,
