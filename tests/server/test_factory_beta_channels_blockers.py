@@ -781,6 +781,7 @@ def test_escalation_is_stream_only_no_ticket_comment() -> None:
     assert "ticket_id" not in outcome.get("escalation", {})
     assert channels.escalated_since_success(store, "p1", "factory-ci", "e7")
 
+
 def test_ssrf_metadata_and_unresolvable_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.factory.beta import gitlab_api, gitlab_link
 

@@ -1041,16 +1041,6 @@ export function linkGitLabProject(projectId: string, link: GitLabLinkInput): Pro
   return send(projectPath(projectId, "/gitlab/links"), "POST", link, true);
 }
 
-/** Re-issue a GitLab link's webhook secret without unlinking (owner only). */
-export function repairGitLabLink(projectId: string, linkId: string): Promise<GitLabLink> {
-  return send(
-    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/repair`),
-    "POST",
-    {},
-    true,
-  );
-}
-
 /** Store/rotate the service account token (owner only); it is never echoed back. */
 export function setGitLabServiceAccount(
   projectId: string,
@@ -1062,14 +1052,6 @@ export function setGitLabServiceAccount(
     "PATCH",
     change,
     true,
-  );
-}
-
-/** Remove the service account token (owner only); inbound webhooks keep working. */
-export function removeGitLabServiceAccount(projectId: string, linkId: string): Promise<GitLabLink> {
-  return request(
-    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
-    { method: "DELETE" },
   );
 }
 

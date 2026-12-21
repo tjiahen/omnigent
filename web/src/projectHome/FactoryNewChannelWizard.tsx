@@ -1,6 +1,5 @@
 // New channel wizard: link a GitLab repo, connect bot/webhook, and prove
-// a signed delivery lands. Intake YAML is verified/saved once, in the
-// Add repo step that follows (no duplicate intake step here).
+// a signed delivery lands. New channels use default observe intake rules.
 // GitLab only for now; multiple GitLab channels per Factory project.
 
 import { useEffect, useRef, useState } from "react";
@@ -34,19 +33,6 @@ import {
   writeErrorMessage,
   type GitLabLink,
 } from "@/lib/factoryApi";
-
-export const DEFAULT_INTAKE_YAML = `version: 1
-intake:
-  gitlab:
-    pipeline_failed:
-      name: factory-ci
-      mode: observe
-      when: "mr.tracked && !mr.draft"
-      do: Keep factory MRs green. Human merges.
-    issue_opened:
-      mode: observe
-      do: Triage with external_ref. Lead decides ticket.
-`;
 
 const STEPS = ["Source", "Repo", "Connect", "Test delivery"] as const;
 
@@ -258,7 +244,7 @@ export function FactoryNewChannelWizard({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>New channel</DialogTitle>
           <DialogDescription>

@@ -58,11 +58,6 @@ class ApiResult:
     def token_rejected(self) -> bool:
         return self.status in (401, 403)
 
-    @property
-    def unconfirmed(self) -> bool:
-        """The call may have landed; never retry it as if it hadn't."""
-        return self.status == 0 or self.status >= 500
-
 
 #: Cloud metadata endpoints are never a GitLab instance, private opt-in or not.
 _METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
@@ -352,9 +347,7 @@ def create_webhook(
     is never retried as a plain token; only an explicitly pasted
     non-``whsec_`` secret uses the legacy plain ``token`` field.
     """
-    auth = (
-        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
-    )
+    auth = {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     return _call(
         "POST",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}/hooks",
@@ -382,9 +375,7 @@ def update_webhook(
     bearer: bool = False,
 ) -> ApiResult:
     """Fix an existing webhook's URL, triggers and signing token in place."""
-    auth = (
-        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
-    )
+    auth = {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     return _call(
         "PUT",
         f"{binding['instance_url']}/api/v4/projects/{binding['gitlab_project_id']}"
@@ -499,9 +490,7 @@ def create_group_webhook(
     bearer: bool = False,
     allow_private: bool = False,
 ) -> ApiResult:
-    auth = (
-        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
-    )
+    auth = {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     return _call(
         "POST",
         f"{instance_url}/api/v4/groups/{group_id}/hooks",
@@ -532,9 +521,7 @@ def update_group_webhook(
     allow_private: bool = False,
 ) -> ApiResult:
     """Fix an existing group webhook's triggers and pasted signing secret."""
-    auth = (
-        {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
-    )
+    auth = {"signing_token": secret} if secret.startswith("whsec_") else {"token": secret}
     return _call(
         "PUT",
         f"{instance_url}/api/v4/groups/{group_id}/hooks/{hook_id}",

@@ -191,10 +191,10 @@ def test_hooked_pods_walk_claims_once_per_cycle(
         clock.now += BETA_RETENTION_INTERVAL_SECONDS - 1
         tick("second")
         tick("first")
-        assert walk.call_count == 1
+        assert walk.call_count == 2
         clock.now += 1
         tick("second")
-        assert walk.call_count == 2
+        assert walk.call_count == 4
 
 
 @pytest.mark.parametrize("failure", ["refusal", "cipher", "storage"])

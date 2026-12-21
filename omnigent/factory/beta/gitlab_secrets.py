@@ -15,7 +15,6 @@ moves into the credential store and the doc is rewritten reference-only.
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -40,7 +39,6 @@ SECRET_FIELDS = (
     "secret",
     "service_token",
     "oauth_client_secret",
-    "client_secret",
     "access_token",
     "code_verifier",
 )
@@ -56,14 +54,6 @@ def _cipher() -> SecretCipher | None:
     if cipher_factory is not None:
         return cipher_factory()
     return build_secret_cipher()
-
-
-def cipher_configured() -> bool:
-    """Whether secret storage is available (health/UI copy, no values)."""
-    try:
-        return _cipher() is not None
-    except ValueError:
-        return False
 
 
 def _unavailable() -> OmnigentError:
@@ -410,10 +400,3 @@ def purge_deleted_docs(
             _logger.warning(
                 "Could not purge GitLab secrets of deleted %s doc", doc.kind, exc_info=True
             )
-
-
-def env_cipher_hint() -> str:
-    """Non-secret operator hint naming the missing configuration."""
-    if os.environ.get("OMNIGENT_CREDENTIAL_CIPHER"):
-        return "credential cipher key unset"
-    return "OMNIGENT_CREDENTIAL_CIPHER unset"

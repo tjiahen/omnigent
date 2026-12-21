@@ -1685,10 +1685,10 @@ function IntegrationsSection() {
       description="External accounts your sandboxes use on your behalf."
     >
       <SettingsGroup title="Connections" testId="settings-group-integrations">
-        {providers.map((provider) => {
+        {providers.map((provider, index) => {
           const Panel = CONNECTION_PANELS[provider];
           return Panel ? (
-            <div key={provider} className="mt-4 border-t border-border pt-4">
+            <div key={provider} className={cn(index > 0 && "mt-4 border-t border-border pt-4")}>
               <Panel />
             </div>
           ) : null;

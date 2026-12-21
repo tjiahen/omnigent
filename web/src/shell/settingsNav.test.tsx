@@ -281,8 +281,8 @@ describe("SettingsSidebarBody", () => {
   );
 
   it.each([
-    { connections: [], mcp: false, integrations: true },
-    { connections: ["mcp"], mcp: true, integrations: true },
+    { connections: [], mcp: false, integrations: false },
+    { connections: ["mcp"], mcp: true, integrations: false },
     { connections: ["github", "mcp"], mcp: true, integrations: true },
     { connections: ["github"], mcp: false, integrations: true },
   ])(

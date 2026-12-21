@@ -39,7 +39,7 @@ import {
   type GitLabLink,
 } from "@/lib/factoryApi";
 import { relativeTime } from "@/lib/relativeTime";
-import { DEFAULT_INTAKE_YAML, FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
+import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
 import { FactorySubgroupPicker } from "./FactorySubgroupPicker";
 
 const SECTIONS = ["Stream", "Intake rules"] as const;
@@ -85,7 +85,6 @@ const REASON_LABEL: Record<string, string> = {
   cel_error: "Rule condition errored — dropped safely",
   invalid_config: "Intake rules are invalid — fix them in Intake rules",
   duplicate_business_key: "Same pipeline already handled",
-  bot_actor: "From the Factory bot itself",
   confidential: "Confidential — content hidden",
   synthetic_test: "Signed test delivery",
   unmapped_event: "Event type not mapped",
@@ -165,8 +164,10 @@ function channelStatus(channel: GitLabLink): string {
 
 function channelDot(channel: GitLabLink): string {
   if (channel.state === "disabled") return "bg-muted-foreground/40";
-  if (channel.service_account?.token_state === "needs_repair") return "bg-amber-500";
-  return channel.service_account?.configured ? "bg-emerald-500" : "bg-muted-foreground/40";
+  if (channel.state === "needs_repair" || channel.service_account?.token_state === "needs_repair") {
+    return "bg-amber-500";
+  }
+  return channel.state === "active" ? "bg-emerald-500" : "bg-sky-500";
 }
 
 export function FactoryProjectChannels({
@@ -187,11 +188,6 @@ export function FactoryProjectChannels({
   const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [addChannelOpen, setAddChannelOpen] = useState(false);
-  const [addStep, setAddStep] = useState<1 | 2>(1);
-  const [wizardYaml, setWizardYaml] = useState("");
-  const [wizardVerifiedYaml, setWizardVerifiedYaml] = useState<string | null>(null);
-  const [wizardNotice, setWizardNotice] = useState<string | null>(null);
-  const [wizardConfirmYaml, setWizardConfirmYaml] = useState<string | null>(null);
   const [verifiedYaml, setVerifiedYaml] = useState<string | null>(null);
   const [unlinkOpen, setUnlinkOpen] = useState(false);
   const [unlinkError, setUnlinkError] = useState<string | null>(null);
@@ -275,34 +271,6 @@ export function FactoryProjectChannels({
       setNotice(writeErrorMessage(error));
     },
   });
-  const wizardVerify = useMutation({
-    mutationFn: (candidate: string) => testChannelIntake(projectId, candidate),
-    onSuccess: (result, candidate) => {
-      setWizardVerifiedYaml(candidate);
-      setWizardNotice(verifyResult(result));
-    },
-    onError: (error) => {
-      setWizardVerifiedYaml(null);
-      setWizardNotice(writeErrorMessage(error));
-    },
-  });
-  const wizardSave = useMutation({
-    mutationFn: (vars: { yaml: string; confirm: boolean }) =>
-      putChannelIntake(projectId, vars.yaml, vars.confirm),
-    onSuccess: (saved) => {
-      setAddChannelOpen(false);
-      setSection("Stream");
-      setNotice(`Saved intake v${saved.version}. Live rules act on the next delivery.`);
-      setWizardConfirmYaml(null);
-      invalidate();
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
-    },
-    onError: (error, vars) => {
-      const message = writeErrorMessage(error);
-      setWizardNotice(message);
-      setWizardConfirmYaml(message.includes("Small batches") ? vars.yaml : null);
-    },
-  });
   const repair = useMutation({
     mutationFn: (vars: { linkId: string; maintainerToken?: string }) =>
       repairGitLabChannel(projectId, vars.linkId, vars.maintainerToken),
@@ -311,8 +279,8 @@ export function FactoryProjectChannels({
       setRepairSteps(steps);
       setRepairError(null);
       setMaintainerToken("");
-      const asksToken = (result.steps ?? []).some((step) =>
-        ["paste_maintainer_token", "paste_token"].includes(step.action),
+      const asksToken = (result.steps ?? []).some(
+        (step) => step.action === "paste_maintainer_token",
       );
       setRepairAsksToken(asksToken);
       setNotice(
@@ -353,11 +321,6 @@ export function FactoryProjectChannels({
     onError: (error) => setUnlinkError(writeErrorMessage(error)),
   });
   const openAddRepo = () => {
-    setAddStep(1);
-    setWizardYaml(intake.data && intake.data.version > 0 ? intake.data.yaml : DEFAULT_INTAKE_YAML);
-    setWizardVerifiedYaml(null);
-    setWizardNotice(null);
-    setWizardConfirmYaml(null);
     setAddChannelOpen(true);
   };
   const repoName = channel ? channelLabel(channel) : null;
@@ -405,7 +368,14 @@ export function FactoryProjectChannels({
         </div>
         {channel && (
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <Select value={channel.id} onValueChange={setSelectedId}>
+            <Select
+              value={channel.id}
+              onValueChange={(nextId) => {
+                setSelectedId(nextId);
+                setNotice(null);
+                setRepairSteps(null);
+              }}
+            >
               <SelectTrigger aria-label="Switch channel" className="w-64 max-w-[80vw]">
                 <span className="flex min-w-0 items-center gap-2">
                   <span
@@ -447,7 +417,7 @@ export function FactoryProjectChannels({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem
-                    disabled={isSubgroupChannel || repair.isPending}
+                    disabled={channel.state === "disabled" || isSubgroupChannel || repair.isPending}
                     onSelect={() => {
                       setRepairError(null);
                       setRepairSteps(null);
@@ -464,7 +434,7 @@ export function FactoryProjectChannels({
                   )}
                   <DropdownMenuItem
                     variant="destructive"
-                    disabled={unlink.isPending}
+                    disabled={channel.state === "disabled" || unlink.isPending}
                     onSelect={() => {
                       setUnlinkError(null);
                       setUnlinkOpen(true);
@@ -512,7 +482,11 @@ export function FactoryProjectChannels({
                 key={label}
                 type="button"
                 aria-pressed={section === label}
-                onClick={() => setSection(label)}
+                onClick={() => {
+                  setSection(label);
+                  setNotice(null);
+                  setRepairSteps(null);
+                }}
                 className={
                   section === label
                     ? "bg-muted shrink-0 rounded-md px-3 py-1.5 text-left text-sm font-medium whitespace-nowrap"
@@ -620,7 +594,9 @@ export function FactoryProjectChannels({
                               </td>
                               <td className="py-1.5 pr-2">
                                 {REASON_LABEL[item.reason] ?? item.reason.replaceAll("_", " ")}
-                                {item.attempts ? ` · attempt ${item.attempts}` : ""}
+                                {item.attempts && item.attempts > 1
+                                  ? ` · attempt ${item.attempts}`
+                                  : ""}
                                 {item.escalation
                                   ? ` · cap ${item.escalation.cap}, ${item.escalation.attempts.length} attempts`
                                   : ""}
@@ -664,8 +640,7 @@ export function FactoryProjectChannels({
                       do:. Saved in project settings
                       {intake.data ? ` · v${intake.data.version}` : ""}. mode: live acts on the next
                       delivery; add batch: 5m or batch: {"{ window: 5m, max: 20 }"} to digest events
-                      per rule and entity. Live rules pipe to Lead only — do: ticket is not
-                      supported.
+                      per rule and entity.
                     </p>
                     <Textarea
                       aria-label="Intake YAML"
@@ -674,11 +649,11 @@ export function FactoryProjectChannels({
                       onChange={(event) => {
                         setYaml(event.target.value);
                         setConfirmYaml(null);
+                        setNotice(null);
                       }}
                     />
                     <p className="text-muted-foreground text-xs">
-                      Webhook triggers: merge request, issue, note, pipeline · secret in
-                      Connections.
+                      Webhook triggers: merge request, issue, note, pipeline.
                     </p>
                     {verifiedYaml !== yaml && (
                       <p className="text-muted-foreground text-xs">Verify before saving.</p>
@@ -693,7 +668,14 @@ export function FactoryProjectChannels({
                       >
                         Verify
                       </Button>
-                      <Button size="sm" variant="outline" onClick={() => setEditingIntake(false)}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setEditingIntake(false);
+                          setNotice(null);
+                        }}
+                      >
                         Cancel
                       </Button>
                       {confirmYaml === yaml ? (
@@ -731,7 +713,10 @@ export function FactoryProjectChannels({
                         size="sm"
                         variant="outline"
                         disabled={!canManage}
-                        onClick={() => setEditingIntake(true)}
+                        onClick={() => {
+                          setEditingIntake(true);
+                          setNotice(null);
+                        }}
                       >
                         Edit intake
                       </Button>
@@ -751,7 +736,7 @@ export function FactoryProjectChannels({
           if (!open) setMaintainerToken("");
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Repair {repoName ?? "channel"}</DialogTitle>
             <DialogDescription>
@@ -809,7 +794,7 @@ export function FactoryProjectChannels({
       </Dialog>
 
       <Dialog open={unlinkOpen} onOpenChange={setUnlinkOpen}>
-        <DialogContent className="max-w-md">
+        <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Unlink {repoName ?? "channel"}?</DialogTitle>
             <DialogDescription>
@@ -839,84 +824,31 @@ export function FactoryProjectChannels({
       </Dialog>
 
       <Dialog open={addChannelOpen} onOpenChange={setAddChannelOpen}>
-        <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Add repo</DialogTitle>
             <DialogDescription>
-              <span className={addStep === 1 ? "text-foreground font-medium" : ""}>1 Repo</span>
-              {" → "}
-              <span className={addStep === 2 ? "text-foreground font-medium" : ""}>2 Intake</span>
+              Pick a repo from a connected subgroup. New channels use the default observe intake
+              rules until edited in Intake rules.
             </DialogDescription>
           </DialogHeader>
-          {canManage && addStep === 1 && (
+          {canManage && (
             <FactorySubgroupPicker
               projectId={projectId}
               active={active && addChannelOpen}
-              onContinue={(linkId) => {
+              onAdded={(linkId) => {
                 setSelectedId(linkId);
-                setWizardYaml(
-                  intake.data && intake.data.version > 0 ? intake.data.yaml : DEFAULT_INTAKE_YAML,
+                setAddChannelOpen(false);
+                setSection("Stream");
+                setNotice(
+                  "Repo added. Using default observe intake rules; customize in Intake rules.",
                 );
-                setWizardVerifiedYaml(null);
-                setWizardNotice(null);
-                setWizardConfirmYaml(null);
-                setAddStep(2);
               }}
               onSingleRepo={() => {
                 setAddChannelOpen(false);
                 setWizardOpen(true);
               }}
             />
-          )}
-          {canManage && addStep === 2 && (
-            <div className="flex flex-col gap-3 text-sm">
-              <p className="text-muted-foreground">
-                Observe = watch only, Lead not woken. Change mode to live when ready.
-              </p>
-              <Textarea
-                aria-label="Intake YAML"
-                className="min-h-64 font-mono text-xs"
-                value={wizardYaml}
-                onChange={(event) => {
-                  setWizardYaml(event.target.value);
-                  setWizardConfirmYaml(null);
-                }}
-              />
-              {wizardVerifiedYaml !== wizardYaml && (
-                <p className="text-muted-foreground text-xs">Verify before saving.</p>
-              )}
-              {wizardNotice && <p role="status">{wizardNotice}</p>}
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" onClick={() => setAddStep(1)}>
-                  Back
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => wizardVerify.mutate(wizardYaml)}
-                  disabled={wizardVerify.isPending}
-                >
-                  Verify
-                </Button>
-                {wizardConfirmYaml === wizardYaml ? (
-                  <Button
-                    size="sm"
-                    onClick={() => wizardSave.mutate({ yaml: wizardYaml, confirm: true })}
-                    disabled={wizardSave.isPending || wizardVerifiedYaml !== wizardYaml}
-                  >
-                    Confirm: flip live anyway
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    onClick={() => wizardSave.mutate({ yaml: wizardYaml, confirm: false })}
-                    disabled={wizardSave.isPending || wizardVerifiedYaml !== wizardYaml}
-                  >
-                    Save
-                  </Button>
-                )}
-              </div>
-            </div>
           )}
         </DialogContent>
       </Dialog>
@@ -928,14 +860,10 @@ export function FactoryProjectChannels({
         onCreated={setSelectedId}
         onFinished={(linkId) => {
           setSelectedId(linkId);
-          setWizardYaml(
-            intake.data && intake.data.version > 0 ? intake.data.yaml : DEFAULT_INTAKE_YAML,
+          setSection("Stream");
+          setNotice(
+            "Channel added. Using default observe intake rules; customize in Intake rules.",
           );
-          setWizardVerifiedYaml(null);
-          setWizardNotice(null);
-          setWizardConfirmYaml(null);
-          setAddStep(2);
-          setAddChannelOpen(true);
         }}
       />
     </div>

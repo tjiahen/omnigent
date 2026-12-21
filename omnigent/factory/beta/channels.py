@@ -1864,26 +1864,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         def load() -> dict[str, Any]:
             register_project(caller.project.id)
             events = _all_events(request.app.state.factory.beta, caller.project.id)
-            if caller.level < LEVEL_MANAGE:
-                # Draft bodies/destinations are manage-level (outbox queue);
-                # readers see that a reply exists, never its content.
-                for item in events:
-                    if item.get("type") == "outbound_reply":
-                        row = item.get("outbox") or {}
-                        item["outbox"] = {
-                            key: row.get(key)
-                            for key in ("id", "state", "mode", "attempts", "created_at")
-                        }
-                        item["binding_id"] = None
-                        item["entity_key"] = "outbound:redacted"
-                        item["event"] = {
-                            "entity_kind": "outbound",
-                            "entity_number": None,
-                            "url": "",
-                            "title": "",
-                            "status": row.get("state"),
-                            "failed_jobs": [],
-                        }
             events.sort(
                 key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0),
                 reverse=True,

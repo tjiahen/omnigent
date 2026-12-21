@@ -1,4 +1,4 @@
-// Step 1 of Add repo: search eligible repos, or single-repo fallback.
+// Add repo: search eligible subgroup repos, or single-repo fallback.
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -18,12 +18,12 @@ import {
 export function FactorySubgroupPicker({
   projectId,
   active,
-  onContinue,
+  onAdded,
   onSingleRepo,
 }: {
   projectId: string;
   active: boolean;
-  onContinue?: (linkId: string) => void;
+  onAdded?: (linkId: string) => void;
   onSingleRepo?: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -110,7 +110,7 @@ export function FactorySubgroupPicker({
       listedFor.current = "";
       listSeq.current += 1;
       setNotice(`Selected ${result.data.length} repo(s).`);
-      if (result.data[0]) onContinue?.(result.data[0].id);
+      if (result.data[0]) onAdded?.(result.data[0].id);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.gitlabLinks(projectId) });
       void queryClient.invalidateQueries({ queryKey: factoryKeys.channels(projectId) });
     },
@@ -257,10 +257,16 @@ export function FactorySubgroupPicker({
                   }}
                 />
               </label>
+            </div>
+          )}
+          {(selectedSubgroup?.identity_linked || tokenOpen) && (
+            <div>
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={!token || recheck.isPending}
+                disabled={
+                  (!selectedSubgroup?.identity_linked && !token.trim()) || recheck.isPending
+                }
                 onClick={() => {
                   if (
                     window.confirm(
@@ -346,7 +352,7 @@ export function FactorySubgroupPicker({
             disabled={checked.size === 0 || select.isPending || list.isPending}
             onClick={() => select.mutate()}
           >
-            Continue
+            Add selected
           </Button>
           {singleRepoButton}
         </>

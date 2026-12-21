@@ -31,7 +31,7 @@ import secrets
 import time
 import uuid
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
@@ -337,6 +337,18 @@ def _with_subgroup_bot(
     except OmnigentError:
         subgroup = {}
     connected = _subgroup_json(str(payload["subgroup_id"]), subgroup)["state"] == "connected"
+    if payload.get("subgroup_generation", 0) != subgroup.get("generation", 0):
+        return {
+            **payload,
+            "state": "disabled",
+            "repo_state": channel_state.RepoState.DISABLED.value,
+            "bot_scope": "subgroup",
+            "bot_username": subgroup.get("bot_username"),
+            "service_token": None,
+            "service_token_ref": None,
+            "service_token_expires_at": None,
+            "token_state": "needs_repair",
+        }
     return {
         **payload,
         "bot_scope": "subgroup",
@@ -1561,7 +1573,7 @@ async def _repair_channel(
     bot_healthy = by_name["bot_token"]["ok"] is True
     webhook_healthy = by_name["webhook"]["ok"] is True
 
-    if maintainer_token and not (bot_healthy and webhook_healthy):
+    if maintainer_token and not bot_healthy:
         try:
             created = await _create_bot_with_user_token(
                 store,
@@ -1643,6 +1655,44 @@ async def _repair_channel(
                         ),
                     }
                 )
+    elif maintainer_token and bot_healthy and not webhook_healthy:
+        steps.append(
+            {
+                "name": "bot_token",
+                "ok": True,
+                "action": "none",
+                "detail": "Bot token already healthy.",
+            }
+        )
+        hook_id = health["webhook_id"]
+        maintainer_binding = {**binding, "service_token": maintainer_token}
+        if hook_id:
+            result = await asyncio.to_thread(
+                gitlab_api.update_webhook, maintainer_binding, int(hook_id), url, secret
+            )
+            action = "webhook_updated"
+        else:
+            result = await asyncio.to_thread(
+                gitlab_api.create_webhook, maintainer_binding, url, secret
+            )
+            action = "webhook_created"
+        steps.append(
+            {
+                "name": "webhook",
+                "ok": result.ok,
+                "action": action if result.ok else "paste_maintainer_token",
+                "detail": (
+                    "Webhook triggers fixed in GitLab with the one-time maintainer token, "
+                    "which was discarded and not stored."
+                    if result.ok and hook_id
+                    else "Webhook created in GitLab with the one-time maintainer token, "
+                    "which was discarded and not stored."
+                    if result.ok
+                    else "GitLab refused the webhook fix; paste a "
+                    "maintainer token for this repo and retry."
+                ),
+            }
+        )
     elif by_name["bot_token"]["ok"] is not True:
         steps.append(
             {
@@ -2654,12 +2704,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         """Subgroup-admin and identity-proof callbacks (fixed redirect)."""
         home = _configured_factory_base_url() or str(request.base_url).rstrip("/")
         purpose = (state or "").split(".", 1)[0]
+        redirect_path = "/settings/admin-channels" if purpose == "subgroup" else "/?tab=channels"
 
         def back(result: str, message: str) -> RedirectResponse:
             query = urlencode({"gitlab_oauth": result, "gitlab_oauth_message": message})
-            path = "/settings/admin-channels" if purpose == "subgroup" else "/?tab=channels"
-            sep = "&" if "?" in path else "?"
-            return RedirectResponse(url=f"{home}{path}{sep}{query}", status_code=302)
+            sep = "&" if "?" in redirect_path else "?"
+            return RedirectResponse(url=f"{home}{redirect_path}{sep}{query}", status_code=302)
 
         store = beta(request)
         if not state:
@@ -2677,6 +2727,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "error",
                 "GitLab OAuth state was invalid, expired or already used; start Connect again.",
             )
+        if purpose == "identity" and pending.get("project_id"):
+            factory = getattr(request.app.state, "factory", None)
+            project = factory.project(str(pending["project_id"])) if factory is not None else None
+            if project is not None:
+                redirect_path = (
+                    f"/projects/{quote(project.name, safe='')}"
+                    f"?projectId={quote(project.id, safe='')}&tab=channels"
+                )
         if purpose == "subgroup" and not _is_admin(request, user_id):
             return back("error", "Only an Omnigent admin can connect a GitLab subgroup.")
         if error or not code:

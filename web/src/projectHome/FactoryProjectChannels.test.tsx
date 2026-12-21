@@ -249,7 +249,6 @@ describe("FactoryProjectChannels", () => {
     expect(screen.queryByLabelText("Developer token for subgroup repos")).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Add repo" }));
     expect(await screen.findByRole("dialog", { name: "Add repo" })).toBeTruthy();
-    expect(screen.getByText(/1 Repo/)).toBeTruthy();
     expect(await screen.findByText(/Connected · innersource/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect GitLab" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Connect a single repo →" })).toBeTruthy();
@@ -269,25 +268,8 @@ describe("FactoryProjectChannels", () => {
       target: { value: "new-repo" },
     });
     fireEvent.click(screen.getByLabelText("Select innersource/new-repo"));
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    // Step 2: explicit observe YAML, Save blocked until Verify passes.
-    const wizardEditor = await screen.findByLabelText("Intake YAML");
-    expect((wizardEditor as HTMLTextAreaElement).value).toContain("mode: observe");
-    expect((wizardEditor as HTMLTextAreaElement).value).toContain(
-      'when: "mr.tracked && !mr.draft"',
-    );
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
-    vi.mocked(factoryApi.testChannelIntake).mockRejectedValueOnce(
-      new Error("when: invalid CEL at line 6"),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
-    expect(await screen.findByText(/invalid CEL/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
-    expect(await screen.findByText(/Verified vs last 1/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(await screen.findByText(/Saved intake v1/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Add selected" }));
+    expect(await screen.findByText(/Using default observe intake rules/)).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "Add repo" })).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Add repo" }));
     fireEvent.click(await screen.findByRole("button", { name: "Connect a single repo →" }));
@@ -370,9 +352,7 @@ describe("FactoryProjectChannels", () => {
     expect(screen.getByText(/maintainer token is not stored/)).toBeTruthy();
     // No per-project OAuth app or owner breadcrumb: admin subgroup/env
     // setup only, single repo uses the maintainer-token fallback above.
-    expect(
-      screen.queryByRole("button", { name: /For Omnigent service owner/ }),
-    ).not.toBeTruthy();
+    expect(screen.queryByRole("button", { name: /For Omnigent service owner/ })).not.toBeTruthy();
     expect(screen.queryByText(/OMNIGENT_GITLAB_OAUTH_CLIENT_ID/)).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByRole("button", { name: "Send signed test delivery" })).toBeTruthy();
@@ -483,5 +463,44 @@ describe("FactoryProjectChannels", () => {
     fireEvent.click(repairItem);
     expect(screen.queryByRole("dialog", { name: /Repair/ })).not.toBeTruthy();
     expect(factoryApi.repairGitLabChannel).not.toHaveBeenCalled();
+  });
+
+  it("enables Recheck access for OAuth-linked subgroup users and disables actions on disabled channels", async () => {
+    vi.mocked(factoryApi.listProjectGitLabSubgroups).mockResolvedValue({
+      object: "list",
+      data: [
+        {
+          id: "subgroup-1",
+          instance_url: "https://gitlab.example.com",
+          group_path: "innersource",
+          min_access_level: 40,
+          min_access_label: "Maintainer",
+          state: "connected",
+          oauth_available: true,
+          identity_linked: true,
+          identity_username: "alice",
+        },
+      ],
+      env: { configured: false, instance_url: null, default_instance_url: null },
+      admin_breadcrumb: "Settings -> Admin -> Channels",
+    } as never);
+    vi.mocked(factoryApi.listGitLabLinks).mockResolvedValue({
+      data: [link({ state: "disabled" })],
+      next_cursor: null,
+    } as never);
+    renderChannels();
+    await openChannelActions();
+    expect(await screen.findByRole("menuitem", { name: "Repair" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByRole("menuitem", { name: "Unlink" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Add repo" }));
+    const recheckBtn = await screen.findByRole("button", { name: "Recheck access" });
+    expect(recheckBtn).not.toBeDisabled();
   });
 });

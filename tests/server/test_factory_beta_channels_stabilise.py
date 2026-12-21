@@ -24,6 +24,15 @@ def _forwards(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return forwards
 
 
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Example hosts resolve public; SSRF checks fail closed on real DNS."""
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda host, *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+
+
 async def _setup_live(client: Any, project: str, yaml_text: str) -> dict[str, Any]:
     binding = (await _link(client, project)).json()
     base = f"/v1/projects/{project}/factory/channels"

@@ -542,6 +542,7 @@ def test_lead_message_carries_external_ref() -> None:
     text = channels.lead_message("gitlab.issue_opened", 1, [summary], "lead")
     assert f"external_ref: {event['url']}" in text
 
+
 @pytest.mark.asyncio
 async def test_ack_fast_pending_then_drain_and_unmapped(
     make: Any, monkeypatch: pytest.MonkeyPatch
@@ -794,9 +795,7 @@ def test_yaml_rejects_unknown_alias_duplicate_and_matches_tab() -> None:
         channels.parse_intake_yaml(yaml_for("    pipeline_faild:\n      do: lead\n"))
     with pytest.raises(ValueError, match="duplicate rule for event"):
         channels.parse_intake_yaml(
-            yaml_for(
-                "    mr_opened:\n      do: lead\n    merge_request_opened:\n      do: lead\n"
-            )
+            yaml_for("    mr_opened:\n      do: lead\n    merge_request_opened:\n      do: lead\n")
         )
     with pytest.raises(ValueError, match="duplicate rule name"):
         channels.parse_intake_yaml(

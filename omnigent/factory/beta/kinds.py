@@ -369,8 +369,7 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # Channels index/claim/state documents, keyed by prefixed shapes:
     # q:<due>:<hash> queue, f:<due>:<hash> batch flush, b:<hash> business
-    # claim, a:<hash> attempt state, o:<hash> observe count, m:<hash> marker,
-    # r:<hash> ticket -> GitLab destination reverse index.
+    # claim, a:<hash> attempt state, o:<hash> observe count, m:<hash> marker.
     "channel_index": DocKind(
         code=129,
         # At most the shared 40k channel total these rows insert under.
@@ -382,7 +381,6 @@ DOC_KINDS: dict[str, DocKind] = {
             key_format(literal("a"), HASH),
             key_format(literal("o"), HASH),
             key_format(literal("m"), HASH),
-            key_format(literal("r"), HASH),
             key_format(literal("g"), HASH),
             key_format(
                 literal("s"),

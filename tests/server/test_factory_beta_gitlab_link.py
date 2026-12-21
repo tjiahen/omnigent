@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.factory.beta import channels, gitlab_forwarding, gitlab_link
@@ -1554,6 +1556,7 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
         follow_redirects=False,
     )
     assert "gitlab_oauth=ok" in done.headers["location"]
+    assert f"/projects/Board?projectId={project}&tab=channels" in done.headers["location"]
     subgroups = (await client.get(f"/v1/projects/{project}/gitlab/subgroups")).json()["data"]
     assert subgroups[0]["identity_linked"] is True
     assert subgroups[0]["identity_username"] == "alice"
@@ -1619,6 +1622,7 @@ async def test_subgroup_oauth_group_app_and_identity_proof(
         follow_redirects=False,
     )
     assert "gitlab_oauth=ok" in done.headers["location"]
+    assert "/settings/admin-channels" in done.headers["location"]
     assert [item for item in seen if item[1] == "/api/v4/groups/7/access_tokens"].__len__() == 1
 
     # QA: webhook partial failure on a connected subgroup redirects with
@@ -1861,7 +1865,7 @@ async def test_channel_repair_maintainer_token_recreates_bot_and_webhook(
     assert "glpat-maintainer-secret" not in repaired.text
 
     # Missing webhook, healthy Developer bot: bot-token fix is refused,
-    # so repair asks for a maintainer token, then recreates bot + webhook.
+    # so repair asks for a maintainer token, then reuses healthy bot + creates webhook.
     assert (await _set_token(client, project, missing_hook)).status_code == 200
     repair_url = f"{_links(project)}/{missing_hook['id']}/channel-health/repair"
     asked = (await client.post(repair_url, json={})).json()
@@ -1870,7 +1874,7 @@ async def test_channel_repair_maintainer_token_recreates_bot_and_webhook(
     repaired = await client.post(repair_url, json={"maintainer_token": "glpat-maintainer-secret"})
     assert repaired.status_code == 200, repaired.text
     assert [step["action"] for step in repaired.json()["steps"]] == [
-        "bot_recreated",
+        "none",
         "webhook_created",
     ]
     assert repaired.json()["ok"] is True
@@ -2049,3 +2053,134 @@ async def test_factory_base_url_required_and_public_for_gitlab_com(
         gitlab_link._fixed_oauth_redirect_uri(gitlab_link._factory_base_url("https://gitlab.com"))
         == "https://factory.example.com/v1/gitlab/oauth/callback"
     )
+
+
+@pytest.mark.asyncio
+async def test_p0_regressions_list_links_repair_bot_and_service_account_secret(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 fixes: unresolved GET /links configured=True, webhook-only Repair
+    reuses healthy bot, DELETE /service-account keeps secret, and stale
+    subgroup_generation surfaces as disabled/needs_repair."""
+    app, client, project, _ = await make(
+        "factory,factory_channel_intake", opted_in=True, people=True
+    )
+    app.state.permission_store = SimpleNamespace(is_admin=lambda user: user == ALICE)
+    bot_creates: list[str] = []
+    hooks: list[dict[str, Any]] = []
+    next_id = iter(range(10, 50))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v4/user":
+            token = request.headers.get("private-token") or request.headers.get(
+                "authorization", ""
+            )
+            if token == "bot-secret" or token == "Bearer oauth-owner":
+                return httpx.Response(200, json={"id": 1, "username": "factory-bot"})
+            if token == "group-bot-secret":
+                return httpx.Response(200, json={"id": 2, "username": "group-bot"})
+            if token == "maintainer-secret":
+                return httpx.Response(200, json={"id": 10, "username": "alice"})
+            return httpx.Response(401, json={"message": "invalid"})
+        if path == "/api/v4/projects/42/access_tokens" and request.method == "POST":
+            bot_creates.append("project")
+            return httpx.Response(201, json={"id": 1, "token": "bot-secret"})
+        if path == "/api/v4/projects/42/hooks" and request.method == "GET":
+            return httpx.Response(200, json=list(hooks))
+        if path == "/api/v4/projects/42/hooks" and request.method == "POST":
+            rec = {"id": next(next_id), **json.loads(request.content)}
+            hooks.append(rec)
+            return httpx.Response(201, json=rec)
+        if path == "/api/v4/groups/innersource":
+            return httpx.Response(200, json={"id": 100, "full_path": "innersource"})
+        if path == "/api/v4/groups/100/hooks" and request.method == "GET":
+            return httpx.Response(200, json=[])
+        if path == "/api/v4/groups/100/hooks" and request.method == "POST":
+            return httpx.Response(201, json={"id": 88, **json.loads(request.content)})
+        if path == "/api/v4/projects":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 43,
+                        "path_with_namespace": "innersource/payments-api",
+                        "permissions": {"project_access": {"access_level": 40}},
+                    }
+                ],
+            )
+        return httpx.Response(200, json={})
+
+    _mock_gitlab(monkeypatch, handler)
+    binding = (await _link(client, project)).json()
+    secret = binding["webhook_secret"]
+    created = await client.post(
+        f"{_links(project)}/{binding['id']}/service-account/create-bot",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert created.status_code == 200
+    assert len(bot_creates) == 1
+
+    # 1. GET /links reads unresolved refs -> configured must still be True.
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["service_account"]["configured"] is True
+
+    # 2. Webhook breaks while bot is healthy: Repair with maintainer_token must NOT mint a 2nd bot.
+    hooks.clear()
+    repaired = await client.post(
+        f"{_links(project)}/{binding['id']}/channel-health/repair",
+        json={"maintainer_token": "maintainer-secret"},
+    )
+    assert repaired.status_code == 200 and repaired.json()["ok"] is True
+    assert len(bot_creates) == 1
+    assert repaired.json()["steps"][0]["action"] == "none"
+    assert repaired.json()["steps"][1]["action"] == "webhook_created"
+
+    # 3. Activate via delivery, then DELETE /service-account preserves secret (200).
+    body, hdrs = _signed(secret, _issue(1))
+    assert (
+        await client.post(
+            f"/v1/projects/{project}/gitlab/webhooks/{binding['id']}", content=body, headers=hdrs
+        )
+    ).status_code == 200
+    del_sa = await client.delete(f"{_links(project)}/{binding['id']}/service-account")
+    assert del_sa.status_code == 200
+    body2, hdrs2 = _signed(secret, _issue(2))
+    assert (
+        await client.post(
+            f"/v1/projects/{project}/gitlab/webhooks/{binding['id']}", content=body2, headers=hdrs2
+        )
+    ).status_code == 200
+
+    # 4. Subgroup disconnect + paste reconnect: stale-gen binding reports disabled.
+    sub = (
+        await client.post(
+            "/v1/gitlab/subgroups",
+            json={
+                "instance_url": "https://gitlab.example.com",
+                "group_path": "innersource",
+                "token": "group-bot-secret",
+            },
+        )
+    ).json()
+    sel = (
+        await client.post(
+            f"/v1/projects/{project}/gitlab/subgroups/{sub['id']}/repos",
+            json={"maintainer_token": "maintainer-secret", "gitlab_project_ids": [43]},
+        )
+    ).json()["data"][0]
+    assert (await client.delete(f"/v1/gitlab/subgroups/{sub['id']}")).status_code == 200
+    assert (
+        await client.post(
+            "/v1/gitlab/subgroups",
+            json={
+                "instance_url": "https://gitlab.example.com",
+                "group_path": "innersource",
+                "token": "group-bot-secret",
+            },
+        )
+    ).status_code == 200
+    all_links = (await client.get(_links(project))).json()["data"]
+    stale = next(row for row in all_links if row["id"] == sel["id"])
+    assert stale["state"] == "disabled"
+    assert stale["service_account"]["token_state"] == "needs_repair"

@@ -2553,6 +2553,7 @@ describe("Factory Summary navigation", () => {
       "Board",
       "Summary",
       "Rules",
+      "Channels",
     ]);
     expect(recorded.some(({ path }) => path.startsWith(readerMemoryBase))).toBe(false);
     fireEvent.click(memory);

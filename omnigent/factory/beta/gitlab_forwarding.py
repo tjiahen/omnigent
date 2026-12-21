@@ -267,16 +267,6 @@ def _mapped_ticket(
         )
         if doc is not None and doc.payload.get("v") == 1 and doc.payload.get("ticket_id"):
             return doc.payload
-    if event["entity_kind"] == "pipeline" and event.get("commit"):
-        doc = store.get_doc(
-            project_id,
-            TICKET_KIND,
-            _hash_key(
-                binding["instance_url"], binding["gitlab_project_id"], "sha", event["commit"]
-            ),
-        )
-        if doc is not None and doc.payload.get("v") == 1 and doc.payload.get("ticket_id"):
-            return doc.payload
     return None
 
 
@@ -454,19 +444,8 @@ def _finish_ticket_mapping(
             return None
         return {**mapping, "v": 1}
 
-    if not hasattr(store, "update_doc") or not store.update_doc(
-        project_id, TICKET_KIND, key, finish
-    ):
+    if not store.update_doc(project_id, TICKET_KIND, key, finish):
         store.put_doc(project_id, TICKET_KIND, key, {**mapping, "v": 1})
-    if mapping.get("ticket_id"):
-        # Reverse index: ticket -> bound GitLab destination
-        # with one read instead of scanning mappings.
-        store.put_doc(
-            project_id,
-            channels.INDEX_KIND,
-            f"r:{channels._hash(mapping['ticket_id'])}",
-            {"v": 1, **mapping},
-        )
 
 
 RETRYABLE_REASONS = frozenset(

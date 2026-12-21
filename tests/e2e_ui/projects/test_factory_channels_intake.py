@@ -545,7 +545,7 @@ def test_channels_full_process_create_bot_signed_intake(
             trust_env=False,
         ).raise_for_status()
 
-        # 1. Connections UI: create the bot token for me.
+        # 1. Channels tab: Repair dialog creates the Developer bot + webhook.
         page.set_default_timeout(30_000)
         page.goto(
             f"{base_url}/projects/{name}?projectId={project_id}&tab=channels",
@@ -564,18 +564,18 @@ def test_channels_full_process_create_bot_signed_intake(
                 timeout=45_000
             )
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Connections", exact=True).click()
-        page.get_by_role("button", name="Manage project links").click()
-        expect(page.get_by_role("dialog", name="Connections · GitLab projects")).to_be_visible(
+        page.get_by_role("button", name="Channel actions").click()
+        page.get_by_role("menuitem", name="Repair").click()
+        expect(page.get_by_role("dialog", name="Repair group/project")).to_be_visible(
             timeout=30_000
         )
-        maintainer_input = page.get_by_label("Maintainer token for group/project")
-        maintainer_input.scroll_into_view_if_needed()
-        maintainer_input.fill(_MAINTAINER_TOKEN)
+        page.get_by_label("Maintainer token (once, not stored)").fill(_MAINTAINER_TOKEN)
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Create bot token for group/project").click()
-        expect(page.get_by_text("Configured as factory-bot")).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("maintainer token was not stored")).to_be_visible()
+        page.get_by_role("button", name="Repair bot + webhook").click()
+        expect(page.get_by_text("Repair complete: bot and webhook are healthy.")).to_be_visible(
+            timeout=30_000
+        )
+        expect(page.get_by_text("Developer bot recreated", exact=False).first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
 
         created = gitlab.captured("POST", "/access_tokens")
@@ -591,8 +591,6 @@ def test_channels_full_process_create_bot_signed_intake(
         assert _MAINTAINER_TOKEN not in page.content()
         for db_file in server_tmp.glob("chat.db*"):
             assert _MAINTAINER_TOKEN.encode() not in db_file.read_bytes()
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(_BEAT_MS)
 
         # 2. Signed deliveries to the real receiver; one tampered.
         mr_url = f"{gitlab.base_url}/group/project/-/merge_requests/9"
@@ -882,10 +880,10 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
             timeout=30_000
         )
         page.get_by_role("button", name="Save", exact=True).click()
-        expect(page.get_by_text("intake v2", exact=False).first).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("intake v1", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
-        assert intake["version"] == 2 and "mode: live" in intake["yaml"]
+        assert intake["version"] == 1 and "mode: live" in intake["yaml"]
 
         # Setup section: GitLab mapper preset is read-only in v0.
         page.get_by_role("button", name="Setup").click()
@@ -973,7 +971,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         add_repo.scroll_into_view_if_needed()
         add_repo.click()
         expect(page.get_by_role("dialog", name="Add repo")).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("1 Repo", exact=False).first).to_be_visible()
+        expect(page.get_by_text("default observe intake rules", exact=False).first).to_be_visible()
         expect(page.get_by_role("button", name="Connect a single repo →")).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="Connect GitLab").click()
@@ -1001,25 +999,11 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_label("Select innersource/payments-api").click()
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Continue").click()
-        # Step 2: explicit observe YAML; verify gates Save.
-        wizard_editor = page.get_by_label("Intake YAML")
-        expect(wizard_editor).to_be_visible(timeout=30_000)
-        wizard_yaml = wizard_editor.input_value()
-        assert "mode: observe" in wizard_yaml
-        assert 'when: "mr.tracked && !mr.draft"' in wizard_yaml
-        expect(page.get_by_role("button", name="Save", exact=True)).to_be_disabled()
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Verify").click()
-        expect(page.get_by_text("Verified vs last", exact=False).last).to_be_visible(
-            timeout=30_000
-        )
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Save", exact=True).click()
-        expect(page.get_by_text("Saved intake v1", exact=False).first).to_be_visible(
-            timeout=30_000
-        )
+        page.get_by_role("button", name="Add selected").click()
         expect(page.get_by_role("dialog", name="Add repo")).to_have_count(0)
+        expect(
+            page.get_by_text("Using default observe intake rules", exact=False).first
+        ).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         assert _MAINTAINER_TOKEN not in page.content()
 
@@ -1093,10 +1077,10 @@ def test_channel_onboarding_admin_subgroup_to_live(
             timeout=30_000
         )
         page.get_by_role("button", name="Save", exact=True).click()
-        expect(page.get_by_text("intake v2", exact=False).first).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("intake v1", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
-        assert intake["version"] == 2 and "mode: live" in intake["yaml"]
+        assert intake["version"] == 1 and "mode: live" in intake["yaml"]
 
         # 5. Repo-ingress channel seeded off-camera with no bot/webhook
         # (subgroup repair is admin-only, so Repair/Unlink film here).
