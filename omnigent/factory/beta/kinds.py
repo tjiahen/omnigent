@@ -433,6 +433,16 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=1,
         secret_refs=True,
     ),
+    # Admin-connected Slack workspace (workspace scope): one app/bot shared
+    # by selected channel bindings. Reference-only secret payload.
+    "slack_workspace": DocKind(
+        code=138,
+        cap=50,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=3650,
+        secret_refs=True,
+    ),
 }
 
 

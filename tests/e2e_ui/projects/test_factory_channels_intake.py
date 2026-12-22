@@ -48,6 +48,25 @@ _CIPHER_BOOTSTRAP = (
     "from tests.server.test_credential_store import _FakeCipher\n"
     "_cipher = _FakeCipher()\n"
     "gitlab_secrets.cipher_factory = lambda: _cipher\n"
+    "import httpx\n"
+    "from omnigent.factory.beta import slack_api\n"
+    "def _slack_handler(request):\n"
+    "    method=request.url.path.rsplit('/',1)[-1]\n"
+    "    token=request.headers.get('authorization','')\n"
+    "    if method=='auth.test':\n"
+    "        user='UBOT12345' if 'bot' in token else 'U0123ABCD'\n"
+    "        body={'ok':True,'team_id':'T0123ABCD','team':'Acme','user_id':user}\n"
+    "        return httpx.Response(200,json=body)\n"
+    "    if method=='conversations.info':\n"
+    "        chan={'id':'C0123ABCD','name':'eng'}\n"
+    "        return httpx.Response(200,json={'ok':True,'channel':chan})\n"
+    "    if method=='admin.roles.listAssignments':\n"
+    "        assign=[{'role_id':'Rl0A','entity_id':'C0123ABCD',"
+    "'user_id':'U0123ABCD'}]\n"
+    "        return httpx.Response(200,json={'ok':True,"
+    "'role_assignments':assign})\n"
+    "    return httpx.Response(404,json={'ok':False})\n"
+    "slack_api.transport_factory=lambda: httpx.MockTransport(_slack_handler)\n"
     "from omnigent.cli import main\n"
     "main()\n"
 )
@@ -1195,3 +1214,89 @@ def test_channel_onboarding_admin_subgroup_to_live(
         links = _get(base_url, f"/v1/projects/{project_id}/gitlab/links")["data"]
         repo_link = next(link for link in links if link["id"] == repo_binding["id"])
         assert repo_link["state"] == "disabled"
+
+
+@_DESKTOP
+def test_slack_admin_add_channel_observe_mention(
+    page: Page, channels_server: tuple[str, Path]
+) -> None:
+    """Mock Slack: admin workspace, manager add channel, observe mention."""
+    base_url, _ = channels_server
+    name = f"factory-slack-{uuid.uuid4().hex[:6]}"
+    project_id = _post(
+        base_url, "/v1/projects", {"name": name, "config": {"host_type": "managed"}}
+    )["id"]
+    httpx.put(
+        f"{base_url}/v1/projects/{project_id}/factory",
+        json={"enabled": True},
+        timeout=30,
+        trust_env=False,
+    ).raise_for_status()
+    page.goto(f"{base_url}/settings/admin-channels", wait_until="domcontentloaded")
+    expect(page.get_by_text("Slack workspaces", exact=True)).to_be_visible(timeout=60_000)
+    page.get_by_label("Slack bot token").fill("xoxb-bot")
+    page.get_by_label("Slack signing secret").fill("slack-signing-secret")
+    page.get_by_label("Slack admin token").fill("xoxp-admin")
+    page.wait_for_timeout(_BEAT_MS)
+    page.get_by_role("button", name="Connect Slack workspace").click()
+    expect(page.get_by_text("Acme · connected")).to_be_visible(timeout=30_000)
+    page.wait_for_timeout(_BEAT_MS)
+    page.goto(
+        f"{base_url}/projects/{name}?projectId={project_id}&tab=channels",
+        wait_until="domcontentloaded",
+    )
+    add = page.get_by_role("button", name="Add Slack").first
+    expect(add).to_be_visible(timeout=60_000)
+    add.click()
+    expect(page.get_by_role("dialog", name="Add Slack channel")).to_be_visible(timeout=30_000)
+    page.get_by_label("Slack channel ID").fill("C0123ABCD")
+    page.get_by_label("Slack user token").fill("xoxp-user")
+    page.wait_for_timeout(_BEAT_MS)
+    page.get_by_role("button", name="Check Channel Manager + connect").click()
+    expect(page.get_by_text("connected in observe mode", exact=False)).to_be_visible(
+        timeout=30_000
+    )
+    workspaces = _get(base_url, "/v1/slack/workspaces")["data"]
+    events_path = workspaces[0]["events_path"]
+    payload = {
+        "type": "event_callback",
+        "team_id": "T0123ABCD",
+        "event_id": "EvSlack1",
+        "event": {
+            "type": "app_mention",
+            "user": "U0123ABCD",
+            "channel": "C0123ABCD",
+            "ts": "1700000000.000100",
+            "text": "<@UBOT12345> please fix",
+        },
+    }
+    body = json.dumps(payload).encode()
+    ts = str(int(time.time()))
+    sig = (
+        "v0="
+        + hmac.new(
+            b"slack-signing-secret", b"v0:" + ts.encode() + b":" + body, hashlib.sha256
+        ).hexdigest()
+    )
+    resp = httpx.post(
+        f"{base_url}{events_path}",
+        content=body,
+        headers={"x-slack-request-timestamp": ts, "x-slack-signature": sig},
+        timeout=30,
+        trust_env=False,
+    )
+    assert resp.status_code == 200, resp.text
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
+        if any(i["source"] == "slack" and i["decision"] == "would_route" for i in items):
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError(items)
+    page.get_by_role("link", name="Board", exact=True).click()
+    page.wait_for_timeout(_BEAT_MS)
+    page.get_by_role("link", name="Channels", exact=True).click()
+    expect(page.get_by_text("Mention", exact=True).first).to_be_visible(timeout=60_000)
+    expect(page.get_by_text("Would wake Lead", exact=False).first).to_be_visible()
+    page.wait_for_timeout(_BEAT_MS * 3)

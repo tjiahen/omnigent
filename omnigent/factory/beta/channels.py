@@ -38,7 +38,7 @@ SETTING_KEY = "channel_intake"
 EVENT_KIND = "channel_event"
 BATCH_KIND = "channel_batch"
 INDEX_KIND = "channel_index"
-KNOWN_SOURCES = frozenset({"gitlab"})
+KNOWN_SOURCES = frozenset({"gitlab", "slack"})
 RULE_KEYS = frozenset({"on", "mode", "when", "do", "batch", "max_attempts"})
 AUTOMATION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 #: Factory events a rule may name; anything else is a typo that would
@@ -58,6 +58,9 @@ KNOWN_EVENTS = frozenset(
         "pipeline_succeeded",
         "pipeline_updated",
         "note_created",
+        "slack_mention",
+        "slack_message",
+        "slack_thread_reply",
     }
 )
 MAX_YAML_BYTES = 16_000
@@ -164,6 +167,13 @@ BUILTIN_AUTOMATIONS: dict[str, AutomationPreset] = {
         when=None,
         do="Triage with external_ref. Lead decides ticket.",
     ),
+    "slack-mention": AutomationPreset(
+        source="slack",
+        event_type="slack_mention",
+        when=None,
+        do="Triage the Slack thread. Reply only in the bound thread.",
+        batch_window=None,
+    ),
 }
 
 
@@ -176,6 +186,8 @@ automations:
   factory-ci:
     mode: observe
   work-item-to-lead:
+    mode: observe
+  slack-mention:
     mode: observe
 """
 
@@ -240,6 +252,7 @@ def _sample_context() -> dict[str, Any]:
         "mr": {"number": 0, "tracked": False, "draft": False, "labels": []},
         "issue": {"number": 0, "labels": [], "confidential": False},
         "pipeline": {"ref": "", "status": ""},
+        "slack": {"channel_id": "", "thread_ts": "", "is_thread": False},
     }
 
 
@@ -273,6 +286,7 @@ CEL_FIELDS = {
     "mr": {"number", "tracked", "draft", "labels"},
     "issue": {"number", "labels", "confidential"},
     "pipeline": {"ref", "status"},
+    "slack": {"channel_id", "thread_ts", "is_thread"},
 }
 
 
@@ -370,6 +384,8 @@ def _parse_on(rule_id: str, raw: object) -> tuple[str, str]:
             f"Automation {rule_id}: unknown event {event_type!r}; "
             f"use one of {sorted(KNOWN_EVENTS)}"
         )
+    if (source == "slack") != event_type.startswith("slack_"):
+        raise ValueError(f"Automation {rule_id}: event {event_type!r} is not a {source} event")
     return source, event_type
 
 
@@ -639,6 +655,11 @@ def cel_context(event: dict[str, Any], *, is_bot: bool) -> dict[str, Any]:
             "confidential": bool(event.get("confidential")),
         },
         "pipeline": {"ref": event.get("branch") or "", "status": event.get("status") or ""},
+        "slack": {
+            "channel_id": event.get("channel_id") or "",
+            "thread_ts": event.get("thread_ts") or "",
+            "is_thread": bool(event.get("is_thread")),
+        },
     }
 
 
@@ -682,6 +703,10 @@ def decide_for_rule(
         required = "mr.number"
     elif type_name.startswith("issue_") and not context["issue"]["number"]:
         required = "issue.number"
+    elif type_name.startswith("slack_") and not context["slack"]["channel_id"]:
+        required = "slack.channel_id"
+    elif type_name == "slack_thread_reply" and not context["slack"]["thread_ts"]:
+        required = "slack.thread_ts"
     elif (
         type_name == "note_created"
         and not context["issue"]["number"]
@@ -731,6 +756,8 @@ def hard_rule_reason(event: dict[str, Any], bot_username: str | None) -> str | N
         return "synthetic_test"
     if event.get("confidential"):
         return "confidential"
+    if event.get("is_bot"):
+        return "bot_event"
     author = event.get("actor") or ""
     if bot_username and author == bot_username and event.get("entity_kind") != "pipeline":
         tracking_only = event.get("entity_kind") == "mr" and event.get("action") in (
@@ -744,6 +771,7 @@ def hard_rule_reason(event: dict[str, Any], bot_username: str | None) -> str | N
 def event_summary(event: dict[str, Any], type_name: str) -> dict[str, Any]:
     confidential = bool(event.get("confidential"))
     return {
+        "source": event.get("source") or "",
         "entity_kind": event.get("entity_kind"),
         "type": type_name,
         "entity_number": event.get("entity_number"),
@@ -757,6 +785,11 @@ def event_summary(event: dict[str, Any], type_name: str) -> dict[str, Any]:
         "branch": event.get("branch") or "",
         "commit": (event.get("commit") or "")[:12],
         "run_id": event.get("run_id"),
+        "body": "" if confidential else (event.get("body") or "")[:2000],
+        "channel_id": event.get("channel_id") or "",
+        "thread_ts": event.get("thread_ts") or "",
+        "team_id": event.get("team_id") or "",
+        "reply_destination": event.get("reply_destination") or {},
     }
 
 
@@ -1202,7 +1235,7 @@ def enqueue_delivery(
             ).hexdigest()
         )
         key = _event_key(binding_id, source, external_id)
-        entity_key = (
+        entity_key = event.get("entity_key") or (
             f"{binding_id}:{source}:{event.get('entity_kind')}:{event.get('entity_number')}"
         )
         pending_event = dict(event)
@@ -1381,7 +1414,15 @@ def decide_and_record(
         update_event(store, project.id, claim["key"], **fields)
         return {**claim, "payload": {**claim["payload"], **fields}, "rule": None, "version": 0}
     bot = binding.get("bot_username")
-    context = cel_context(event, is_bot=bool(bot and event.get("actor") == bot))
+    bot_user_id = binding.get("bot_user_id")
+    context = cel_context(
+        event,
+        is_bot=bool(
+            event.get("is_bot")
+            or (bot and event.get("actor") == bot)
+            or (bot_user_id and event.get("actor") == bot_user_id)
+        ),
+    )
     hard = hard_rule_reason(event, bot)
     if context["event"]["type"] == "unmapped_event" or hard:
         rule = None
@@ -1750,6 +1791,7 @@ def join_batch(
     """Add a live event to its pending batch, opening one if needed."""
     key = _batch_key(project.id, rule.name, claim["entity_key"])
     summary = {**event_summary(event, claim["payload"]["type"]), "event_key": claim["key"]}
+    summary.pop("body", None)
     for _attempt in range(50):
         existing = store.get_doc(project.id, BATCH_KIND, key)
         if existing is None:
@@ -2085,12 +2127,19 @@ def lead_message(
         external_ref = item.get("external_ref") or item.get("url")
         if external_ref:
             line += f"; external_ref: {external_ref}"
+        destination = item.get("reply_destination") or {}
+        if destination:
+            line += f"; reply_destination: {destination}"
+        if item.get("body"):
+            line += f"; body: {item['body']}"
         lines.append(defuse_tags(line, WRAPPER_TAGS))
     count = len(summaries)
+    raw_source = summaries[0].get("source") if summaries else None
+    source_name = {"gitlab": "GitLab", "slack": "Slack"}.get(raw_source or "", "Channel")
     header = f"[Channels rule {rule_name}, intake v{version}] " + (
-        f"{count} GitLab events batched:" if count > 1 else "GitLab event:"
+        f"{count} {source_name} events batched:" if count > 1 else f"{source_name} event:"
     )
-    body = fenced_data("GITLAB_EVENT", "GitLab webhook", "\n".join(lines))
+    body = fenced_data("CHANNEL_EVENT", f"{source_name} webhook", "\n".join(lines))
     return f"{header}\n{body}\n\nInstruction: {instruction}"
 
 

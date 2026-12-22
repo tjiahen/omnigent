@@ -276,7 +276,7 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByText("New channel")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
-    expect(screen.queryByText(/Slack/)).not.toBeTruthy();
+    expect(screen.getAllByText(/Slack/).length).toBeGreaterThan(0);
     // Readable stream: plain event, pipeline id + MR, would-wake decision.
     expect(await screen.findByText("Pipeline failed")).toBeTruthy();
     expect(screen.getByText("Pipeline #123 · MR !9")).toBeTruthy();
@@ -322,7 +322,7 @@ describe("FactoryProjectChannels", () => {
     expect(await screen.findByRole("dialog", { name: "Add repo" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Connect a single repo →" }));
     expect(await screen.findByText("New channel")).toBeTruthy();
-    expect(screen.queryByText(/Slack/)).not.toBeTruthy();
+    expect(screen.getAllByText(/Slack/).length).toBeGreaterThan(0);
     expect(screen.queryByText(/Custom webhook mapper/)).not.toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /GitLab — merge requests/ }));
     expect(screen.getByLabelText("GitLab.com (default)")).toBeChecked();
@@ -502,5 +502,80 @@ describe("FactoryProjectChannels", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add repo" }));
     const recheckBtn = await screen.findByRole("button", { name: "Recheck access" });
     expect(recheckBtn).not.toBeDisabled();
+  });
+
+  it("keeps Slack events visible when a GitLab repo is also linked", async () => {
+    vi.mocked(factoryApi.listGitLabLinks).mockResolvedValue({
+      data: [link()],
+      next_cursor: null,
+    } as never);
+    const gitlabEvent = {
+      source: "gitlab",
+      binding_id: "binding-1",
+      external_id: "delivery-gl-1",
+      entity_key: "gitlab:pipeline:9",
+      type: "pipeline_failed",
+      actor: "factory-bot",
+      decision: "would_route" as const,
+      reason: "mode_observe",
+      rule: "factory-ci",
+      config_version: 0,
+      created_at: 1797000000,
+      action: "lead_forward",
+      event: {
+        entity_kind: "pipeline",
+        entity_number: 9,
+        url: "https://gitlab.example.com/group/project/-/pipelines/123",
+        title: "Fix the thing",
+        status: "failed",
+        failed_jobs: ["unit"],
+        run_id: 123,
+      },
+    };
+    const slackEvent = {
+      source: "slack",
+      binding_id: "slack-binding-1",
+      external_id: "delivery-slack-1",
+      entity_key: "slack:C0123:1797000100.0001",
+      type: "slack_mention",
+      actor: "U12345",
+      decision: "would_route" as const,
+      reason: "mode_observe",
+      rule: "slack-mention",
+      config_version: 0,
+      created_at: 1797000100,
+      action: "lead_forward",
+      event: {
+        entity_kind: "message",
+        entity_number: null,
+        url: "",
+        title: "Need help with deploy",
+        status: "",
+        failed_jobs: [],
+      },
+    };
+    vi.mocked(factoryApi.listChannelEvents).mockImplementation(async (_pid, _decision, bindingId) =>
+      bindingId === "binding-1"
+        ? {
+            items: [gitlabEvent],
+            next_offset: null,
+            dropped_count: 1,
+            observe_only: false,
+          }
+        : {
+            items: [slackEvent, gitlabEvent],
+            next_offset: null,
+            dropped_count: 1,
+            observe_only: false,
+          },
+    );
+
+    renderChannels();
+    expect(await screen.findByText("Pipeline failed")).toBeTruthy();
+    expect(await screen.findByText("Mention")).toBeTruthy();
+    expect(screen.getAllByText("Need help with deploy").length).toBeGreaterThan(0);
+    expect(screen.getByText("slack-mention")).toBeTruthy();
+    expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, "binding-1");
+    expect(factoryApi.listChannelEvents).toHaveBeenCalledWith("project-1", null, null);
   });
 });

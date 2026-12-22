@@ -42,6 +42,9 @@ SECRET_FIELDS = (
     "oauth_client_secret",
     "access_token",
     "code_verifier",
+    "signing_secret",
+    "bot_token",
+    "admin_token",
 )
 
 #: Tests replace this with a fake-cipher factory (precedent:
@@ -108,6 +111,7 @@ def protect(
     scope: str,
     doc_id: str,
     user_id: str | None,
+    provider: str = PROVIDER,
 ) -> dict[str, Any]:
     """Reference-only copy of *payload*; secret values move to the store.
 
@@ -126,14 +130,14 @@ def protect(
         if value:
             _credentials(store).upsert(
                 owner,
-                PROVIDER,
+                provider,
                 secret={"value": str(value)},
                 metadata={"scope": scope, "doc_id": doc_id, "field": field},
                 account_id=account,
             )
             result[field] = None
             result[f"{field}_ref"] = {
-                "provider": PROVIDER,
+                "provider": provider,
                 "account_id": account,
                 "user_id": owner,
             }
@@ -141,7 +145,7 @@ def protect(
             # Clearing: remove the row if a cipher exists to address it;
             # with no cipher there is no row this deployment could read.
             if _cipher() is not None:
-                _credentials(store).delete(owner, PROVIDER, account_id=account)
+                _credentials(store).delete(owner, provider, account_id=account)
                 _credentials(store).delete(owner, "gitlab", account_id=account)
             result[field] = None
             result[f"{field}_ref"] = None
@@ -207,7 +211,7 @@ def protect_with_rollback(
                 identities.add(
                     (
                         str(ref.get("user_id") or owner),
-                        str(ref.get("provider") or PROVIDER),
+                        str(ref.get("provider") or provider),
                         str(ref["account_id"]),
                     )
                 )
@@ -257,6 +261,7 @@ def resolve(
     doc_id: str,
     user_id: str | None,
     migrate_write: Callable[[dict[str, Any]], None] | None = None,
+    provider: str = PROVIDER,
 ) -> dict[str, Any]:
     """Payload with secret fields decrypted in memory (never persisted).
 
@@ -272,7 +277,9 @@ def resolve(
     if legacy:
         if _cipher() is None:
             raise _unavailable()
-        protected = protect(store, result, scope=scope, doc_id=doc_id, user_id=user_id)
+        protected = protect(
+            store, result, scope=scope, doc_id=doc_id, user_id=user_id, provider=provider
+        )
         if migrate_write is not None:
             migrate_write(protected)
         for field in legacy:
@@ -288,7 +295,7 @@ def resolve(
             continue
         row = _credentials(store).get(
             str(ref.get("user_id") or user_id or "local"),
-            str(ref.get("provider") or PROVIDER),
+            str(ref.get("provider") or provider),
             account_id=str(ref["account_id"]),
             with_secret=True,
         )
@@ -391,6 +398,7 @@ _DELETED_DOC_SCOPES = {
     "gitlab_subgroup": ("subgroup", "connected_by"),
     "gitlab_subgroup_proof": ("proof", "user_id"),
     "gitlab_workspace_oauth_state": ("workspace-oauth-state", "user_id"),
+    "slack_workspace": ("slack-workspace", "connected_by"),
 }
 
 

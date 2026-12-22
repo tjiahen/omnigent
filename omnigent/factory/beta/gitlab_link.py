@@ -735,6 +735,17 @@ def _worker_gate_open(factory: FactoryRuntime, enabled: Any) -> bool:
     return factory.may_be_enabled() and factory.beta_ready()
 
 
+def _binding_for(store: Any, project_id: str, binding_id: str) -> dict[str, Any]:
+    try:
+        return _binding(store, project_id, binding_id)
+    except OmnigentError as error:
+        if error.code != ErrorCode.NOT_FOUND:
+            raise
+        from omnigent.factory.beta.slack_channel import slack_binding
+
+        return slack_binding(store, project_id, binding_id)
+
+
 def ensure_worker(
     app: Any, factory: FactoryRuntime, *, enabled: Any = None
 ) -> asyncio.Task[None] | None:
@@ -823,11 +834,12 @@ def ensure_worker(
                             "Channels drain skipped inactive/deleted project %s", project_id
                         )
                         return 0
+
                     return int(
                         drain_project(
                             factory,
                             project,
-                            lambda binding_id: _binding(factory.beta, project_id, binding_id),
+                            lambda binding_id: _binding_for(factory.beta, project_id, binding_id),
                             lead_deliver=make_lead_deliver(project_id, project.user_id),
                             lead_is_local=lead_is_local,
                         )

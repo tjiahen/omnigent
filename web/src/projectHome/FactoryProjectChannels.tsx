@@ -41,6 +41,7 @@ import {
 import { relativeTime } from "@/lib/relativeTime";
 import { FactoryNewChannelWizard } from "./FactoryNewChannelWizard";
 import { FactorySubgroupPicker } from "./FactorySubgroupPicker";
+import { FactorySlackConnectDialog } from "./FactorySlackConnectDialog";
 
 const SECTIONS = ["Stream", "Intake rules"] as const;
 type Section = (typeof SECTIONS)[number];
@@ -75,6 +76,9 @@ const EVENT_LABEL: Record<string, string> = {
   pipeline_succeeded: "Pipeline succeeded",
   pipeline_updated: "Pipeline updated",
   note_created: "Comment added",
+  slack_mention: "Mention",
+  slack_message: "Message",
+  slack_thread_reply: "Thread reply",
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -188,6 +192,7 @@ export function FactoryProjectChannels({
   const [confirmYaml, setConfirmYaml] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [addChannelOpen, setAddChannelOpen] = useState(false);
+  const [addSlackOpen, setAddSlackOpen] = useState(false);
   const [verifiedYaml, setVerifiedYaml] = useState<string | null>(null);
   const [unlinkOpen, setUnlinkOpen] = useState(false);
   const [unlinkError, setUnlinkError] = useState<string | null>(null);
@@ -219,8 +224,16 @@ export function FactoryProjectChannels({
   const events = useQuery({
     queryKey: [...factoryKeys.channels(projectId), channel?.id ?? "none"],
     queryFn: () => listChannelEvents(projectId, null, channel?.id ?? null),
-    enabled: active && channel !== null,
+    enabled: active,
     refetchInterval: active ? 5_000 : false,
+  });
+  // Slack channels are not part of GitLab links; fetch project-wide events when a
+  // GitLab repo is selected so Slack deliveries remain visible in the stream.
+  const projectEvents = useQuery({
+    queryKey: [...factoryKeys.channels(projectId), "all"],
+    queryFn: () => listChannelEvents(projectId, null, null),
+    enabled: active && channel !== null,
+    refetchInterval: active && channel !== null ? 5_000 : false,
   });
 
   const editorSeeded = useRef(false);
@@ -324,7 +337,19 @@ export function FactoryProjectChannels({
     setAddChannelOpen(true);
   };
   const repoName = channel ? channelLabel(channel) : null;
-  const visibleEvents = (events.data?.items ?? []).filter((item) => inFilter(item, filter));
+  const channelItems = events.data?.items ?? [];
+  const slackItems = channel
+    ? (projectEvents.data?.items ?? []).filter((item) => item.source === "slack")
+    : [];
+  const seenExternalIds = new Set(channelItems.map((item) => item.external_id));
+  const mergedEvents = [
+    ...channelItems,
+    ...slackItems.filter((item) => !seenExternalIds.has(item.external_id)),
+  ].sort((a, b) => b.created_at - a.created_at);
+  const droppedCount =
+    (events.data?.dropped_count ?? 0) +
+    slackItems.filter((item) => item.decision === "dropped").length;
+  const visibleEvents = mergedEvents.filter((item) => inFilter(item, filter));
   const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
   const botNeedsRepair = channel?.service_account?.token_state === "needs_repair";
   const isSubgroupChannel = channel?.ingress === "subgroup";
@@ -409,6 +434,11 @@ export function FactoryProjectChannels({
               </Button>
             )}
             {canManage && (
+              <Button size="sm" variant="outline" onClick={() => setAddSlackOpen(true)}>
+                Add Slack
+              </Button>
+            )}
+            {canManage && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button type="button" variant="ghost" size="icon-sm" aria-label="Channel actions">
@@ -449,6 +479,15 @@ export function FactoryProjectChannels({
         )}
       </div>
       {oauthMessage && <p className="mt-2 text-sm">{oauthMessage}</p>}
+      <FactorySlackConnectDialog
+        projectId={projectId}
+        open={addSlackOpen}
+        onOpenChange={setAddSlackOpen}
+        onConnected={(message) => {
+          setNotice(message);
+          invalidate();
+        }}
+      />
       {notice && !editingIntake && (
         <div className="mt-2 flex flex-col gap-1">
           <p role="status" className="text-sm">
@@ -458,7 +497,7 @@ export function FactoryProjectChannels({
         </div>
       )}
 
-      {!channel && !links.isPending ? (
+      {!channel && !links.isPending && !(events.data?.items ?? []).some((item) => item.source === "slack") ? (
         <div className="border-border mt-4 flex flex-col items-start gap-3 rounded-lg border border-dashed p-6">
           <p className="font-medium">No channel yet</p>
           <p className="text-muted-foreground max-w-md text-sm">
@@ -466,9 +505,14 @@ export function FactoryProjectChannels({
             red pipelines will show up here before anything acts.
           </p>
           {canManage && (
-            <Button size="sm" onClick={openAddRepo}>
-              Add repo
-            </Button>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={openAddRepo}>
+                Add repo
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setAddSlackOpen(true)}>
+                Add Slack
+              </Button>
+            </div>
           )}
         </div>
       ) : (
@@ -529,7 +573,7 @@ export function FactoryProjectChannels({
                 ) : (
                   <>
                     <p className="text-muted-foreground mb-1 text-sm">
-                      Dropped noise: {events.data.dropped_count}
+                      Dropped noise: {droppedCount}
                     </p>
                     <div className="overflow-x-auto">
                       <table className="w-full min-w-[42rem] text-left text-sm">
@@ -551,7 +595,11 @@ export function FactoryProjectChannels({
                               </td>
                               <td className="py-1.5 pr-2 whitespace-nowrap">
                                 <span className="bg-muted text-muted-foreground mr-1.5 rounded px-1.5 py-0.5 text-xs">
-                                  {item.source === "gitlab" ? "GitLab" : item.source}
+                                  {item.source === "gitlab"
+                                    ? "GitLab"
+                                    : item.source === "slack"
+                                      ? "Slack"
+                                      : item.source}
                                 </span>
                                 {EVENT_LABEL[item.type] ?? item.type.replaceAll("_", " ")}
                               </td>
