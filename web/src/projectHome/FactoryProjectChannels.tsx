@@ -227,6 +227,14 @@ export function FactoryProjectChannels({
     enabled: active,
     refetchInterval: active ? 5_000 : false,
   });
+  // Slack channels are not part of GitLab links; fetch project-wide events when a
+  // GitLab repo is selected so Slack deliveries remain visible in the stream.
+  const projectEvents = useQuery({
+    queryKey: [...factoryKeys.channels(projectId), "all"],
+    queryFn: () => listChannelEvents(projectId, null, null),
+    enabled: active && channel !== null,
+    refetchInterval: active && channel !== null ? 5_000 : false,
+  });
 
   const editorSeeded = useRef(false);
   useEffect(() => {
@@ -329,7 +337,19 @@ export function FactoryProjectChannels({
     setAddChannelOpen(true);
   };
   const repoName = channel ? channelLabel(channel) : null;
-  const visibleEvents = (events.data?.items ?? []).filter((item) => inFilter(item, filter));
+  const channelItems = events.data?.items ?? [];
+  const slackItems = channel
+    ? (projectEvents.data?.items ?? []).filter((item) => item.source === "slack")
+    : [];
+  const seenExternalIds = new Set(channelItems.map((item) => item.external_id));
+  const mergedEvents = [
+    ...channelItems,
+    ...slackItems.filter((item) => !seenExternalIds.has(item.external_id)),
+  ].sort((a, b) => b.created_at - a.created_at);
+  const droppedCount =
+    (events.data?.dropped_count ?? 0) +
+    slackItems.filter((item) => item.decision === "dropped").length;
+  const visibleEvents = mergedEvents.filter((item) => inFilter(item, filter));
   const oauthMessage = new URLSearchParams(window.location.search).get("gitlab_oauth_message");
   const botNeedsRepair = channel?.service_account?.token_state === "needs_repair";
   const isSubgroupChannel = channel?.ingress === "subgroup";
@@ -553,7 +573,7 @@ export function FactoryProjectChannels({
                 ) : (
                   <>
                     <p className="text-muted-foreground mb-1 text-sm">
-                      Dropped noise: {events.data.dropped_count}
+                      Dropped noise: {droppedCount}
                     </p>
                     <div className="overflow-x-auto">
                       <table className="w-full min-w-[42rem] text-left text-sm">

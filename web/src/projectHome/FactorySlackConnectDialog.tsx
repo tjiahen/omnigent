@@ -104,6 +104,8 @@ export function FactorySlackConnectDialog({
             />
             <Input
               aria-label="Slack user token"
+              type="password"
+              autoComplete="off"
               placeholder="Your Slack user token (xoxp-…, checked once, never stored)"
               value={userToken}
               onChange={(e) => setUserToken(e.target.value)}

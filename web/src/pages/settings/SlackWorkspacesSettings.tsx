@@ -93,18 +93,24 @@ export function SlackWorkspacesSettings() {
       </p>
       <Input
         aria-label="Slack bot token"
+        type="password"
+        autoComplete="off"
         placeholder="Bot token (xoxb-…)"
         value={botToken}
         onChange={(e) => setBotToken(e.target.value)}
       />
       <Input
         aria-label="Slack signing secret"
+        type="password"
+        autoComplete="off"
         placeholder="Signing secret"
         value={signingSecret}
         onChange={(e) => setSigningSecret(e.target.value)}
       />
       <Input
         aria-label="Slack admin token"
+        type="password"
+        autoComplete="off"
         placeholder="Enterprise admin token for Channel Manager check (admin.roles:read)"
         value={adminToken}
         onChange={(e) => setAdminToken(e.target.value)}
