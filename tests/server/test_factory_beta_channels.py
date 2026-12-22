@@ -1060,7 +1060,7 @@ async def test_lead_only_host_affinity_defers_without_stalling_observe_or_spendi
             factory.project(project),
             lambda bid: gitlab_link._binding(factory.beta, project, bid),
             lead_deliver=lambda sid, text, stable_id: True,
-            host_is_local=lambda host_id: host_id == local_host,
+            lead_is_local=lambda host_id, runner_id: host_id == local_host,
         )
 
     # 1. Observe event completes immediately on a non-owner replica.
@@ -1148,3 +1148,147 @@ async def test_lead_only_host_affinity_defers_without_stalling_observe_or_spendi
     stream = (await client.get(base + "/events")).json()["items"]
     ev4 = next(item for item in stream if item["entity_key"].endswith(":4"))
     assert ev4["decision"] == "routed" and ev4["state"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_lead_runner_only_locality_and_due_events_skip_remote_deferred(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.beta import gitlab_link
+
+    clock = [1_800_000_000]
+    monkeypatch.setattr(channels, "now_seconds", lambda: clock[0])
+    delivered: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            delivered.append(stable_id) or ("lead-session", None)
+        ),
+    )
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    base = f"/v1/projects/{project}/factory/channels"
+    factory = app.state.factory
+    live_immediate = (
+        "version: 1\nautomations:\n  work-item-to-lead:\n    mode: live\n"
+        "    batch: immediate\n    do: lead\n"
+    )
+    assert (
+        await client.put(
+            base + "/intake", json={"yaml": live_immediate, "confirm_multi_live": True}
+        )
+    ).status_code == 200
+
+    # (a) Runner-only locality: host_id=None (or missing from host_registry)
+    #     with runner_id present in tunnel_registry delivers immediately.
+    local_hosts: set[str] = set()
+    local_runners = {"runner-1"}
+    lead_session = SimpleNamespace(id="lead-session", host_id=None, runner_id="runner-1")
+    monkeypatch.setattr(gitlab_forwarding, "project_router", lambda f, p: "lead")
+    monkeypatch.setattr(factory, "live_identity_session", lambda p, i: lead_session)
+
+    def lead_is_local(host_id: str | None, runner_id: str | None) -> bool:
+        return bool(host_id and host_id in local_hosts) or bool(
+            runner_id and runner_id in local_runners
+        )
+
+    await _deliver(client, project, binding, _issue(1))
+    assert (
+        gitlab_forwarding.drain_project(
+            factory,
+            factory.project(project),
+            lambda bid: gitlab_link._binding(factory.beta, project, bid),
+            lead_deliver=lambda sid, text, stable_id: True,
+            lead_is_local=lead_is_local,
+        )
+        == 1
+    )
+    assert len(delivered) == 1
+
+    # Also covers host_id set to an unregistered host while runner_id is local.
+    lead_session.host_id = "host-missing"
+    await _deliver(client, project, binding, _issue(2))
+    assert (
+        gitlab_forwarding.drain_project(
+            factory,
+            factory.project(project),
+            lambda bid: gitlab_link._binding(factory.beta, project, bid),
+            lead_deliver=lambda sid, text, stable_id: True,
+            lead_is_local=lead_is_local,
+        )
+        == 1
+    )
+    assert len(delivered) == 2
+
+    # (b) Head-of-line cap: 200 deferred live Lead events must not starve a
+    #     newer observe event behind them on a non-owner replica.
+    lead_session.host_id = "host-remote"
+    lead_session.runner_id = None
+    channels.ensure_index(factory.beta, project)
+    deferred_keys: list[str] = []
+    # Seed 200 rows instantaneously without tripping the per-pod burst limiter.
+    with monkeypatch.context() as seed_patch:
+        seed_patch.setattr(factory.beta, "_take_write", lambda *a, **k: None)
+        for index in range(channels.DUE_PAGE):
+            key = channels._hash(f"deferred-lead-{index}")
+            deferred_keys.append(key)
+            payload = {
+                "v": 1,
+                "state": "pending",
+                "mode": "live",
+                "gate_decision": "routed",
+                "decision": "routed",
+                "remote_wait_since": clock[0],
+                "next_retry_at": clock[0],
+                "created_at": clock[0] - 1000 + index,
+                "seq": index,
+                "attempts": 0,
+                "external_id": f"deferred-{index}",
+                "binding_id": binding["id"],
+                "source": "gitlab",
+                "type": "issue_opened",
+                "entity_key": f"gitlab:issue:deferred-{index}",
+            }
+            factory.beta.put_doc(project, channels.EVENT_KIND, key, payload)
+            assert channels._sync_event_index(factory.beta, project, key, payload)
+
+    # Without skip_remote_deferred, the 200 deferred rows fill the entire DUE_PAGE.
+    assert len(channels.due_events(factory.beta, project)) == channels.DUE_PAGE
+
+    observe_yaml = (
+        "version: 1\nautomations:\n  work-item-to-lead:\n    mode: observe\n"
+        "    batch: immediate\n    do: lead\n"
+    )
+    assert (await client.put(base + "/intake", json={"yaml": observe_yaml})).status_code == 200
+    await _deliver(client, project, binding, _issue(201))
+
+    skipped = channels.due_events(factory.beta, project, skip_remote_deferred=True)
+    assert len(skipped) == 1
+    assert skipped[0]["entity_key"].endswith(":201")
+
+    processed = gitlab_forwarding.drain_project(
+        factory,
+        factory.project(project),
+        lambda bid: gitlab_link._binding(factory.beta, project, bid),
+        lead_deliver=lambda sid, text, stable_id: True,
+        lead_is_local=lead_is_local,
+    )
+    assert processed == 1
+    assert len(delivered) == 2
+
+    stream = (await client.get(base + "/events")).json()["items"]
+    obs = next(item for item in stream if item["entity_key"].endswith(":201"))
+    assert obs["state"] == "done" and obs["decision"] == "would_route"
+
+    # All 200 deferred live Lead rows remain pending with attempts=0 and stay indexed.
+    remaining = channels.due_events(factory.beta, project)
+    assert len(remaining) == channels.DUE_PAGE
+    remaining_by_key = {item["key"]: item for item in remaining}
+    assert set(deferred_keys) == set(remaining_by_key)
+    for key in deferred_keys:
+        assert remaining_by_key[key]["state"] == "pending"
+        assert remaining_by_key[key]["attempts"] == 0

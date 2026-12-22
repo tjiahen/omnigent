@@ -76,9 +76,27 @@ _logger = logging.getLogger(__name__)
 # Tests turn this off and drain explicitly with an injected clock.
 WORKER_AUTOSTART = True
 WORKER_TICK_SECONDS = 2.0
+WORKER_BACKOFF_MAX_SECONDS = 30.0
+_WORKER_BACKOFF_FACTORS = (1.0, 2.0, 4.0, 7.5, 15.0)
 WORKER_RESCAN_SECONDS = 30.0
 WORKER_MAX_PROJECTS = 4
 _worker_task: asyncio.Task[None] | None = None
+# Per-project idle polling state: project_id -> (idle_streak, next_poll_at).
+_project_backoff: dict[str, tuple[int, float]] = {}
+_project_wake_seq: dict[str, int] = {}
+
+
+def _backoff_interval(idle_streak: int) -> float:
+    """Return the idle poll interval after *idle_streak* empty drains."""
+    factor = _WORKER_BACKOFF_FACTORS[min(max(idle_streak, 0), len(_WORKER_BACKOFF_FACTORS) - 1)]
+    return min(WORKER_TICK_SECONDS * factor, max(WORKER_BACKOFF_MAX_SECONDS, WORKER_TICK_SECONDS))
+
+
+def wake_project(project_id: str) -> None:
+    """Clear idle polling backoff so *project_id* drains on the next worker tick."""
+    _project_backoff.pop(project_id, None)
+    _project_wake_seq[project_id] = _project_wake_seq.get(project_id, 0) + 1
+
 
 BINDING_KIND, CLAIM_KIND = "gitlab_binding", "gitlab_project"
 SUBGROUP_KIND = "gitlab_subgroup"
@@ -770,10 +788,22 @@ def ensure_worker(
         return lead_deliver
 
     host_registry = getattr(app.state, "host_registry", None)
-    host_is_local = (
+    tunnel_registry = getattr(app.state, "tunnel_registry", None)
+
+    def _check_lead_local(host_id: str | None, runner_id: str | None) -> bool:
+        return (
+            host_registry is not None and bool(host_id) and host_registry.get(host_id) is not None
+        ) or (
+            tunnel_registry is not None
+            and bool(runner_id)
+            and bool(tunnel_registry.get(runner_id))
+        )
+
+    lead_is_local = (
         None
-        if host_registry is None or getattr(app.state, "host_sharded", False)
-        else (lambda host_id: host_registry.get(host_id) is not None)
+        if getattr(app.state, "host_sharded", False)
+        or (host_registry is None and tunnel_registry is None)
+        else _check_lead_local
     )
 
     async def run() -> None:
@@ -781,26 +811,41 @@ def ensure_worker(
 
         async def drain_one(project_id: str) -> None:
             async with semaphore:
+                prev = _project_backoff.get(project_id)
+                if prev is not None and time.monotonic() < prev[1]:
+                    return
+                wake_before = _project_wake_seq.get(project_id, 0)
 
-                def work() -> None:
+                def work() -> int:
                     project = factory.project(project_id)
                     if project is None or not factory.project_active(project):
                         _logger.info(
                             "Channels drain skipped inactive/deleted project %s", project_id
                         )
-                        return
-                    drain_project(
-                        factory,
-                        project,
-                        lambda binding_id: _binding(factory.beta, project_id, binding_id),
-                        lead_deliver=make_lead_deliver(project_id, project.user_id),
-                        host_is_local=host_is_local,
+                        return 0
+                    return int(
+                        drain_project(
+                            factory,
+                            project,
+                            lambda binding_id: _binding(factory.beta, project_id, binding_id),
+                            lead_deliver=make_lead_deliver(project_id, project.user_id),
+                            lead_is_local=lead_is_local,
+                        )
                     )
 
                 try:
-                    await asyncio.to_thread(work)
+                    processed = await asyncio.to_thread(work)
                 except Exception:
                     _logger.warning("Channels worker drain failed", exc_info=True)
+                    return
+                if processed > 0 or _project_wake_seq.get(project_id, 0) != wake_before:
+                    _project_backoff.pop(project_id, None)
+                else:
+                    streak = (prev[0] + 1) if prev is not None else 1
+                    _project_backoff[project_id] = (
+                        streak,
+                        time.monotonic() + _backoff_interval(streak),
+                    )
 
         last_scan = time.monotonic()
         while _channel_intake_enabled(app, enabled) and _worker_gate_open(factory, enabled):
@@ -3636,6 +3681,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 or hashlib.sha256(body).hexdigest()
             )
             result = handle_delivery(factory, project, binding_id, payload, delivery_id)
+            wake_project(project_id)
             _update(
                 store,
                 project_id,
@@ -3758,6 +3804,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 or hashlib.sha256(body).hexdigest()
             )
             result = handle_delivery(factory, project, binding_id, payload, delivery_id)
+            wake_project(project.id)
             current = _binding(store, project.id, binding_id)
             _update(
                 store,

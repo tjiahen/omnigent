@@ -1487,7 +1487,21 @@ def escalated_since_success(store: Any, project_id: str, rule_name: str, entity_
     return bool(entry.get("escalated"))
 
 
-def due_events(store: Any, project_id: str) -> list[dict[str, Any]]:
+def event_waiting_for_remote_host(payload: dict[str, Any], now: int) -> bool:
+    """True while a deferred live Lead event still waits for its owner replica."""
+    wait_since = payload.get("remote_wait_since")
+    return (
+        payload.get("state") == "pending"
+        and payload.get("mode") == "live"
+        and payload.get("gate_decision") == "routed"
+        and wait_since is not None
+        and (now - int(wait_since)) < REMOTE_HOST_FALLBACK_SECONDS
+    )
+
+
+def due_events(
+    store: Any, project_id: str, *, skip_remote_deferred: bool = False
+) -> list[dict[str, Any]]:
     """Due pending/retrying/stale events, oldest first, via the queue index.
 
     Index entries are time-prefixed, so due work is a key-range read that
@@ -1519,6 +1533,8 @@ def due_events(store: Any, project_id: str) -> list[dict[str, Any]]:
         if not is_due:
             _index_delete(store, project_id, entry["index_key"])
             _sync_event_index(store, project_id, key, payload)
+            continue
+        if skip_remote_deferred and event_waiting_for_remote_host(payload, now):
             continue
         due.append({**payload, "key": key})
     due.sort(key=lambda item: (item.get("created_at") or 0, item.get("seq") or 0))
