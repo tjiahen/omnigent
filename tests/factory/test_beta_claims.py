@@ -108,6 +108,47 @@ def test_a_binding_and_its_claim_are_written_moved_and_deleted_together(
     assert _unlink(store, project, binding) is None
 
 
+def test_release_claim_keeps_holder_and_never_releases_anothers_claim(
+    db_uri: str, store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    """Unlink-style release: holder survives disabled, claim is freed once."""
+    binding_kind, claim_kind = "gitlab_binding", "gitlab_project"
+    target = "a" * 32
+    binding, other = uuid.uuid4().hex, uuid.uuid4().hex
+    payload = {"v": 1, "claim_key": target}
+    store.put_with_claim(project, binding_kind, binding, payload, claim_kind=claim_kind)
+    updated = store.release_claim_and_update_metadata(
+        project, binding_kind, binding, {"state": "disabled"}, claim_kind=claim_kind
+    )
+    assert updated == {**payload, "state": "disabled"}
+    assert store.list_docs(WORKSPACE_SCOPE, claim_kind).items == []
+    assert store.get_doc(project, binding_kind, binding).payload["state"] == "disabled"
+    assert _counted(db_uri, WORKSPACE_SCOPE, claim_kind) == 0
+    assert _counted(db_uri, project, binding_kind) == 1
+    # Idempotent, and another holder may now claim the same target.
+    assert store.release_claim_and_update_metadata(
+        project, binding_kind, binding, {"state": "disabled"}, claim_kind=claim_kind
+    )
+    store.put_with_claim(project, binding_kind, other, payload, claim_kind=claim_kind)
+    # The old holder releasing again must not delete the new claim.
+    assert store.release_claim_and_update_metadata(
+        project, binding_kind, binding, {"state": "disabled"}, claim_kind=claim_kind
+    )
+    claim = store.get_doc(WORKSPACE_SCOPE, claim_kind, target)
+    assert claim is not None and claim.payload["holder_key"] == other
+    # Missing holder is None; the claim key itself cannot be rewritten.
+    assert (
+        store.release_claim_and_update_metadata(
+            project, binding_kind, uuid.uuid4().hex, {"state": "disabled"}, claim_kind=claim_kind
+        )
+        is None
+    )
+    with pytest.raises(beta_store.BetaStoreError):
+        store.release_claim_and_update_metadata(
+            project, binding_kind, binding, {"claim_key": "b" * 32}, claim_kind=claim_kind
+        )
+
+
 def test_a_moved_binding_locks_both_claims_before_any_counter(
     store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -150,10 +191,10 @@ def test_hooked_pods_walk_claims_once_per_cycle(
         clock.now += BETA_RETENTION_INTERVAL_SECONDS - 1
         tick("second")
         tick("first")
-        assert walk.call_count == 1
+        assert walk.call_count == 2
         clock.now += 1
         tick("second")
-        assert walk.call_count == 2
+        assert walk.call_count == 4
 
 
 @pytest.mark.parametrize("failure", ["refusal", "cipher", "storage"])

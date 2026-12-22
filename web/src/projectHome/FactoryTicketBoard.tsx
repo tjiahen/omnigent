@@ -36,6 +36,7 @@ import {
   ChevronsRightLeftIcon,
   HouseIcon,
   PanelsTopLeftIcon,
+  RadioIcon,
   ScrollTextIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -107,13 +108,16 @@ import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
+import { FactoryProjectChannels } from "./FactoryProjectChannels";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
   FactorySetupProject,
   FactorySetupProjectSender,
+  LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
+  useSetupCommandQueued,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
@@ -155,6 +159,7 @@ import {
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
+  liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
   withLegacyFilesTool,
@@ -168,6 +173,7 @@ import {
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
 import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
+import { usePreviousPanelSession } from "./usePreviousPanelSession";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -285,6 +291,7 @@ function FactoryProjectHome({
   }, [eligibilityViewerId, viewerId, refetchSettings]);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const replaceSearchParams = useReplaceSearchParams();
   // @deprecated Old Summary links open the Board without their Summary-only parameters.
   // Remove this redirect in 0.29.0.
@@ -313,6 +320,9 @@ function FactoryProjectHome({
         isProjectSessionPanelOpen(searchParams, requestedSessionId),
     ) ?? null;
   const sessionPanelId = sessionPanelIdentity?.active_session_id ?? null;
+  // The team chat the panel moved here from, while the roster still has it.
+  const previousPanelSessionId = usePreviousPanelSession(sessionPanelId);
+  const previousPanelIdentity = liveRoleForSession(identities.data?.data, previousPanelSessionId);
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const sessionPanelRef = useRef<HTMLElement>(null);
@@ -321,6 +331,8 @@ function FactoryProjectHome({
   const previousSessionPanel = useRef<string | null>(null);
   const previousSessionWasLead = useRef(true);
   const teamOpenedSession = useRef<string | null>(null);
+  // Config's Back to a chat moves focus into the chat panel it reopens.
+  const chatReturnTakesFocus = useRef(false);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -418,7 +430,18 @@ function FactoryProjectHome({
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "rules" &&
     !composerOpen;
-  const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
+  const channelsOpen =
+    sessionPanelId === null &&
+    settings.data?.beta_available === true &&
+    searchParams.get("tab") === "channels" &&
+    !composerOpen;
+  const selectedView = homeOpen
+    ? "home"
+    : rulesOpen
+      ? "rules"
+      : channelsOpen
+        ? "channels"
+        : "board";
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
@@ -472,7 +495,7 @@ function FactoryProjectHome({
   const mainAreaVisible =
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
-  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen || channelsOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -494,7 +517,7 @@ function FactoryProjectHome({
     const sessionPanelTakesFocus =
       sessionPanelId !== null &&
       previousSessionPanel.current === null &&
-      (phone || teamOpenedSession.current === sessionPanelId);
+      (phone || teamOpenedSession.current === sessionPanelId || chatReturnTakesFocus.current);
     if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
     const previousSessionId = previousSessionPanel.current;
     if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
@@ -546,7 +569,11 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
-  function viewHref(view: "home" | "board" | "rules") {
+  // Back's focus is for the entry it lands on, with or without a panel; runs after the above.
+  useLayoutEffect(() => {
+    chatReturnTakesFocus.current = false;
+  }, [location.key]);
+  function viewHref(view: "home" | "board" | "rules" | "channels") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else {
@@ -731,6 +758,10 @@ function FactoryProjectHome({
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
   );
+  // Only while the sender below is mounted, so a send or a failure always ends it.
+  const setupQueued =
+    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+    setupEligible;
 
   if (settings.isPending) {
     return (
@@ -894,6 +925,7 @@ function FactoryProjectHome({
                         ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
                         ["rules", "Config", ScrollTextIcon],
+                        ["channels", "Channels", RadioIcon],
                       ] as const
                     ).map(([view, label, Icon]) => (
                       <Link
@@ -927,6 +959,16 @@ function FactoryProjectHome({
                 ) : null
               }
               rulesOpen={rulesOpen}
+              channelsOpen={channelsOpen}
+              channelsView={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectChannels
+                    projectId={projectId}
+                    active={channelsOpen && mainAreaVisible}
+                    canManage={owner}
+                  />
+                ) : null
+              }
               rulesView={
                 settings.data.beta_available === true ? (
                   <FactoryProjectRules
@@ -941,6 +983,9 @@ function FactoryProjectHome({
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                    onBackToChat={() => {
+                      chatReturnTakesFocus.current = true;
+                    }}
                   />
                 ) : null
               }
@@ -977,6 +1022,19 @@ function FactoryProjectHome({
               setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
                 <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
+            }
+            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
+            back={
+              previousPanelIdentity
+                ? {
+                    label: `Back to ${previousPanelIdentity.name}`,
+                    onBack: () => {
+                      // The panel stays, so focus does too once this button goes.
+                      sessionPanelRef.current?.focus();
+                      void navigate(-1);
+                    },
+                  }
+                : undefined
             }
             onClose={closeSessionPanel}
           />
@@ -1152,6 +1210,8 @@ export function FactoryTicketBoard({
   homeView = null,
   rulesOpen,
   rulesView,
+  channelsOpen = false,
+  channelsView = null,
   projectId,
   projectName,
   stages,
@@ -1190,6 +1250,8 @@ export function FactoryTicketBoard({
   homeView?: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
+  channelsOpen?: boolean;
+  channelsView?: ReactNode;
   searchQuery: string;
   selectedTicketId: string | null;
   scrollPaused: boolean;
@@ -1534,7 +1596,7 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
-  const tabOpen = homeOpen || rulesOpen;
+  const tabOpen = homeOpen || rulesOpen || channelsOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
@@ -1663,6 +1725,12 @@ export function FactoryTicketBoard({
       </div>
       <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {rulesView}
+      </div>
+      <div
+        hidden={!channelsOpen}
+        className={channelsOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+      >
+        {channelsView}
       </div>
     </div>
   );

@@ -202,6 +202,21 @@ class BetaUnreadableCounterError(BetaStoreError):
 
 
 @dataclass(frozen=True)
+class DeletedSecretDoc:
+    """A secret-referencing doc a project delete or TTL purge removed.
+
+    Handed to the store's ``on_secret_docs_deleted`` hook after the delete
+    commits, so the credential rows its payload references go too.
+    """
+
+    workspace_id: int
+    project_id: str
+    kind: str
+    key: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class PurgeBatch:
     """Rows deleted and candidates scanned by one bounded retention page."""
 
@@ -699,6 +714,8 @@ _DOC_COLUMNS = (
     SqlBetaFactoryDoc.updated_at,
     SqlBetaFactoryDoc.expires_day,
 )
+#: Kind codes whose payloads reference credential-store rows.
+_SECRET_REF_KIND_CODES = frozenset(kind.code for kind in DOC_KINDS.values() if kind.secret_refs)
 _RAW_QUEUE_PAYLOAD = type_coerce(SqlBetaFactoryQueue.payload, LargeBinary)
 _EVENT_COLUMNS = (
     SqlBetaFactoryEvent.day,
@@ -723,6 +740,9 @@ class SqlAlchemyBetaFactoryStore:
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     :param gate: Whether beta work may run now for a project id or reserved scope id.
     :param clock: Seconds since the epoch.
+    :param on_secret_docs_deleted: Called after a project delete or TTL purge
+        commits, with the deleted docs whose kinds hold credential-store
+        references, so those rows are purged with their docs.
     """
 
     def __init__(
@@ -731,7 +751,11 @@ class SqlAlchemyBetaFactoryStore:
         *,
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
+        on_secret_docs_deleted: (
+            Callable[[SqlAlchemyBetaFactoryStore, list[DeletedSecretDoc]], None] | None
+        ) = None,
     ) -> None:
+        self.storage_location = storage_location
         self._engine = get_or_create_engine(storage_location)
         prefix = "omnigent.factory.beta.store"
         # Each read returns its connection at once, so a shared read scope can't hold the pool.
@@ -743,6 +767,7 @@ class SqlAlchemyBetaFactoryStore:
         )
         self._gate = gate
         self._clock = clock
+        self._on_secret_docs_deleted = on_secret_docs_deleted
         self._limits = _PodLimits(clock)
         self.project_sweep_cursor: list[Any] | None = None
 
@@ -1512,6 +1537,55 @@ class SqlAlchemyBetaFactoryStore:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
 
+    def release_claim_and_update_metadata(
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        metadata: dict[str, Any],
+        *,
+        claim_kind: str,
+    ) -> dict[str, Any] | None:
+        """Update a holder and release its claim in one transaction, keeping it.
+
+        The holder document (and anything keyed by it, such as streams and
+        audit) survives; only the workspace-wide claim it names is deleted,
+        and only while that claim still names this document, so a claim
+        another holder has since taken is never released. Repeating the
+        call is a no-op for the claim. The payload keeps naming the
+        released claim, so writing the holder again with
+        :meth:`put_with_claim` reclaims it or conflicts with its new holder.
+
+        :returns: The updated payload, or ``None`` when there was no such
+            document or the gate is closed.
+        """
+        project = _project(project_id)
+        pair = _pair(kind, project, claim_kind)
+        if pair.key_field in metadata or "v" in metadata:
+            raise BetaStoreError("Claim metadata cannot change its key or version")
+        raw_key = _key(pair.holder, key)
+        if not self._gate(project):
+            return None
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, kind, pair.holder)
+        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
+
+        def write(session: Session) -> dict[str, Any] | None:
+            current = _locked_payload(session, pk)
+            if current is None or current.get("v") != 1:
+                return None
+            self._release(
+                session, workspace, (project, key), pair, current.get(pair.key_field), now
+            )
+            changed = {**current, **metadata}
+            _require_version(changed)
+            session.execute(
+                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
+            )
+            return changed
+
+        return self._write("release_claim_and_update_metadata", write)
+
     def delete_with_claim(
         self,
         project_id: str,
@@ -2042,6 +2116,48 @@ class SqlAlchemyBetaFactoryStore:
         next_cursor = f"{page[-1].day}:{page[-1].id}" if len(rows) > limit else None
         return Page(events, next_cursor, unreadable=len(page) - len(events))
 
+    def _notify_secret_docs_deleted(
+        self, raw_docs: list[tuple[int, str, int, bytes, bytes]]
+    ) -> None:
+        """Report committed deletions of secret-referencing docs to the hook.
+
+        Best effort: the docs are already gone, so a payload that can't be
+        opened or a failing hook only leaves encrypted orphan rows.
+        """
+        if self._on_secret_docs_deleted is None or not raw_docs:
+            return
+        by_workspace: dict[int, list[tuple[int, str, int, bytes, bytes]]] = {}
+        for raw in raw_docs:
+            by_workspace.setdefault(raw[0], []).append(raw)
+        deleted: list[DeletedSecretDoc] = []
+        for workspace, raws in by_workspace.items():
+            try:
+                payloads = _open_page(workspace, [raw[4] for raw in raws])
+            except EnvelopeCipherUnavailableError:
+                _logger.warning(
+                    "Deleted %d secret docs in workspace %d without purging their "
+                    "credential rows: envelope cipher unavailable",
+                    len(raws),
+                    workspace,
+                )
+                continue
+            for raw, payload in zip(raws, payloads, strict=True):
+                if payload is not None:
+                    deleted.append(
+                        DeletedSecretDoc(
+                            workspace_id=raw[0],
+                            project_id=raw[1],
+                            kind=_limit_name(raw[2]),
+                            key=raw[3].decode("utf-8", "replace"),
+                            payload=payload,
+                        )
+                    )
+        if deleted:
+            try:
+                self._on_secret_docs_deleted(self, deleted)
+            except Exception:
+                _logger.warning("Secret-doc deletion hook failed", exc_info=True)
+
     # ── Project delete ──────────────────────────────────────────────────────
 
     def delete_project(self, project_id: str) -> int:
@@ -2087,21 +2203,48 @@ class SqlAlchemyBetaFactoryStore:
                 .limit(DELETE_BATCH)
             )
 
+            secret_docs: list[tuple[int, str, int, bytes, bytes]] = []
+
             def write(
                 session: Session,
                 model: Any = model,
                 key: Any = key,
                 scope: Any = scope,
                 batch: Any = batch,
+                secret_docs: list[tuple[int, str, int, bytes, bytes]] = secret_docs,
             ) -> int:
+                secret_docs.clear()
                 keys = [tuple(row) for row in session.execute(batch)]
                 if not keys:
                     return 0
+                if model is SqlBetaFactoryDoc and self._on_secret_docs_deleted is not None:
+                    secret_keys = [k for k in keys if k[0] in _SECRET_REF_KIND_CODES]
+                    if secret_keys:
+                        # Lock the rows so their refs can't change under the delete.
+                        rows = session.execute(
+                            select(
+                                SqlBetaFactoryDoc.kind,
+                                SqlBetaFactoryDoc.doc_key,
+                                _RAW_DOC_PAYLOAD,
+                            )
+                            .with_hint(
+                                SqlBetaFactoryDoc,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(*scope, tuple_(*key).in_(secret_keys))
+                            .limit(len(secret_keys))
+                            .with_for_update()
+                        )
+                        secret_docs.extend(
+                            (workspace, project, row[0], row[1], row[2]) for row in rows
+                        )
                 result = session.execute(delete(model).where(*scope, tuple_(*key).in_(keys)))
                 return int(getattr(result, "rowcount", 0))
 
             deleted = self._write("delete_project_rows", write)
             if deleted:
+                self._notify_secret_docs_deleted(secret_docs)
                 return deleted
         return 0
 
@@ -2371,8 +2514,28 @@ class SqlAlchemyBetaFactoryStore:
         if state.after is not None:
             batch = batch.where(keyset_after(self._engine.dialect.name, expiry_key, state.after))
 
+        secret_docs: list[tuple[int, str, int, bytes, bytes]] = []
+
         def write(session: Session) -> tuple[PurgeBatch, tuple[Any, ...] | None]:
+            secret_docs.clear()
             candidates = [tuple(row) for row in session.execute(batch)]
+            # Payloads of secret-referencing candidates, read under the
+            # batch's row locks; only actually deleted ones are reported.
+            secret_payloads: dict[tuple[Any, ...], bytes] = {}
+            if self._on_secret_docs_deleted is not None:
+                secret_keys = [
+                    (workspace, project, kind, doc_key)
+                    for _, workspace, project, kind, doc_key in candidates
+                    if kind in _SECRET_REF_KIND_CODES
+                ]
+                if secret_keys:
+                    rows = session.execute(
+                        select(*key, _RAW_DOC_PAYLOAD)
+                        .with_hint(docs, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(tuple_(*key).in_(secret_keys))
+                        .limit(len(secret_keys))
+                    )
+                    secret_payloads = {tuple(row[:4]): row[4] for row in rows}
             per_project: defaultdict[tuple[int, str], list[tuple[Any, ...]]] = defaultdict(list)
             for _, workspace, project, kind, doc_key in candidates:
                 if (workspace, project) not in state.excluded:
@@ -2478,11 +2641,17 @@ class SqlAlchemyBetaFactoryStore:
                     state.excluded.add((workspace, project))
                 else:
                     deleted += len(counted) + len(counters)
+                    secret_docs.extend(
+                        (row[0], row[1], row[2], row[3], secret_payloads[row])
+                        for row in counted
+                        if row in secret_payloads
+                    )
             after = candidates[-1] if len(candidates) == DELETE_BATCH else None
             cursor = [*after[:4], after[4].hex()] if after is not None else None
             return PurgeBatch(deleted, len(candidates), cursor), after
 
         result, state.after = self._write("purge_documents", write)
+        self._notify_secret_docs_deleted(secret_docs)
         return result
 
     def _purge_events(self, stream: int | None, ttl_days: int) -> int:

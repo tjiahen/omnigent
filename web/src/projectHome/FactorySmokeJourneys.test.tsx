@@ -844,11 +844,11 @@ it.each([
       expect(connectionReads()).toHaveLength(2);
     }
     if (mode === "shared-capabilities-off-no-slack") {
-      expect(screen.getByRole("button", { name: "View" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "View Slack channels" })).toBeDisabled();
       expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
       return;
     }
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    fireEvent.click(screen.getByRole("button", { name: "View Slack channels" }));
     const details = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
     if (mode === "shared-details-unavailable") {
       expect(await within(details).findByRole("alert")).toHaveTextContent("Project not found");
@@ -2394,7 +2394,11 @@ it("combines and clears board filters beside the header's grouping control", asy
   mountBoard();
   const controls = within(await screen.findByRole("region", { name: "Board controls" }));
   const views = within(controls.getByRole("navigation", { name: "Project views" }));
-  expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual(["Board", "Config"]);
+  expect(views.getAllByRole("link").map((link) => link.textContent)).toEqual([
+    "Board",
+    "Config",
+    "Channels",
+  ]);
   // One Filter menu beside Group holds the filters; no selection shows every ticket.
   const funnel = controls.getByRole("button", { name: "Filter tickets" });
   expect(funnel.nextElementSibling).toBe(

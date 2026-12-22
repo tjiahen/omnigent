@@ -146,3 +146,191 @@ To verify manually:
    `glab mr create` and `git push -o merge_request.create`. Confirm they appear
    automatically as created associations, survive refresh, and stay removed
    after unlinking. A manual hook invocation does not cover native launch.
+
+## Factory channel OAuth (service owner setup)
+
+Factory GitLab subgroups connect best with one deployment-level OAuth
+application, so an admin can connect a subgroup and factory users can
+link their GitLab identity without a maintainer token:
+
+1. Set the Factory address GitLab calls back. When `OMNIGENT_DOMAIN` is
+   set (same as OIDC and GitHub App), Omnigent derives
+   `https://<OMNIGENT_DOMAIN>` automatically; set
+   `OMNIGENT_FACTORY_BASE_URL` when overriding for local HTTP, custom
+   ports, or subpaths. Webhook receivers and the OAuth redirect derive
+   from it; setup never guesses it from a browser request:
+
+   ```sh
+   OMNIGENT_DOMAIN=factory.example.com
+   # Or explicit override (wins over OMNIGENT_DOMAIN):
+   # OMNIGENT_FACTORY_BASE_URL=https://factory.example.com
+   ```
+
+   Required for GitLab channel setup (fail closed when both are unset or
+   invalid). With GitLab.com it must be public HTTPS — GitLab.com cannot
+   deliver to a private/local Factory address. Self-managed GitLab on
+   the same network may use a private address. IP whitelisting is
+   hosting/network configuration, not application code; signed webhooks
+   still verify.
+2. In GitLab, register an application (Admin or group **Settings →
+   Applications**) with scope `api` and redirect URI
+   `https://factory.example.com/v1/gitlab/oauth/callback`
+   (`<https://<OMNIGENT_DOMAIN> or OMNIGENT_FACTORY_BASE_URL>/v1/gitlab/oauth/callback`).
+3. Set on the Omnigent server (secret store, never the UI):
+
+   ```sh
+   OMNIGENT_GITLAB_INSTANCE=https://gitlab.example.com
+   OMNIGENT_GITLAB_OAUTH_CLIENT_ID=...
+   OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET=...
+   ```
+
+4. Restart the server. In **Settings → Admin → Channels**, the subgroup
+   Owner consents in GitLab; Omnigent mints the subgroup `factory-bot`
+   token and signed group webhook, and the Owner OAuth token is
+   discarded. Factory users then **Add repo → Connect GitLab** for a
+   short-lived identity proof. A single repo outside a connected
+   subgroup uses a one-time maintainer token instead; there is no
+   per-project OAuth application or callback.
+
+All three variables are required: the instance pins the app so the
+client secret is only ever sent to that GitLab; without it the env
+app is ignored (fail closed). For a subgroup, a group-owned app pasted
+by the admin wins, then the env app, then token paste. Without either
+app the server logs one startup warning; paste setup keeps working. Stored GitLab secrets (bot tokens, signing
+secrets, group app secrets, identity proofs) live encrypted in the
+connections table (`provider=factory_gitlab`, `secret_enc` via the credential
+cipher); channel documents carry only a reference. Configure
+`OMNIGENT_CREDENTIAL_CIPHER` (`kms` or `vault`) and its key — without a
+cipher, storing a secret is refused (fail closed, nothing plaintext).
+Legacy plaintext documents migrate into the credential store on first
+read. Channel health and Repair in the Channels
+tab check the bot token, webhook triggers/signing and recent
+deliveries, and recreate or fix the webhook idempotently; a dead repo bot
+token needs a one-time maintainer token or paste, since minting one
+needs Maintainer access.
+
+## Factory channels operator runbook
+
+**Stop the worker.** Set
+`OMNIGENT_FEATURES=factory,-factory_channel_intake` on the server to
+stop channel draining. `factory_channel_intake` follows `factory` by
+default and is read at worker start and every tick. Webhook intake
+still verifies and queues durably, so deliveries are not lost; they
+drain when the flag is re-enabled. Use this first if a rule is
+misbehaving fleet-wide.
+
+**Roll back a rule.** Intake saves keep the previous YAML. The Channels
+tab rollback (or `POST /v1/projects/{id}/factory/channels/intake/rollback`)
+restores it as a new version, through the same small-batch guard and
+audit as a save. To stop acting immediately without a rollback, flip
+the rule to `mode: observe`: queued live work rechecks the current
+config before acting and drops as `suppressed_by_mode`. Observe
+evidence is bound to the exact rule (event, name, `when`, `do`, batch),
+so editing a rule resets its proof and it must be observed again before
+going live.
+
+**`outcome_unknown`.** A row or batch stamped `action_failed` /
+`outcome_unknown` means the worker may have acted (Lead wake or ticket)
+before dying, so it is never retried automatically: re-acting could
+double-wake the Lead. Check the Lead session / mapped ticket for the
+entity, then let the next real GitLab event drive fresh work. Known
+not-acted failures retry with backoff instead and do not need this.
+
+**Daily wake budget.** `budget: {wakes_per_day: N}` in intake YAML caps
+Lead wakes per project per UTC day. The reservation is atomic and
+fail-closed: a crash after reserving loses that wake rather than
+overrunning, and known-not-acted retries refund. When spent, events
+drop as `budget_exceeded` with a needs-you escalation in the stream;
+raising the cap takes effect on the next event, no restart.
+
+**Eviction at cap.** Channel documents stop at 40k of the project's
+50k document cap, reserving board headroom. When a cap refuses a new
+event, the oldest terminal rows (observed/dropped/coalesced, same
+binding first) are evicted and audited as `channel_evicted`; pending,
+batched, routed and escalated rows never evict, and business claims
+survive so dedupe holds. A project evicting steadily is receiving more
+than its 30-day dedupe/observe window holds: check for a noisy webhook
+before raising caps.
+
+## Factory subgroup onboarding (A + C)
+
+Admin setup and factory selection are separate:
+
+1. Register a GitLab OAuth application (group-owned, or the env app
+   above) with redirect URI `<OMNIGENT_FACTORY_BASE_URL>/v1/gitlab/oauth/callback`.
+   Select scopes `api`, `read_api` and `read_user`: admin subgroup
+   consent uses `api`; factory-user identity linking uses only
+   `read_api read_user`. The env app applies only to its pinned
+   instance; other instances need a group-owned app.
+2. Omnigent admin opens **Settings → Admin → Channels**, enters the
+   subgroup, and clicks **Setup GitLab app** (paste a
+   group-owned app client id/secret, or use the env app). Owner consent
+   auto-creates the one subgroup bot (group access token, Developer)
+   and the signed group webhook; the owner OAuth token is discarded.
+   **Paste token instead** (service-account token + optional signing
+   secret) remains the fallback. The admin sets the minimum access to select a repo:
+   Developer, Maintainer (default), or Owner.
+3. Factory owner opens **Channels → Add repo → Connect GitLab**.
+   The resulting short-lived identity proof (encrypted, bound to that
+   user + subgroup, no refresh token stored) lists eligible repos via
+   Bearer auth automatically — no maintainer token. Paste maintainer
+   token remains the fallback. Channels start in observe mode.
+4. Single-repo fallback (A) still works for repos outside a connected
+   subgroup. One repo has one active ingress: selecting a repo through
+   a subgroup (C) disables its per-repo webhook first, and deliveries
+   to the wrong ingress are ignored.
+
+Non-admins cannot connect subgroups; Channels shows a copyable admin
+request. Expired subgroup tokens and missing group webhooks show
+`needs_repair` and block selection until an admin reconnects
+(**Reconnect** on the subgroup card; a still-valid bot is reused). Use
+**Recheck access** in the picker after access changes: repos below
+the subgroup floor are disabled and their deliveries ignored.
+
+**Tracer MVP.** The supported path is subgroup OAuth → Connect GitLab → select eligible
+repo → observe stream → flip `pipeline_failed` live → Lead envelope.
+Channels UI keeps only Stream and Intake rules; health/repair, mapper
+preset, rollback and outbox are deferred (APIs remain, UI returns on
+evidence). Safety gates stay: signed webhook, access floor, observe
+default, one ingress, budget, confidential blanking.
+
+## Permanent surfaces (channel intake)
+
+These names are stored outside Omnigent or in user config, so changing
+them later needs an alias or migration, not a rename:
+
+- Webhook receivers: `/v1/projects/{id}/gitlab/webhooks/{binding}` and
+  `/v1/gitlab/subgroups/{id}/webhooks` (saved in GitLab). Source-explicit
+  `gitlab` paths stay; a generic channel path, if added, aliases these.
+- OAuth redirect: `/v1/gitlab/oauth/callback` (registered in GitLab
+  group/env apps; admin subgroup and identity flows only).
+- Intake YAML `version: 1`, `intake.gitlab.<event>` with
+  `name/mode/when/do/batch/max_attempts`, plus `budget.wakes_per_day`.
+  `do:` is the instruction to Lead; a v2 schema migrates, never
+  reinterprets v1. CEL variables are Factory names only.
+- Stored codes: doc kinds 122, 124, 126-129, 134, 136-137 and
+  audit streams 105-106. Codes 123, 125, 130-132, 135 are retired
+  prototype codes and are never reused. Secret values live in the
+  connections table under `provider=factory_gitlab`; documents carry
+  references only.
+- Env: `OMNIGENT_DOMAIN` / `OMNIGENT_FACTORY_BASE_URL` (GitLab callback
+  address; derives `https://<OMNIGENT_DOMAIN>` by default, with
+  `OMNIGENT_FACTORY_BASE_URL` overriding it; webhook + OAuth redirect
+  derive from it, never the browser request),
+  `OMNIGENT_GITLAB_INSTANCE`,
+  `OMNIGENT_GITLAB_OAUTH_CLIENT_ID`,
+  `OMNIGENT_GITLAB_OAUTH_CLIENT_SECRET`. Worker kill switch is the
+  standard `factory_channel_intake` feature flag (follows `factory`;
+  `-factory_channel_intake` in `OMNIGENT_FEATURES` stops draining).
+- Bot token name `factory-bot` (Developer) and ticket label key
+  `gitlab-author` are visible in GitLab/tickets; keep the namespace.
+- Secret ownership stays with a human (`linked_by` / `connected_by`):
+  repair, rotation, reconnect or edit by another human re-stores every
+  secret under them and deletes the previous owner's credential rows.
+  Unlink (repo) and disconnect (subgroup) purge every secret row —
+  signing secret, bot token, group OAuth client secret — while the
+  binding/subgroup metadata and audit history stay; audit streams
+  retain 90 days.
+- A `whsec_` signing secret never downgrades to plain-token webhook
+  auth. Only an explicitly pasted non-`whsec_` secret uses GitLab's
+  legacy plain token field.

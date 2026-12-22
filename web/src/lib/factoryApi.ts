@@ -47,7 +47,19 @@ export interface ApprovalCondition {
   risk: boolean | null;
   requester: "any" | "owner" | "non_owner" | "external";
 }
+export interface Approvers {
+  roles: ("owner" | "manager" | "editor")[];
+  members: string[];
+  revision?: string;
+}
+
+export function describeApprovers({ roles, members }: Approvers) {
+  const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+  return [...roles.map((role) => labels[role]), ...members.map((id) => "@" + id)].join(" or ");
+}
+
 export interface ApprovalRule {
+  approvers?: Approvers;
   key: string;
   name: string;
   enabled: boolean;
@@ -82,8 +94,10 @@ export interface FactorySettings {
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
   software_template?: FactoryWorkRules;
+  approval_delegation?: boolean;
   approval_limits?: { ordinary: number; confirmation_key: string };
   kind_limit_reached?: boolean;
+  kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -501,6 +515,7 @@ export const factoryKeys = {
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   mandateProposalState: (projectId: string, proposalId: string) =>
     ["factory", projectId, "mandate-proposal-state", proposalId] as const,
+  channels: (projectId: string) => ["factory", projectId, "channels"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ownerFilterCandidates: (projectId: string, viewer: string) =>
     [
@@ -534,6 +549,8 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  gitlabLinks: (projectId: string) => ["factory", projectId, "gitlab-links"] as const,
+  gitlabSubgroups: (projectId: string) => ["factory", projectId, "gitlab-subgroups"] as const,
   connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -589,6 +606,58 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+/** One GitLab project link; webhook fields are present only for the owner. */
+export interface GitLabLink {
+  id: string;
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path: string | null;
+  state: "starting" | "active" | "needs_repair" | "disabled";
+  ingress?: "repo" | "subgroup";
+  subgroup_id?: string | null;
+  subgroup_path?: string | null;
+  repo_state?: string;
+  bot_scope?: "repo" | "subgroup";
+  linked_at: number | null;
+  last_delivery_at: number | null;
+  linked_by?: string | null;
+  bot_username?: string | null;
+  /** Owner only; the token itself is never returned. */
+  service_account?: {
+    configured: boolean;
+    bot_username: string | null;
+    expires_at: number | null;
+    token_state: "ok" | "needs_repair" | null;
+    scope?: "repo" | "subgroup";
+  };
+  webhook_path?: string;
+  triggers?: string[];
+  /** Present once, on link and repair responses only. */
+  webhook_secret?: string;
+}
+
+/** One deterministic channel health check; ok null means unknown/retry. */
+export interface GitLabChannelHealth {
+  binding_id: string;
+  ok: boolean;
+  checked_at: number;
+  checks: { name: string; ok: boolean | null; detail: string }[];
+  bot_username: string | null;
+  bot_expiry_days: number | null;
+  webhook_url: string;
+  last_delivery_at: number | null;
+  recent_failures: number;
+  steps?: { name: string; ok: boolean | null; action: string; detail: string }[];
+}
+
+export interface GitLabLinkInput {
+  instance_url: string;
+  gitlab_project_id: number;
+  project_path?: string;
+  bot_username?: string;
+  allow_private_instance?: boolean;
 }
 
 export interface ProjectConnections {
@@ -762,6 +831,7 @@ export async function updateWorkRules(
   projectId: string,
   rules:
     | FactoryWorkRules
+    | { action: "add_kinds"; kinds: Omit<FactoryWorkRules["kinds"][number], "id">[] }
     | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
@@ -868,6 +938,349 @@ export function unlinkSlackChannel(
   return request(projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}`), {
     method: "DELETE",
   });
+}
+
+/** One page of GitLab links; webhook fields are returned only to the owner. */
+export function listGitLabLinks(
+  projectId: string,
+  after: string | null = null,
+): Promise<Page<GitLabLink>> {
+  return request(projectPath(projectId, `/gitlab/links${query({ after, limit: PAGE })}`));
+}
+
+/** Link a GitLab project (owner only); the response carries the webhook secret once. */
+export function linkGitLabProject(projectId: string, link: GitLabLinkInput): Promise<GitLabLink> {
+  return send(projectPath(projectId, "/gitlab/links"), "POST", link, true);
+}
+
+/** Store/rotate the service account token (owner only); it is never echoed back. */
+export function setGitLabServiceAccount(
+  projectId: string,
+  linkId: string,
+  change: { token: string; expires_at?: number },
+): Promise<GitLabLink> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
+    "PATCH",
+    change,
+    true,
+  );
+}
+
+/** Create Developer bot + webhook with one-time maintainer token (owner only). */
+export function createGitLabBotToken(
+  projectId: string,
+  linkId: string,
+  change: { maintainer_token: string; expires_at?: number },
+): Promise<GitLabLink & { webhook_created_by: string }> {
+  return send(
+    projectPath(
+      projectId,
+      `/gitlab/links/${encodeURIComponent(linkId)}/service-account/create-bot`,
+    ),
+    "POST",
+    change,
+    true,
+  );
+}
+
+export function createGitLabWebhook(
+  projectId: string,
+  linkId: string,
+): Promise<{ url: string; created: boolean }> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/webhook`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Check bot token, webhook and deliveries for one channel (owner only). */
+export function checkGitLabChannelHealth(
+  projectId: string,
+  linkId: string,
+): Promise<GitLabChannelHealth> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/**
+ * Idempotent channel repair; steps report what was fixed or needs consent.
+ * A maintainer token, when given, is used once to recreate the bot + webhook
+ * and is not stored; without one, repair uses the current bot.
+ */
+export function repairGitLabChannel(
+  projectId: string,
+  linkId: string,
+  maintainerToken?: string,
+): Promise<GitLabChannelHealth> {
+  return send(
+    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/channel-health/repair`),
+    "POST",
+    maintainerToken ? { maintainer_token: maintainerToken } : {},
+    true,
+  );
+}
+
+/**
+ * Unlink a GitLab project from a Factory project (owner only): the webhook is
+ * removed and the channel disabled, keeping its stream/audit history. Older
+ * servers delete the link outright and omit `webhook_removed`.
+ */
+export function unlinkGitLabProject(
+  projectId: string,
+  linkId: string,
+): Promise<{ id: string; deleted?: boolean; disabled?: boolean; webhook_removed?: boolean }> {
+  return request(projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}`), {
+    method: "DELETE",
+  });
+}
+
+export interface GitLabSubgroup {
+  id: string;
+  instance_url: string;
+  group_id: number;
+  group_path: string;
+  state: "disconnected" | "connecting" | "connected" | "needs_repair";
+  bot_username: string | null;
+  bot_scope?: "subgroup";
+  min_access_level: 30 | 40 | 50;
+  min_access_label: "Developer" | "Maintainer" | "Owner";
+  expires_at: number | null;
+  last_delivery_at: number | null;
+  webhook_configured: boolean;
+  allow_private_instance?: boolean;
+  detail?: string | null;
+  oauth_available?: boolean;
+  oauth_app_source?: "group" | "env" | null;
+  identity_linked?: boolean;
+  identity_username?: string | null;
+}
+
+export interface GitLabSubgroups {
+  data: GitLabSubgroup[];
+  env: {
+    configured?: boolean;
+    instance_url?: string | null;
+    default_instance_url: string | null;
+    factory_base_url?: string | null;
+    factory_redirect_uri?: string | null;
+    factory_base_url_error?: string | null;
+  };
+  is_admin?: boolean;
+  admin_breadcrumb?: string;
+}
+
+export function listGitLabSubgroupsAdmin(): Promise<GitLabSubgroups> {
+  return request("/v1/gitlab/subgroups");
+}
+
+export function connectGitLabSubgroup(change: {
+  instance_url: string;
+  group_path: string;
+  min_access_level?: 30 | 40 | 50;
+  token: string;
+  webhook_secret?: string;
+  expires_at?: number;
+  allow_private_instance?: boolean;
+}): Promise<GitLabSubgroup> {
+  return send("/v1/gitlab/subgroups", "POST", change, true);
+}
+
+export function startGitLabSubgroupOAuth(change: {
+  instance_url: string;
+  group_path: string;
+  min_access_level?: 30 | 40 | 50;
+  allow_private_instance?: boolean;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+}): Promise<{ authorize_url: string; app_source: string; scope: string }> {
+  return send("/v1/gitlab/subgroups/oauth/start", "POST", change, true);
+}
+
+export function startGitLabIdentityOAuth(
+  projectId: string,
+  subgroupId: string,
+): Promise<{ authorize_url: string; app_source: string; scope: string }> {
+  return send(
+    projectPath(
+      projectId,
+      `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/identity/oauth/start`,
+    ),
+    "POST",
+    {},
+    true,
+  );
+}
+
+export function disconnectGitLabSubgroup(id: string): Promise<GitLabSubgroup> {
+  return request(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function updateGitLabSubgroup(
+  id: string,
+  change: {
+    instance_url: string;
+    group_path: string;
+    min_access_level: 30 | 40 | 50;
+    token?: string;
+    webhook_secret?: string;
+    expires_at?: number;
+    clear_expires_at?: boolean;
+    allow_private_instance?: boolean;
+  },
+): Promise<GitLabSubgroup> {
+  return send(`/v1/gitlab/subgroups/${encodeURIComponent(id)}`, "PATCH", change, true);
+}
+
+export function listProjectGitLabSubgroups(projectId: string): Promise<GitLabSubgroups> {
+  return request(projectPath(projectId, "/gitlab/subgroups"));
+}
+
+export interface MaintainerRepo {
+  gitlab_project_id: number;
+  project_path: string;
+  access_level: number;
+  selected: boolean;
+}
+
+export function listMaintainerRepos(
+  projectId: string,
+  subgroupId: string,
+  maintainerToken: string,
+): Promise<{ data: MaintainerRepo[]; empty_detail: string | null }> {
+  return send(
+    projectPath(projectId, `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/repos/list`),
+    "POST",
+    { maintainer_token: maintainerToken },
+    true,
+  );
+}
+
+export function selectSubgroupRepos(
+  projectId: string,
+  subgroupId: string,
+  maintainerToken: string,
+  gitlabProjectIds: number[],
+): Promise<{ data: GitLabLink[] }> {
+  return send(
+    projectPath(projectId, `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/repos`),
+    "POST",
+    { maintainer_token: maintainerToken, gitlab_project_ids: gitlabProjectIds },
+    true,
+  );
+}
+
+/** One channel event decision; live rules act, observe rules only record. */
+export interface ChannelEvent {
+  source: string;
+  binding_id?: string | null;
+  external_id: string;
+  entity_key: string;
+  type: string;
+  actor: string;
+  decision:
+    | "pending"
+    | "retrying"
+    | "routed"
+    | "batched"
+    | "would_route"
+    | "would_batch"
+    | "action_failed"
+    | "escalated"
+    | "dropped"
+    | "coalesced";
+  reason: string;
+  rule: string | null;
+  mode?: string | null;
+  action?: string | null;
+  batch_id?: string | null;
+  flush_at?: number | null;
+  ticket_id?: string | null;
+  lead_session_id?: string | null;
+  duplicate_count?: number;
+  state?: string | null;
+  attempts?: number;
+  next_retry_at?: number | null;
+  last_error?: string | null;
+  escalation?: { cap: number; needs_you: boolean; attempts: unknown[] } | null;
+  config_version: number | null;
+  created_at: number;
+  event: {
+    entity_kind: string;
+    entity_number: number | null;
+    url: string;
+    external_ref?: string;
+    title: string;
+    status: string;
+    failed_jobs: string[];
+    run_id?: number | null;
+    branch?: string;
+    commit?: string;
+    project_ref?: string;
+  };
+}
+
+export interface ChannelIntake {
+  yaml: string;
+  version: number;
+  updated_by?: string | null;
+  updated_at?: number | null;
+  has_previous?: boolean;
+  observe_only: boolean;
+}
+
+export function listChannelEvents(
+  projectId: string,
+  decision: string | null = null,
+  bindingId: string | null = null,
+): Promise<{
+  items: ChannelEvent[];
+  next_offset: number | null;
+  dropped_count: number;
+  observe_only: boolean;
+}> {
+  return request(
+    projectPath(
+      projectId,
+      `/factory/channels/events${query({ decision, binding_id: bindingId, limit: PAGE })}`,
+    ),
+  );
+}
+
+export function getChannelIntake(projectId: string): Promise<ChannelIntake> {
+  return request(projectPath(projectId, "/factory/channels/intake"));
+}
+
+export function putChannelIntake(
+  projectId: string,
+  yaml: string,
+  confirmMultiLive = false,
+): Promise<ChannelIntake> {
+  return send(
+    projectPath(projectId, "/factory/channels/intake"),
+    "PUT",
+    { yaml, confirm_multi_live: confirmMultiLive },
+    true,
+  );
+}
+
+export function testChannelIntake(
+  projectId: string,
+  yaml: string,
+): Promise<{
+  tested: number;
+  would_route: number;
+  dropped: number;
+  coalesced: number;
+  changed: number;
+}> {
+  return send(projectPath(projectId, "/factory/channels/intake/test"), "POST", { yaml });
 }
 
 export function getTicketSummary(
@@ -1098,6 +1511,7 @@ export function listTicketSessionNames(
 }
 
 export interface TicketSignOffs {
+  membership?: string | null;
   approvals?: {
     key: string;
     name: string;
@@ -1105,6 +1519,8 @@ export interface TicketSignOffs {
     ask_at?: "start" | "completion";
     applies: boolean;
     recorded: boolean;
+    approvers?: Approvers;
+    approved_by?: string | null;
     scope: "ticket" | "commit";
     action: "approve" | "withdraw" | null;
     unavailable_reason: string | null;
@@ -1122,6 +1538,7 @@ export interface TicketSignOffs {
 }
 
 export interface TicketSignOffSubmission {
+  sha?: string;
   key: string;
   withdraw?: boolean;
   snapshot: string;
@@ -1843,4 +2260,17 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   const response = await authenticatedFetch(url, { signal });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
+}
+
+export function recheckMaintainerRepos(
+  projectId: string,
+  subgroupId: string,
+  maintainerToken: string,
+): Promise<{ data: GitLabLink[] }> {
+  return send(
+    projectPath(projectId, `/gitlab/subgroups/${encodeURIComponent(subgroupId)}/repos/recheck`),
+    "POST",
+    { maintainer_token: maintainerToken },
+    true,
+  );
 }

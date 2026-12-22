@@ -156,10 +156,13 @@ class DocKind:
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
     :param project_total_cap: Shared total allowed when this kind inserts a new key.
-        Build rows stop at 40,000 so ordinary writes retain headroom.
+        High-volume rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
+    :param secret_refs: Payloads reference credential-store rows; a project
+        delete or TTL purge reports deleted docs to the store's
+        ``on_secret_docs_deleted`` hook so those rows go too.
     """
 
     code: int
@@ -171,6 +174,7 @@ class DocKind:
     ttl_days: int | None = None
     held_by: HeldBy | None = None
     project_total_cap: int = PROJECT_DOC_CAP
+    secret_refs: bool = False
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -318,14 +322,132 @@ DOC_KINDS: dict[str, DocKind] = {
         burst=200,
         project_total_cap=40_000,
     ),
+    # A project's link to one GitLab project; its payload names the claim key.
+    # Code 121 was briefly shared with mandate_outcome in an unreleased
+    # prototype; bindings written then are unreadable as bindings and must
+    # be re-linked. Never reuse 121 for a binding again.
+    "gitlab_binding": DocKind(
+        code=128, cap=50, key=key_format(ID), project_total_cap=40_000, secret_refs=True
+    ),
+    # Hash of instance URL + GitLab project id, so each GitLab project is linked
+    # to one Factory project in the workspace. The URL itself is in the payload.
+    "gitlab_project": DocKind(
+        code=122,
+        cap=10_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=30,
+        held_by=HeldBy("gitlab_binding", "claim_key"),
+    ),
+    # One processed webhook delivery, keyed by a hash of its delivery id.
+    # GitLab work item to Factory ticket, keyed by a hash of instance, project,
+    # kind and iid; the mapping itself is in the payload.
+    "gitlab_ticket": DocKind(code=124, cap=20_000, key=key_format(HASH), project_total_cap=40_000),
+    # One observed channel event decision, keyed by a hash of source + external id.
+    # TTL 30d is the dedupe/replay and observe-history window (as
+    # slack_thread/slack_msg); shorter would reopen duplicate deliveries.
+    "channel_event": DocKind(
+        code=126,
+        cap=20_000,
+        key=key_format(HASH),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+        project_total_cap=40_000,
+    ),
+    # One pending Channels batch per rule + entity, keyed by their hash.
+    "channel_batch": DocKind(
+        code=127,
+        # Pending-only (deleted on flush, window at most 24h): a small
+        # cap and a week of TTL are ample; 20k/30d only hid stuck rows.
+        cap=5_000,
+        key=key_format(HASH),
+        ttl_days=7,
+        writes_per_second=20,
+        burst=100,
+        project_total_cap=40_000,
+    ),
+    # Channels index/claim/state documents, keyed by prefixed shapes:
+    # q:<due>:<hash> queue, f:<due>:<hash> batch flush, b:<hash> business
+    # claim, a:<hash> attempt state, o:<hash> observe count, m:<hash> marker.
+    "channel_index": DocKind(
+        code=129,
+        # At most the shared 40k channel total these rows insert under.
+        cap=40_000,
+        key=one_of(
+            key_format(literal("q"), external_id("due", "[0-9]{10}", "1800000000"), HASH),
+            key_format(literal("f"), external_id("due", "[0-9]{10}", "1800000000"), HASH),
+            key_format(literal("b"), HASH),
+            key_format(literal("a"), HASH),
+            key_format(literal("o"), HASH),
+            key_format(literal("m"), HASH),
+            key_format(literal("g"), HASH),
+            key_format(
+                literal("s"),
+                external_id("inv_created", "[0-9]{10}", "1800000000"),
+                external_id("inv_seq", "[0-9]{20}", "0" * 20),
+                HASH,
+            ),
+        ),
+        ttl_days=30,
+        writes_per_second=20,
+        burst=100,
+        project_total_cap=40_000,
+    ),
+    # Projects with channel work, so a restart boot scan finds pending rows
+    # without waiting for the next webhook. Keyed by hash of project id.
+    "channel_registry": DocKind(
+        code=133, cap=10_000, key=key_format(HASH), scope=Scope.WORKSPACE, ttl_days=30
+    ),
+    # Admin-connected GitLab subgroup (workspace scope): group webhook +
+    # service-account bot shared by selected repo channels. Reference-only payload.
+    "gitlab_subgroup": DocKind(
+        code=134,
+        cap=50,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=3650,
+        secret_refs=True,
+    ),
+    # Codes 123 (legacy delivery dedupe), 125 (outbound ledger), 130
+    # (channel outbox), 131-132 (per-project OAuth app/state) and 135
+    # (subgroup OAuth state) were used by
+    # unreleased prototypes; never reuse them.
+    # Short-lived GitLab identity proof per Omnigent user + subgroup
+    # (workspace scope): encrypted read_api/read_user OAuth access token so
+    # Add repo auto-loads eligible repos without a maintainer-token paste.
+    "gitlab_subgroup_proof": DocKind(
+        code=136,
+        cap=10_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=1,
+        secret_refs=True,
+    ),
+    # Pending subgroup/identity OAuth setup (workspace scope), single-use.
+    "gitlab_workspace_oauth_state": DocKind(
+        code=137,
+        cap=1_000,
+        key=key_format(HASH),
+        scope=Scope.WORKSPACE,
+        ttl_days=1,
+        secret_refs=True,
+    ),
 }
 
 
 def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
-    """Refuse *registry* if a claim's holder isn't one of its kinds living under a project.
+    """Refuse *registry* on duplicate codes or a claim holder outside a project.
 
-    :raises ValueError: Naming the first such claim.
+    :raises ValueError: Naming the first duplicate code or such claim.
     """
+    seen: dict[int, str] = {}
+    for name, kind in registry.items():
+        if kind.code in seen:
+            raise ValueError(
+                f"kind code {kind.code} is shared by {seen[kind.code]!r} and {name!r}"
+            )
+        seen[kind.code] = name
     for name, kind in registry.items():
         holder = kind.held_by
         if holder is not None and (
@@ -336,10 +458,34 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
 
 check_doc_kinds(DOC_KINDS)
 
-#: Feature event streams by name. Code 101 is retired; never reuse it.
+#: Retired stream codes. Never reuse one for another stream.
+RESERVED_STREAM_CODES = frozenset({101})
+
+#: Feature event streams by name.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
     "board_reads": EventStream(code=103, ttl_days=30),
     "ticket_intakes": EventStream(code=104, ttl_days=30),
+    "gitlab_audit": EventStream(code=105, ttl_days=90),
+    "channel_audit": EventStream(code=106, ttl_days=90),
 }
+
+
+def check_event_streams(registry: Mapping[str, EventStream]) -> None:
+    """Refuse *registry* on duplicate or reserved stream codes.
+
+    :raises ValueError: Naming the first duplicate or reserved code.
+    """
+    seen: dict[int, str] = {}
+    for name, stream in registry.items():
+        if stream.code < FEATURE_CODE_MIN or stream.code in RESERVED_STREAM_CODES:
+            raise ValueError(f"stream code {stream.code} is reserved ({name!r} may not use it)")
+        if stream.code in seen:
+            raise ValueError(
+                f"stream code {stream.code} is shared by {seen[stream.code]!r} and {name!r}"
+            )
+        seen[stream.code] = name
+
+
+check_event_streams(EVENT_STREAMS)

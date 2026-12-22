@@ -20,6 +20,7 @@ import {
   PaletteIcon,
   PanelRightOpenIcon,
   PlugIcon,
+  RadioTowerIcon,
   SettingsIcon,
   Share2Icon,
   ShieldCheckIcon,
@@ -55,6 +56,7 @@ export type SettingsSectionId =
   | "managed-memory"
   | "account"
   | "admin"
+  | "admin-channels"
   | "members"
   | "policies"
   | "sharing"
@@ -76,6 +78,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "managed-memory",
   "account",
   "admin",
+  "admin-channels",
   "members",
   "policies",
   "sharing",
@@ -184,6 +187,9 @@ export function settingsNavGroups(
   const adminItems: SettingsNavItem[] = [];
   if ((isAdmin || isSingleUser) && adminGeneralEnabled) {
     adminItems.push({ id: "admin", label: "General", icon: SettingsIcon });
+  }
+  if (isAdmin || isSingleUser) {
+    adminItems.push({ id: "admin-channels", label: "Channels", icon: RadioTowerIcon });
   }
   if (isAdmin) {
     // Members (manage other accounts) and Sharing (grant sessions to other
