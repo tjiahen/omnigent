@@ -233,3 +233,54 @@ async def test_connect_refuses_non_manager(make: Any, monkeypatch: pytest.Monkey
     )
     assert refused.status_code == 403
     assert "Channel Manager" in refused.text
+
+
+@pytest.mark.asyncio
+async def test_disconnect_workspace_revokes_queued_events(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(slack_api, "transport_factory", lambda: _slack_transport(True))
+    forwards: list[str] = []
+    monkeypatch.setattr(
+        gitlab_forwarding,
+        "deliver_to_lead",
+        lambda factory, project, text, stable_id, lead_deliver: (
+            forwards.append(text) or ("lead-session", None)
+        ),
+    )
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    app.state.permission_store = SimpleNamespace(is_admin=lambda user: True)
+    workspace = (
+        await client.post(
+            "/v1/slack/workspaces",
+            json={"bot_token": "xoxb-bot", "signing_secret": SECRET, "admin_token": "xoxp-admin"},
+        )
+    ).json()
+    connected = (
+        await client.post(
+            f"/v1/projects/{project}/slack/channel-intake/connect",
+            json={
+                "workspace_id": workspace["id"],
+                "channel_id": "C0123ABCD",
+                "user_token": "xoxp-user",
+            },
+        )
+    ).json()
+    body = json.dumps(_payload("EvQueued")).encode()
+    assert (await client.post(connected["events_path"], content=body, headers=_sign(body))).json()[
+        "status"
+    ] == "accepted"
+
+    disconnected = await client.delete(f"/v1/slack/workspaces/{workspace['id']}")
+    assert disconnected.status_code == 200 and disconnected.json()["secrets_purged"] is True
+
+    factory = app.state.factory
+    gitlab_forwarding.drain_project(
+        factory,
+        factory.project(project),
+        lambda bid: slack_channel.slack_binding(factory.beta, project, bid),
+    )
+    stream = (await client.get(f"/v1/projects/{project}/factory/channels/events")).json()["items"]
+    assert stream[0]["decision"] == "dropped"
+    assert stream[0]["reason"] == "revoked"
+    assert forwards == []

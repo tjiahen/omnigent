@@ -62,7 +62,15 @@ export function SlackWorkspacesSettings() {
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => void disconnectSlackWorkspace(item.id).then(refresh)}
+                disabled={busy}
+                onClick={() => {
+                  setBusy(true);
+                  setError(null);
+                  void disconnectSlackWorkspace(item.id)
+                    .then(refresh)
+                    .catch((e) => setError(writeErrorMessage(e)))
+                    .finally(() => setBusy(false));
+                }}
               >
                 Disconnect
               </Button>

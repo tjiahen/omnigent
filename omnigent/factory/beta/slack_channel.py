@@ -137,7 +137,13 @@ def slack_binding(store: Any, project_id: str, binding_id: str) -> dict[str, Any
     doc = store.get_doc(project_id, BINDING_KIND, binding_id)
     if doc is None or doc.payload.get("v") != 1:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-    return dict(doc.payload)
+    payload = dict(doc.payload)
+    workspace_id = _text(payload.get("workspace_id"))
+    if workspace_id:
+        workspace = _workspace_payload(store, workspace_id, resolve=False)
+        if workspace is None or workspace.get("state") != "connected":
+            payload["workspace_state"] = "disconnected"
+    return payload
 
 
 def workspace_id_for(team_id: str) -> str:

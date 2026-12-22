@@ -76,6 +76,9 @@ const EVENT_LABEL: Record<string, string> = {
   pipeline_succeeded: "Pipeline succeeded",
   pipeline_updated: "Pipeline updated",
   note_created: "Comment added",
+  slack_mention: "Mention",
+  slack_message: "Message",
+  slack_thread_reply: "Thread reply",
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -474,7 +477,7 @@ export function FactoryProjectChannels({
         </div>
       )}
 
-      {!channel && !links.isPending ? (
+      {!channel && !links.isPending && !(events.data?.items ?? []).some((item) => item.source === "slack") ? (
         <div className="border-border mt-4 flex flex-col items-start gap-3 rounded-lg border border-dashed p-6">
           <p className="font-medium">No channel yet</p>
           <p className="text-muted-foreground max-w-md text-sm">

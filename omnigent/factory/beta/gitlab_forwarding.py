@@ -1021,13 +1021,14 @@ def process_event(
         )
         return
     if _revoked(binding):
-        # Unlinked while queued: terminal, no Lead wake, no legacy ticket.
+        # Unlinked or revoked while queued: terminal, no Lead wake, no legacy ticket.
+        is_disabled = binding.get("state") == "disabled" or binding.get("repo_state") == "disabled"
         channels.finish_event(
             store,
             project.id,
             key,
             decision="dropped",
-            reason="disabled",
+            reason="disabled" if is_disabled else "revoked",
             channels_done=True,
             legacy_done=True,
             suppress_legacy=True,

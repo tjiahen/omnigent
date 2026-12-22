@@ -277,7 +277,9 @@ def resolve(
     if legacy:
         if _cipher() is None:
             raise _unavailable()
-        protected = protect(store, result, scope=scope, doc_id=doc_id, user_id=user_id, provider=provider)
+        protected = protect(
+            store, result, scope=scope, doc_id=doc_id, user_id=user_id, provider=provider
+        )
         if migrate_write is not None:
             migrate_write(protected)
         for field in legacy:
