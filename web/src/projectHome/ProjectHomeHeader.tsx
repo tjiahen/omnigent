@@ -320,6 +320,7 @@ function FactoryHeaderConnections({
       owner={owner}
       initialStage={initialStage}
       slackAvailable={betaAvailable}
+      gitlabAvailable={betaAvailable}
       compact={compact}
     />
   );
