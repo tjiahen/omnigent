@@ -1791,6 +1791,7 @@ def join_batch(
     """Add a live event to its pending batch, opening one if needed."""
     key = _batch_key(project.id, rule.name, claim["entity_key"])
     summary = {**event_summary(event, claim["payload"]["type"]), "event_key": claim["key"]}
+    summary.pop("body", None)
     for _attempt in range(50):
         existing = store.get_doc(project.id, BATCH_KIND, key)
         if existing is None:

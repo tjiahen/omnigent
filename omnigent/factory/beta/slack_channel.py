@@ -13,7 +13,6 @@ import asyncio
 import hashlib
 import hmac
 import json
-import os
 import re
 import time
 from typing import Any
@@ -26,11 +25,10 @@ from omnigent.factory.beta import channels, gitlab_secrets, slack_api
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.slack_link import BINDING_KIND, CHANNEL_ID, record
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
-from omnigent.server.auth import LEVEL_MANAGE, effective_admin
+from omnigent.server.auth import effective_admin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
-ENV_SIGNING_SECRET = "OMNIGENT_SLACK_SIGNING_SECRET"
 WORKSPACE_KIND = "slack_workspace"
 SECRET_PROVIDER = "factory_slack"
 MAX_BODY_BYTES = 1_000_000
@@ -273,7 +271,7 @@ def _require_admin(request: Request, gate: BetaGate) -> str | None:
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Admin workspace setup, manager-verified connect, Events receiver."""
     reader = Depends(gate.project())
-    manager = Depends(gate.project(min_level=LEVEL_MANAGE))
+    owner = Depends(gate.project(owner_only=True))
 
     @router.get("/v1/slack/workspaces")
     async def list_slack_workspaces_admin(request: Request) -> dict[str, Any]:
@@ -379,11 +377,18 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         del caller
         data = await asyncio.to_thread(list_workspaces, request.app.state.factory.beta)
-        return {"object": "list", "data": [item for item in data if item["state"] == "connected"]}
+        return {
+            "object": "list",
+            "data": [
+                {k: v for k, v in item.items() if k != "connected_by"}
+                for item in data
+                if item["state"] == "connected"
+            ],
+        }
 
     @router.post("/v1/projects/{project_id}/slack/channel-intake/connect")
     async def connect_slack_channel(
-        request: Request, body: SlackConnectBody, caller: BetaCaller = manager
+        request: Request, body: SlackConnectBody, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         factory = request.app.state.factory
 
@@ -494,13 +499,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         def process() -> dict[str, Any]:
             workspace = _workspace_payload(factory.beta, workspace_id, resolve=True)
-            secret = (
-                _text(workspace.get("signing_secret"))
-                if workspace
-                else os.environ.get(ENV_SIGNING_SECRET, "")
-            )
-            if workspace is not None and workspace.get("state") != "connected":
+            if workspace is None:
+                raise OmnigentError(
+                    "Slack intake is not configured. Ask an admin to connect the Slack "
+                    "workspace in Settings → Admin → Channels.",
+                    code=ErrorCode.STORAGE_UNAVAILABLE,
+                )
+            if workspace.get("state") != "connected":
                 return {"status": "ignored_disabled"}
+            secret = _text(workspace.get("signing_secret"))
             if not secret:
                 raise OmnigentError(
                     "Slack intake is not configured. Ask an admin to connect the Slack "
@@ -521,10 +528,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 )
             if payload.get("type") == "url_verification":
                 return {"challenge": _text(payload.get("challenge"))}
+            if payload.get("type") != "event_callback":
+                raise OmnigentError(
+                    "The delivery is not a Slack event", code=ErrorCode.INVALID_INPUT
+                )
             raw = payload.get("event") if isinstance(payload.get("event"), dict) else {}
             channel_id = _text(raw.get("channel"))
             team_id = _text(payload.get("team_id"))
-            if workspace is not None and team_id and team_id != _text(workspace.get("team_id")):
+            if not team_id or team_id != _text(workspace.get("team_id")):
                 raise OmnigentError(
                     "The delivery is for another Slack workspace", code=ErrorCode.FORBIDDEN
                 )
