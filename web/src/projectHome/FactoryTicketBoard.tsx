@@ -115,7 +115,9 @@ import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
   FactorySetupProject,
   FactorySetupProjectSender,
+  LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
+  useSetupCommandQueued,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
@@ -744,6 +746,10 @@ function FactoryProjectHome({
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
   );
+  // Only while the sender below is mounted, so a send or a failure always ends it.
+  const setupQueued =
+    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+    setupEligible;
 
   if (settings.isPending) {
     return (
@@ -1002,6 +1008,7 @@ function FactoryProjectHome({
                 <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
+            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
             onClose={closeSessionPanel}
           />
         </aside>
