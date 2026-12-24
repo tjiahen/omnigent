@@ -1,0 +1,111 @@
+"""Task slip queue/wake statechart: transitions, lease, dedupe, restart."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pytest
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.factory.task_slip import (
+    SqlAlchemyTaskSlipStore,
+    TaskSlip,
+    TaskSlipError,
+    TaskSlipService,
+)
+
+PROJECT = "a" * 32
+
+
+@pytest.fixture(autouse=True)
+def _default_workspace() -> Iterator[None]:
+    with workspace_scope(0):
+        yield
+
+
+def _service(db_uri: str, sent: list[str], *, spawn_ok: bool = True) -> TaskSlipService:
+    return TaskSlipService(
+        SqlAlchemyTaskSlipStore(db_uri),
+        spawn=(lambda slip: "worker-1") if spawn_ok else (lambda slip: None),
+        send_wake=lambda slip, message: sent.append(message) or True,
+        lease_seconds=60,
+    )
+
+
+def test_happy_path_queued_running_wake_delivered_acked(db_uri: str) -> None:
+    sent: list[str] = []
+    service = _service(db_uri, sent)
+    slip = service.task_spawn(PROJECT, "lead-session", "why is CI red?")
+    assert slip.phase == "running" and slip.worker_session_id == "worker-1"
+    service.heartbeat(PROJECT, slip.id)
+    done = service.complete(PROJECT, slip.id, "flaky test, rerun green")
+    assert done.phase == "wake_pending" and done.result is not None
+    assert service.scan_once()["delivered"] == 1
+    assert len(sent) == 1 and slip.id in sent[0]
+    assert service.ack(PROJECT, slip.id).phase == "acked"
+    # Dedupe: further scans never resend an acked slip.
+    assert service.scan_once()["delivered"] == 0 and len(sent) == 1
+
+
+def test_illegal_transitions_rejected(db_uri: str) -> None:
+    sent: list[str] = []
+    service = _service(db_uri, sent)
+    slip = service.task_spawn(PROJECT, "lead-session", "brief")
+    with pytest.raises(TaskSlipError):
+        service.ack(PROJECT, slip.id)  # ack before deliver
+    raw = TaskSlip(id="x", project_id=PROJECT, parent_session_id="p", brief="b")
+    with pytest.raises(TaskSlipError):
+        raw.transition("delivered", 0)  # wake before result saved
+    with pytest.raises(TaskSlipError):
+        raw.transition("acked", 0)
+
+
+def test_spawn_failure_fails_with_result_and_wakes(db_uri: str) -> None:
+    sent: list[str] = []
+    service = _service(db_uri, sent, spawn_ok=False)
+    slip = service.task_spawn(PROJECT, "role-session", "brief", access="write")
+    assert slip.phase == "wake_pending" and "failed" in (slip.result or "")
+    assert service.scan_once()["delivered"] == 1 and len(sent) == 1
+
+
+def test_lease_expiry_retries_then_fails_with_result(db_uri: str) -> None:
+    sent: list[str] = []
+    service = _service(db_uri, sent)
+    slip = service.task_spawn(PROJECT, "lead-session", "brief")
+    store = SqlAlchemyTaskSlipStore(db_uri)
+    lease = store.get_book(PROJECT).slips[slip.id].lease_expires_at
+    assert lease is not None
+    counts = service.scan_once(now=lease + 1)
+    assert counts["retried"] == 1
+    retried = store.get_book(PROJECT).slips[slip.id]
+    assert retried.phase == "running" and retried.attempts == 2
+    assert retried.lease_expires_at is not None
+    counts = service.scan_once(now=retried.lease_expires_at + 1)
+    assert counts["failed"] == 1
+    failed = store.get_book(PROJECT).slips[slip.id]
+    # Fail wake is delivered in the same scan.
+    assert failed.phase == "delivered"
+    assert "lease expired" in (failed.result or "")
+
+
+def test_restart_rescan_and_redelivery(db_uri: str) -> None:
+    sent: list[str] = []
+    service = _service(db_uri, sent)
+    slip = service.task_spawn(PROJECT, "lead-session", "brief")
+    service.complete(PROJECT, slip.id, "done")
+    # Restart: a fresh service over the same store rescans wake_pending.
+    restarted = _service(db_uri, sent)
+    assert restarted.scan_once()["delivered"] == 1
+    # Parent never acked: redeliver returns it to wake_pending, resends once.
+    restarted.redeliver_unacked(PROJECT, slip.id)
+    assert restarted.scan_once()["delivered"] == 1
+    assert len(sent) == 2
+    assert restarted.ack(PROJECT, slip.id).phase == "acked"
+
+
+def test_no_sender_leaves_wake_pending(db_uri: str) -> None:
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri), spawn=lambda slip: "worker-1")
+    slip = service.task_spawn(PROJECT, "lead-session", "brief")
+    service.complete(PROJECT, slip.id, "done")
+    counts = service.scan_once()
+    assert counts == {"retried": 0, "failed": 0, "delivered": 0, "pending": 1}
