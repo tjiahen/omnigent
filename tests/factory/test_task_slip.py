@@ -109,3 +109,71 @@ def test_no_sender_leaves_wake_pending(db_uri: str) -> None:
     service.complete(PROJECT, slip.id, "done")
     counts = service.scan_once()
     assert counts == {"retried": 0, "failed": 0, "delivered": 0, "pending": 1}
+
+
+def test_stage_advance_evidence_and_human_signoff(db_uri: str) -> None:
+    service = _service(db_uri, [])
+    slip = service.task_spawn(PROJECT, "lead", "fix CI", title="Fix CI")
+    with pytest.raises(TaskSlipError):
+        service.advance_stage(PROJECT, slip.task_id, "  ")
+    for evidence in ("root cause found", "fix pushed", "281/281 pass", "review clean"):
+        record = service.advance_stage(PROJECT, slip.task_id, evidence)
+    assert record.stage == "sign-off"
+    with pytest.raises(TaskSlipError):
+        service.advance_stage(PROJECT, slip.task_id, "looks good", actor_kind="helper", sha="abc")
+    with pytest.raises(TaskSlipError):
+        service.advance_stage(PROJECT, slip.task_id, "approved", actor_kind="human")
+    done = service.advance_stage(
+        PROJECT, slip.task_id, "approved", actor_kind="human", sha="abc123"
+    )
+    assert done.stage == "done" and done.signoff_sha == "abc123"
+    with pytest.raises(TaskSlipError):
+        service.advance_stage(PROJECT, slip.task_id, "again", actor_kind="human", sha="abc123")
+
+
+def test_task_list_groups_helpers_under_task_with_stage(db_uri: str) -> None:
+    service = _service(db_uri, [])
+    first = service.task_spawn(PROJECT, "lead", "investigate", title="Fix CI", stage="triage")
+    second = service.task_spawn(
+        PROJECT, "lead", "implement", task_id=first.task_id, stage="implement"
+    )
+    assert second.access == "write" and second.preset == "engineer"
+    rows = service.task_list(PROJECT)
+    assert len(rows) == 1
+    assert rows[0]["title"] == "Fix CI" and rows[0]["stage"] == "triage"
+    assert {helper["id"] for helper in rows[0]["helpers"]} == {first.id, second.id}
+
+
+def test_attach_and_complete_by_worker_without_spawn_seam(db_uri: str) -> None:
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
+    slip = service.task_spawn(PROJECT, "lead", "why red?")
+    assert slip.phase == "queued" and slip.skills == ["debugging"]
+    attached = service.attach_worker(PROJECT, slip.id, "helper-session")
+    assert attached.phase == "running" and attached.lease_expires_at is not None
+    done = service.complete_by_worker(PROJECT, "helper-session", "flaky")
+    assert done is not None and done.phase == "wake_pending" and done.result == "flaky"
+    assert service.complete_by_worker(PROJECT, "helper-session", "again") is None
+    assert [wake.id for wake in service.pending_wakes()] == [slip.id]
+    service.mark_delivered(PROJECT, slip.id)
+    assert service.ack(PROJECT, slip.id).phase == "acked"
+
+
+def test_helper_limit_enforced_at_spawn(db_uri: str) -> None:
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
+    service.task_spawn(PROJECT, "lead", "one", max_helpers=1)
+    with pytest.raises(TaskSlipError):
+        service.task_spawn(PROJECT, "lead", "two", max_helpers=1)
+    # Another parent has its own budget.
+    service.task_spawn(PROJECT, "other-lead", "two", max_helpers=1)
+
+
+def test_task_list_row_and_timeline_shape(db_uri: str) -> None:
+    service = _service(db_uri, [])
+    slip = service.task_spawn(PROJECT, "lead", "why red?", title="Fix CI")
+    service.complete(PROJECT, slip.id, "flaky")
+    row = service.task_list(PROJECT)[0]
+    assert row["stage_chip"] == "triage"
+    assert row["status_line"] == "Ready for review"
+    assert row["helper_count"] == 1
+    assert [group["group"] for group in row["timeline"]] == ["MAIN", "HELPER 01"]
+    assert row["timeline"][1]["steps"][-1]["label"] == "Report saved"

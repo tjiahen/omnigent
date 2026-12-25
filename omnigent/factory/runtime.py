@@ -2049,6 +2049,15 @@ class FactoryRuntime:
             self.refresh_project_gate(project_id, project)
         return project
 
+    def task_slip_service(self) -> Any:
+        """Task-slip service over this runtime's storage (flag checked by callers)."""
+        from omnigent.factory.task_slip import SqlAlchemyTaskSlipStore, TaskSlipService
+
+        return self._store(
+            "task_slips",
+            lambda: TaskSlipService(SqlAlchemyTaskSlipStore(self._storage_location)),
+        )
+
     @property
     def settings(self) -> SqlAlchemyFactorySettingsStore:
         return self._store(
