@@ -103,6 +103,8 @@ export interface FactorySettings {
    * Returned only for a project with Factory on, and omitted by older servers.
    */
   max_concurrent_helpers?: number;
+  /** Lead+stage+helper task list; older servers omit it. */
+  task_slips_enabled?: boolean;
 }
 
 /** What the board can split its stage columns into lanes by. */
@@ -497,6 +499,7 @@ export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  tasks: (projectId: string) => ["factory", projectId, "tasks"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   mandateProposalState: (projectId: string, proposalId: string) =>
@@ -720,6 +723,38 @@ export function getFactorySettings(projectId: string): Promise<FactorySettings> 
     false,
     observeFactoryRoleResource(projectId, "settings"),
   );
+}
+
+/** One helper slip under a task-list row. */
+export interface FactoryTaskHelper {
+  id: string;
+  preset: string;
+  stage: string;
+  phase: string;
+  access: string;
+  attempts: number;
+  worker_session_id: string | null;
+  result: string | null;
+  updated_at: number;
+}
+
+/** One task-list row: stage chip, status line, helpers, MAIN/HELPER timeline. */
+export interface FactoryTaskRow {
+  id: string;
+  title: string;
+  stage: string;
+  stage_chip: string;
+  status_line: string;
+  helper_count: number;
+  updated_at: number;
+  evidence: string[];
+  signoff_sha: string | null;
+  helpers: FactoryTaskHelper[];
+  timeline: { group: string; steps: { label: string; detail: string }[] }[];
+}
+
+export function listFactoryTasks(projectId: string): Promise<{ tasks: FactoryTaskRow[] }> {
+  return request(projectPath(projectId, "/factory/tasks"));
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
