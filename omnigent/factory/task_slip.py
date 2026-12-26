@@ -1,6 +1,6 @@
 """Durable task slips: queue/wake statechart for task-first Factory (slice 1).
 
-A slip is the record that a parent session (Lead or accountable role)
+A slip is the record that a Lead parent session
 delegated one unit of work and is owed a report. Lifecycle:
 
     queued -> running -> wake_pending -> delivered -> acked
@@ -15,10 +15,10 @@ Storage follows the ``seen.py`` convention: one JSON document per project
 in the shared ``preferences`` table, so slice 1 needs no migration. The
 document is bounded; terminal acked slips are pruned oldest-first.
 
-Spawn and wake delivery are seams. ``spawn`` wraps the existing helper
-session creation (``sys_session_message`` handoff) in the caller;
-``send_wake`` wraps the existing session-message delivery. Without a
-sender, slips stay ``wake_pending`` rather than pretending delivery.
+Spawn and wake delivery are seams. The server spawn callback creates a
+child helper session; without one, slips stay ``queued`` for the Lead to
+attach a helper it spawned itself. Without a wake sender, slips stay
+``wake_pending`` rather than pretending delivery.
 Gated by ``OMNIGENT_FACTORY_TASK_SLIP=1``; off by default.
 """
 
@@ -55,28 +55,28 @@ DEFAULT_LEASE_SECONDS = 300
 Phase = Literal["queued", "running", "wake_pending", "delivered", "acked"]
 Stage = Literal["triage", "implement", "test", "review", "sign-off", "done"]
 STAGES: tuple[Stage, ...] = ("triage", "implement", "test", "review", "sign-off", "done")
-# Role names as stage presets: brief shape + skills + access, no role session.
+# Stage presets: brief shape + skills + access, no role session.
 STAGE_PRESETS: dict[str, dict[str, Any]] = {
     "triage": {
-        "preset": "researcher",
+        "preset": "triage helper",
         "access": "read",
         "skills": ["debugging"],
         "instruction": "Investigate and report evidence; no writes.",
     },
     "implement": {
-        "preset": "engineer",
+        "preset": "implement helper",
         "access": "write",
         "skills": [],
         "instruction": "Implement in your own worktree; report files changed.",
     },
     "test": {
-        "preset": "tester",
+        "preset": "test helper",
         "access": "read",
         "skills": [],
         "instruction": "Run tests and report exact results; no writes.",
     },
     "review": {
-        "preset": "reviewer",
+        "preset": "review helper",
         "access": "read",
         "skills": ["code-review"],
         "instruction": "Review only; you cannot approve or merge.",
@@ -89,6 +89,19 @@ STAGE_PRESETS: dict[str, dict[str, Any]] = {
     },
     "done": {"preset": "done", "access": "read", "skills": [], "instruction": "Closed."},
 }
+
+PRESET_ALIASES = {
+    "researcher": "triage helper",
+    "engineer": "implement helper",
+    "tester": "test helper",
+    "reviewer": "review helper",
+}
+
+
+def normalize_preset(preset: str) -> str:
+    """Current preset name; pre-rename slips keep working via aliases."""
+    return PRESET_ALIASES.get(preset, preset)
+
 
 # Legal transitions; anything else is rejected, never coerced.
 _TRANSITIONS: dict[str, frozenset[str]] = {
@@ -116,7 +129,7 @@ class TaskSlip:
     brief: str
     task_id: str = ""
     stage: Stage = "triage"
-    preset: str = "researcher"
+    preset: str = "triage helper"
     skills: list[str] = field(default_factory=list)
     access: Literal["read", "write"] = "read"
     phase: Phase = "queued"
@@ -171,7 +184,7 @@ class TaskSlip:
                 brief=str(raw["brief"]),
                 task_id=str(raw.get("task_id") or raw["id"]),
                 stage=raw.get("stage") if raw.get("stage") in STAGES else "triage",
-                preset=str(raw.get("preset") or "researcher"),
+                preset=normalize_preset(str(raw.get("preset") or "triage helper")),
                 skills=[str(x) for x in raw.get("skills", []) if isinstance(x, str)],
                 access="write" if raw.get("access") == "write" else "read",
                 phase=raw["phase"],
@@ -428,7 +441,7 @@ class TaskSlipService:
             brief=brief,
             task_id=task_id or uuid.uuid4().hex,
             stage=stage,
-            preset=preset or str(stage_preset["preset"]),
+            preset=normalize_preset(preset or str(stage_preset["preset"])),
             skills=list(skills) if skills is not None else list(stage_preset["skills"]),
             access=access or stage_preset["access"],
         )
@@ -592,7 +605,9 @@ class TaskSlipService:
             raise TaskSlipError(f"task slip {slip_id} not found")
         return slip
 
-    def _claim_and_spawn(self, project_id: str, slip_id: str) -> None:
+    def claim_for_spawn(self, project_id: str, slip_id: str) -> TaskSlip:
+        """Claim a queued slip for one spawn attempt; lease starts now."""
+
         def claim(book: TaskSlipBook, now: int) -> TaskSlip:
             slip = book.slips[slip_id]
             if slip.attempts >= MAX_ATTEMPTS:
@@ -602,17 +617,51 @@ class TaskSlipService:
             slip.transition("running", now)
             return slip
 
-        slip = self._store.update(project_id, claim, keep=slip_id)
+        return self._store.update(project_id, claim, keep=slip_id)
+
+    def release_claim(self, project_id: str, slip_id: str) -> TaskSlip:
+        """Claimed but no server spawn available: back to queued for attach."""
+        self._requeue(project_id, slip_id)
+        return self._get(project_id, slip_id)
+
+    def fail_spawn(self, project_id: str, slip_id: str, reason: str) -> TaskSlip:
+        """Spawn attempt failed: save fail result so the parent still wakes."""
+        return self.complete(project_id, slip_id, f"failed: {reason}")
+
+    def _claim_and_spawn(self, project_id: str, slip_id: str) -> None:
+        slip = self.claim_for_spawn(project_id, slip_id)
         worker = self._spawn(slip) if self._spawn is not None else None
         if worker is None:
-            self.complete(project_id, slip_id, "failed: no worker session could be spawned")
+            self.fail_spawn(project_id, slip_id, "no worker session could be spawned")
             return
+        self.attach_worker(project_id, slip_id, worker)
 
-        def attach(book: TaskSlipBook, now: int) -> None:
-            book.slips[slip_id].worker_session_id = worker
-            book.slips[slip_id].updated_at = now
+    def expire_leases(self, now: int | None = None) -> dict[str, Any]:
+        """Expire running leases: requeue for respawn, or fail-with-result.
 
-        self._store.update(project_id, attach, keep=slip_id)
+        Returns counts plus requeued slips so an async caller (the
+        notifications dispatcher) can respawn helpers itself.
+        """
+        now = now_epoch() if now is None else now
+        counts: dict[str, Any] = {"retried": 0, "failed": 0, "requeued": []}
+        for project_id in self._store.list_project_ids():
+            book = self._store.get_book(project_id)
+            for slip in list(book.slips.values()):
+                if (
+                    slip.phase == "running"
+                    and slip.lease_expires_at is not None
+                    and slip.lease_expires_at <= now
+                ):
+                    if slip.attempts < MAX_ATTEMPTS:
+                        self._requeue(project_id, slip.id)
+                        counts["retried"] += 1
+                        counts["requeued"].append(self._get(project_id, slip.id))
+                    else:
+                        self.complete(
+                            project_id, slip.id, "failed: worker lease expired, attempts exhausted"
+                        )
+                        counts["failed"] += 1
+        return counts
 
     def heartbeat(self, project_id: str, slip_id: str) -> None:
         def beat(book: TaskSlipBook, now: int) -> None:
@@ -652,25 +701,18 @@ class TaskSlipService:
         phase, so an already-delivered slip is never resent; a delivered
         but unacked slip returns to wake_pending only via ``redeliver``.
         """
-        now = now_epoch() if now is None else now
-        counts = {"retried": 0, "failed": 0, "delivered": 0, "pending": 0}
+        expired = self.expire_leases(now)
+        counts = {
+            "retried": expired["retried"],
+            "failed": expired["failed"],
+            "delivered": 0,
+            "pending": 0,
+        }
+        if self._spawn is not None:
+            for slip in expired["requeued"]:
+                self._claim_and_spawn(slip.project_id, slip.id)
+        # Without a spawn seam requeued slips stay queued for attach/respawn.
         for project_id in self._store.list_project_ids():
-            book = self._store.get_book(project_id)
-            for slip in list(book.slips.values()):
-                if (
-                    slip.phase == "running"
-                    and slip.lease_expires_at is not None
-                    and slip.lease_expires_at <= now
-                ):
-                    if slip.attempts < MAX_ATTEMPTS:
-                        self._requeue(project_id, slip.id)
-                        counts["retried"] += 1
-                        self._claim_and_spawn(project_id, slip.id)
-                    else:
-                        self.complete(
-                            project_id, slip.id, "failed: worker lease expired, attempts exhausted"
-                        )
-                        counts["failed"] += 1
             book = self._store.get_book(project_id)
             for slip in list(book.slips.values()):
                 if slip.phase != "wake_pending":

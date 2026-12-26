@@ -137,7 +137,7 @@ def test_task_list_groups_helpers_under_task_with_stage(db_uri: str) -> None:
     second = service.task_spawn(
         PROJECT, "lead", "implement", task_id=first.task_id, stage="implement"
     )
-    assert second.access == "write" and second.preset == "engineer"
+    assert second.access == "write" and second.preset == "implement helper"
     rows = service.task_list(PROJECT)
     assert len(rows) == 1
     assert rows[0]["title"] == "Fix CI" and rows[0]["stage"] == "triage"
@@ -177,3 +177,90 @@ def test_task_list_row_and_timeline_shape(db_uri: str) -> None:
     assert row["helper_count"] == 1
     assert [group["group"] for group in row["timeline"]] == ["MAIN", "HELPER 01"]
     assert row["timeline"][1]["steps"][-1]["label"] == "Report saved"
+
+
+def test_preset_rename_aliases(db_uri: str) -> None:
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
+    for stage, preset in [
+        ("triage", "triage helper"),
+        ("implement", "implement helper"),
+        ("test", "test helper"),
+        ("review", "review helper"),
+    ]:
+        slip = service.task_spawn(PROJECT, "lead", "brief", stage=stage)  # type: ignore[arg-type]
+        assert slip.preset == preset
+    # Old preset names normalize instead of leaking role names.
+    old = service.task_spawn(PROJECT, "lead", "brief", preset="engineer")
+    assert old.preset == "implement helper"
+    parsed = TaskSlip.parse({**old.document(), "preset": "reviewer"})
+    assert parsed is not None and parsed.preset == "review helper"
+
+
+def test_lease_expiry_without_spawn_stays_queued(db_uri: str) -> None:
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
+    slip = service.task_spawn(PROJECT, "lead", "brief")
+    service.attach_worker(PROJECT, slip.id, "helper-1")
+    lease = SqlAlchemyTaskSlipStore(db_uri).get_book(PROJECT).slips[slip.id].lease_expires_at
+    assert lease is not None
+    counts = service.scan_once(now=lease + 1)
+    assert counts["retried"] == 1 and counts["failed"] == 0
+    requeued = SqlAlchemyTaskSlipStore(db_uri).get_book(PROJECT).slips[slip.id]
+    # No spawn seam: queued for respawn/attach, not failed, worker cleared.
+    assert requeued.phase == "queued" and requeued.worker_session_id is None
+    # Respawn path: claim + attach a fresh helper, complete, wake, ack.
+    claimed = service.claim_for_spawn(PROJECT, slip.id)
+    assert claimed.phase == "running" and claimed.attempts == 2
+    service.attach_worker(PROJECT, slip.id, "helper-2")
+    assert service.complete_by_worker(PROJECT, "helper-2", "done") is not None
+
+
+def test_claim_release_and_fail_spawn(db_uri: str) -> None:
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
+    slip = service.task_spawn(PROJECT, "lead", "brief")
+    claimed = service.claim_for_spawn(PROJECT, slip.id)
+    assert claimed.phase == "running" and claimed.attempts == 1
+    released = service.release_claim(PROJECT, slip.id)
+    assert released.phase == "queued"
+    service.claim_for_spawn(PROJECT, slip.id)
+    failed = service.fail_spawn(PROJECT, slip.id, "create refused")
+    assert failed.phase == "wake_pending"
+    assert "failed: create refused" in (failed.result or "")
+
+
+def test_runtime_spawn_helper_session_builds_child_create() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from omnigent.factory.runtime import FactoryRuntime
+
+    captured: dict[str, object] = {}
+
+    async def create(request: object, user_id: str, body: object) -> object:
+        captured["user_id"] = user_id
+        captured["body"] = body
+        return SimpleNamespace(id="helper-session")
+
+    runtime = object.__new__(FactoryRuntime)
+    runtime._task_helper_app = SimpleNamespace(state=SimpleNamespace(session_create=create))
+    runtime.session_conversation = lambda session_id: SimpleNamespace(  # type: ignore[method-assign]
+        id=session_id, agent_id="agent-1"
+    )
+    runtime.project = lambda project_id: SimpleNamespace(id=project_id, user_id="owner-1")  # type: ignore[method-assign]
+    slip = TaskSlip(
+        id="slip-1",
+        project_id=PROJECT,
+        parent_session_id="lead-session",
+        brief="why is CI red?",
+        task_id="task-1",
+        preset="triage helper",
+        skills=["debugging"],
+    )
+    assert runtime.helper_spawn_available()
+    assert asyncio.run(runtime.spawn_helper_session(slip)) == "helper-session"
+    body = captured["body"]
+    assert captured["user_id"] == "owner-1"
+    assert body.agent_id == "agent-1"  # type: ignore[attr-defined]
+    assert body.parent_session_id == "lead-session"  # type: ignore[attr-defined]
+    assert body.project_id == PROJECT  # type: ignore[attr-defined]
+    text = body.initial_items[0].data["content"][0]["text"]  # type: ignore[attr-defined]
+    assert "triage helper" in text and "task_complete" in text

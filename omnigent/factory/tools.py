@@ -835,11 +835,11 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     service = _task_service(call)
     settings = await to_thread_joined(factory_settings, call.caller.project.config)
 
-    def spawn() -> dict[str, Any]:
-        from omnigent.factory.task_slip import STAGE_PRESETS, TaskSlipError
+    def create_slip() -> Any:
+        from omnigent.factory.task_slip import TaskSlipError
 
         try:
-            slip = service.task_spawn(
+            return service.task_spawn(
                 call.caller.project.id,
                 call.conversation.id,
                 arguments.brief,
@@ -852,25 +852,54 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             )
         except TaskSlipError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        preset = STAGE_PRESETS[arguments.stage]
-        return {
-            "task_id": slip.task_id,
-            "helper_id": slip.id,
-            "stage": slip.stage,
-            "preset": slip.preset,
-            "skills": slip.skills,
-            "access": slip.access,
-            "phase": slip.phase,
-            "next": (
-                "Spawn the helper session yourself (sys_session_send) with brief + "
-                f"preset instruction: {preset['instruction']} Then call "
-                "task_attach(task_id=helper_id, worker_session_id=<child session>). "
-                "The helper must call task_complete(result=...) before ending; "
-                "its report wakes you, then call task_ack(task_id=helper_id)."
-            ),
-        }
 
-    return await to_thread_joined(spawn)
+    slip = await to_thread_joined(create_slip)
+    # Server-side spawn: claim, create child helper session, attach. When
+    # unavailable the slip stays queued for Lead-spawn + task_attach.
+    worker: str | None = None
+    spawn_error: str | None = None
+    if call.factory.helper_spawn_available():
+        claimed = await to_thread_joined(service.claim_for_spawn, call.caller.project.id, slip.id)
+        try:
+            worker = await call.factory.spawn_helper_session(claimed)
+        except Exception as exc:  # noqa: BLE001 - create failed: fail-with-result, parent wakes
+            spawn_error = f"{type(exc).__name__}: {exc}"
+    if worker is not None:
+        slip = await to_thread_joined(
+            service.attach_worker, call.caller.project.id, slip.id, worker
+        )
+    elif spawn_error is not None:
+        slip = await to_thread_joined(
+            service.fail_spawn, call.caller.project.id, slip.id, spawn_error
+        )
+    elif worker is None and spawn_error is None and call.factory.helper_spawn_available():
+        # Claimed but parent/project/agent gone: release back to queued.
+        slip = await to_thread_joined(service.release_claim, call.caller.project.id, slip.id)
+    from omnigent.factory.task_slip import STAGE_PRESETS
+
+    preset = STAGE_PRESETS[arguments.stage]
+    return {
+        "task_id": slip.task_id,
+        "helper_id": slip.id,
+        "stage": slip.stage,
+        "preset": slip.preset,
+        "skills": slip.skills,
+        "access": slip.access,
+        "phase": slip.phase,
+        "worker_session_id": slip.worker_session_id,
+        "spawned_by_server": worker is not None,
+        "next": (
+            "Helper session spawned by server and attached; its report wakes "
+            "you, then call task_ack(task_id=helper_id)."
+            if worker is not None
+            else "Server spawn unavailable or failed; spawn the helper session "
+            "yourself (sys_session_send) with brief + preset instruction: "
+            f"{preset['instruction']} Then call task_attach(task_id=helper_id, "
+            "worker_session_id=<child session>). The helper must call "
+            "task_complete(result=...) before ending; its report wakes you, "
+            "then call task_ack(task_id=helper_id)."
+        ),
+    }
 
 
 async def _task_attach(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -1212,8 +1241,9 @@ TOOLS: tuple[_Tool, ...] = (
         "Spawn a dynamic helper task under you (Lead parent, no role session). "
         "Writes a durable slip first: task with stage triage|implement|test|review|"
         "sign-off, stage preset (brief shape + skills + read/write), helper limit "
-        "enforced. Then spawn the helper session yourself and task_attach it; its "
-        "report wakes you and you task_ack. Flag OMNIGENT_FACTORY_TASK_SLIP=1." + _SCOPE,
+        "enforced. Server spawns and attaches the helper session when it can; "
+        "otherwise spawn it yourself and task_attach. Its report wakes you and "
+        "you task_ack. Flag OMNIGENT_FACTORY_TASK_SLIP=1." + _SCOPE,
         _TaskSpawn,
         _task_spawn,
     ),

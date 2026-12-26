@@ -3967,6 +3967,7 @@ def create_app(
     )
     if app.state.factory is not None:
         app.state.factory.configure_slack_managers(app.state)
+        app.state.factory.configure_task_helpers(app)
     app.state.session_events = (
         session_events
         if session_events is not None

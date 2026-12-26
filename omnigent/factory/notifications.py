@@ -830,8 +830,30 @@ class FactoryNotifications:
         if not task_slip_enabled():
             return
         service = self._runtime.task_slip_service()
-        # Lease expiry/retry/fail-with-result; wakes delivered below, not in scan.
-        await asyncio.to_thread(service.scan_once)
+        # Lease expiry: requeue, respawn server-side when available, else the
+        # slip stays queued for Lead attach. Exhausted attempts fail-with-result.
+        expired = await asyncio.to_thread(service.expire_leases)
+        if self._runtime.helper_spawn_available():
+            for slip in expired["requeued"]:
+                claimed = await asyncio.to_thread(
+                    service.claim_for_spawn, slip.project_id, slip.id
+                )
+                try:
+                    worker = await self._runtime.spawn_helper_session(claimed)
+                except Exception as exc:  # noqa: BLE001 - respawn failed: fail-with-result
+                    await asyncio.to_thread(
+                        service.fail_spawn,
+                        slip.project_id,
+                        slip.id,
+                        f"respawn failed: {type(exc).__name__}: {exc}",
+                    )
+                    continue
+                if worker is not None:
+                    await asyncio.to_thread(
+                        service.attach_worker, slip.project_id, slip.id, worker
+                    )
+                else:
+                    await asyncio.to_thread(service.release_claim, slip.project_id, slip.id)
         for slip in await asyncio.to_thread(service.pending_wakes):
             parent = await asyncio.to_thread(
                 self._runtime.session_conversation, slip.parent_session_id

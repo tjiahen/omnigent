@@ -41,6 +41,7 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
+from omnigent.factory.task_slip import task_slip_enabled
 from omnigent.factory.work_rules import (
     MAX_APPROVALS,
     OWNER_CONFIRMATION_KEY,
@@ -129,6 +130,8 @@ def settings_view(
         "review_stage": reviewed.id if reviewed is not None else None,
         "work_rules": rules.document(),
         "permission_level": caller.level,
+        # Lead+stage+helper task list; live env flag, off adds no UI/load.
+        "task_slips_enabled": task_slip_enabled(),
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
         "ticket_filters": True,
@@ -218,6 +221,15 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             response.headers["Cache-Control"] = "no-store"
             response.headers["Access-Control-Expose-Headers"] = "ETag"
         return settings
+
+    @router.get("/projects/{project_id}/factory/tasks")
+    async def get_factory_tasks(request: Request, caller: reader) -> dict[str, Any]:
+        """Task-list rows + MAIN/HELPER timelines (flag-gated, no board columns)."""
+        if not task_slip_enabled():
+            raise not_found()
+        factory = factory_for(request, caller.project.user_id)
+        tasks = await asyncio.to_thread(factory.task_slip_service().task_list, caller.project.id)
+        return {"tasks": tasks}
 
     @router.get("/projects/{project_id}/factory/connections")
     async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:

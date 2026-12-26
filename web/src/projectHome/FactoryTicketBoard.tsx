@@ -36,6 +36,7 @@ import {
   ChevronsRightLeftIcon,
   HouseIcon,
   PanelsTopLeftIcon,
+  ListChecksIcon,
   ScrollTextIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -100,6 +101,7 @@ import {
 } from "./factoryTicketFilters";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
+import { FactoryTaskList } from "./FactoryTaskList";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
@@ -418,7 +420,12 @@ function FactoryProjectHome({
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "rules" &&
     !composerOpen;
-  const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
+  const tasksOpen =
+    sessionPanelId === null &&
+    settings.data?.task_slips_enabled === true &&
+    searchParams.get("tab") === "tasks" &&
+    !composerOpen;
+  const selectedView = homeOpen ? "home" : tasksOpen ? "tasks" : rulesOpen ? "rules" : "board";
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
@@ -472,7 +479,7 @@ function FactoryProjectHome({
   const mainAreaVisible =
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
-  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen || tasksOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -546,7 +553,7 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
-  function viewHref(view: "home" | "board" | "rules") {
+  function viewHref(view: "home" | "board" | "tasks" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else {
@@ -893,6 +900,9 @@ function FactoryProjectHome({
                       [
                         ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
+                        ...(settings.data.task_slips_enabled === true
+                          ? ([["tasks", "Tasks", ListChecksIcon]] as const)
+                          : []),
                         ["rules", "Config", ScrollTextIcon],
                       ] as const
                     ).map(([view, label, Icon]) => (
@@ -924,6 +934,12 @@ function FactoryProjectHome({
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
                     onUnlink={() => unlinkHomeSpace.mutate()}
                   />
+                ) : null
+              }
+              tasksOpen={tasksOpen}
+              tasksView={
+                settings.data.task_slips_enabled === true ? (
+                  <FactoryTaskList projectId={projectId} />
                 ) : null
               }
               rulesOpen={rulesOpen}
@@ -1150,6 +1166,8 @@ export function FactoryTicketBoard({
   viewNavigation,
   homeOpen = false,
   homeView = null,
+  tasksOpen = false,
+  tasksView = null,
   rulesOpen,
   rulesView,
   projectId,
@@ -1188,6 +1206,8 @@ export function FactoryTicketBoard({
   viewNavigation: ReactNode;
   homeOpen?: boolean;
   homeView?: ReactNode;
+  tasksOpen?: boolean;
+  tasksView?: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
   searchQuery: string;
@@ -1534,7 +1554,7 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
-  const tabOpen = homeOpen || rulesOpen;
+  const tabOpen = homeOpen || rulesOpen || tasksOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
@@ -1660,6 +1680,9 @@ export function FactoryTicketBoard({
       </div>
       <div hidden={!homeOpen} className={homeOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {homeView}
+      </div>
+      <div hidden={!tasksOpen} className={tasksOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        {tasksView}
       </div>
       <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {rulesView}
