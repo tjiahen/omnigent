@@ -1,0 +1,807 @@
+"""Durable task slips: queue/wake statechart for task-first Factory (slice 1).
+
+A slip is the record that a Lead parent session
+delegated one unit of work and is owed a report. Lifecycle:
+
+    queued -> running -> wake_pending -> delivered -> acked
+    running --lease expiry--> queued (retry) or wake_pending (fail result)
+
+Result is persisted before any wake is attempted (outbox pattern): the
+dispatcher only delivers slips already in ``wake_pending``, dedupes by
+task id, and redelivers until the parent acks. Restart is a self-loop:
+scanners rescan ``wake_pending`` and expired leases from the store.
+
+Storage follows the ``seen.py`` convention: one JSON document per project
+in the shared ``preferences`` table, so slice 1 needs no migration. The
+document is bounded; terminal acked slips are pruned oldest-first.
+
+Spawn and wake delivery are seams. The server spawn callback creates a
+child helper session; without one, slips stay ``queued`` for the Lead to
+attach a helper it spawned itself. Without a wake sender, slips stay
+``wake_pending`` rather than pretending delivery.
+Gated by ``OMNIGENT_FACTORY_TASK_SLIP=1``; off by default.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from sqlalchemy import select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import SqlPreference, current_workspace_id
+from omnigent.db.utils import (
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    now_epoch,
+    run_write_transaction,
+)
+
+TASK_SLIP_KEY_PREFIX = "factory_task_slips:"
+TASK_SLIP_VERSION = 2
+TASK_SLIPS_MAX = 200
+TASK_SLIP_VALUE_MAX_BYTES = 256 * 1024
+MAX_ATTEMPTS = 2
+DEFAULT_LEASE_SECONDS = 300
+
+Phase = Literal["queued", "running", "wake_pending", "delivered", "acked"]
+Stage = Literal["triage", "implement", "test", "review", "sign-off", "done"]
+STAGES: tuple[Stage, ...] = ("triage", "implement", "test", "review", "sign-off", "done")
+# Stage presets: brief shape + skills + access, no role session.
+STAGE_PRESETS: dict[str, dict[str, Any]] = {
+    "triage": {
+        "preset": "triage helper",
+        "access": "read",
+        "skills": ["debugging"],
+        "instruction": "Investigate and report evidence; no writes.",
+    },
+    "implement": {
+        "preset": "implement helper",
+        "access": "write",
+        "skills": [],
+        "instruction": "Implement in your own worktree; report files changed.",
+    },
+    "test": {
+        "preset": "test helper",
+        "access": "read",
+        "skills": [],
+        "instruction": "Run tests and report exact results; no writes.",
+    },
+    "review": {
+        "preset": "review helper",
+        "access": "read",
+        "skills": ["code-review"],
+        "instruction": "Review only; you cannot approve or merge.",
+    },
+    "sign-off": {
+        "preset": "sign-off",
+        "access": "read",
+        "skills": [],
+        "instruction": "Prepare evidence for human sign-off on exact SHA.",
+    },
+    "done": {"preset": "done", "access": "read", "skills": [], "instruction": "Closed."},
+}
+
+PRESET_ALIASES = {
+    "researcher": "triage helper",
+    "engineer": "implement helper",
+    "tester": "test helper",
+    "reviewer": "review helper",
+}
+
+
+def normalize_preset(preset: str) -> str:
+    """Current preset name; pre-rename slips keep working via aliases."""
+    return PRESET_ALIASES.get(preset, preset)
+
+
+# Legal transitions; anything else is rejected, never coerced.
+_TRANSITIONS: dict[str, frozenset[str]] = {
+    "queued": frozenset({"running"}),
+    "running": frozenset({"queued", "wake_pending"}),
+    "wake_pending": frozenset({"delivered"}),
+    "delivered": frozenset({"acked", "wake_pending"}),
+    "acked": frozenset(),
+}
+
+
+class TaskSlipError(ValueError):
+    """A slip transition or field the statechart forbids."""
+
+
+def task_slip_enabled() -> bool:
+    return os.environ.get("OMNIGENT_FACTORY_TASK_SLIP") == "1"
+
+
+@dataclass
+class TaskSlip:
+    id: str
+    project_id: str
+    parent_session_id: str
+    brief: str
+    task_id: str = ""
+    stage: Stage = "triage"
+    preset: str = "triage helper"
+    skills: list[str] = field(default_factory=list)
+    access: Literal["read", "write"] = "read"
+    phase: Phase = "queued"
+    attempts: int = 0
+    worker_session_id: str | None = None
+    lease_expires_at: int | None = None
+    result: str | None = None
+    created_at: int = 0
+    updated_at: int = 0
+    delivered_at: int | None = None
+    acked_at: int | None = None
+
+    def transition(self, to: Phase, now: int) -> None:
+        if to not in _TRANSITIONS[self.phase]:
+            raise TaskSlipError(f"illegal task slip transition {self.phase} -> {to}")
+        if to in ("wake_pending", "delivered", "acked") and self.result is None:
+            raise TaskSlipError("result must be saved before wake")
+        self.phase = to
+        self.updated_at = now
+
+    def document(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "project_id": self.project_id,
+            "parent_session_id": self.parent_session_id,
+            "brief": self.brief,
+            "task_id": self.task_id or self.id,
+            "stage": self.stage,
+            "preset": self.preset,
+            "skills": list(self.skills),
+            "access": self.access,
+            "phase": self.phase,
+            "attempts": self.attempts,
+            "worker_session_id": self.worker_session_id,
+            "lease_expires_at": self.lease_expires_at,
+            "result": self.result,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "delivered_at": self.delivered_at,
+            "acked_at": self.acked_at,
+        }
+
+    @classmethod
+    def parse(cls, raw: Any) -> TaskSlip | None:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            slip = cls(
+                id=str(raw["id"]),
+                project_id=str(raw["project_id"]),
+                parent_session_id=str(raw["parent_session_id"]),
+                brief=str(raw["brief"]),
+                task_id=str(raw.get("task_id") or raw["id"]),
+                stage=raw.get("stage") if raw.get("stage") in STAGES else "triage",
+                preset=normalize_preset(str(raw.get("preset") or "triage helper")),
+                skills=[str(x) for x in raw.get("skills", []) if isinstance(x, str)],
+                access="write" if raw.get("access") == "write" else "read",
+                phase=raw["phase"],
+                attempts=int(raw["attempts"]),
+                worker_session_id=raw.get("worker_session_id"),
+                lease_expires_at=raw.get("lease_expires_at"),
+                result=raw.get("result"),
+                created_at=int(raw["created_at"]),
+                updated_at=int(raw["updated_at"]),
+                delivered_at=raw.get("delivered_at"),
+                acked_at=raw.get("acked_at"),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        if slip.phase not in _TRANSITIONS or slip.attempts > MAX_ATTEMPTS:
+            return None
+        if slip.phase in ("wake_pending", "delivered", "acked") and slip.result is None:
+            return None
+        return slip
+
+
+@dataclass
+class TaskRecord:
+    """Ticket-as-task record; helpers (slips) hang under it, stage is the gate.
+
+    Linked to a board ticket by id when Lead passes task_id=ticket id;
+    stored in the preference row, no ticket table change.
+    """
+
+    id: str
+    project_id: str
+    parent_session_id: str
+    title: str
+    stage: Stage = "triage"
+    # Each step: {"from_stage", "to_stage", "detail"}; legacy rows parse as detail-only.
+    evidence: list[dict[str, str]] = field(default_factory=list)
+    signoff_sha: str | None = None
+    created_at: int = 0
+    updated_at: int = 0
+
+    def document(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "project_id": self.project_id,
+            "parent_session_id": self.parent_session_id,
+            "title": self.title,
+            "stage": self.stage,
+            "evidence": [dict(step) for step in self.evidence],
+            "signoff_sha": self.signoff_sha,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def parse(cls, raw: Any) -> TaskRecord | None:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            record = cls(
+                id=str(raw["id"]),
+                project_id=str(raw["project_id"]),
+                parent_session_id=str(raw["parent_session_id"]),
+                title=str(raw["title"]),
+                stage=raw.get("stage") if raw.get("stage") in STAGES else "triage",
+                evidence=[
+                    {
+                        "from_stage": str(x.get("from_stage", "")),
+                        "to_stage": str(x.get("to_stage", "")),
+                        "detail": str(x.get("detail", "")),
+                    }
+                    if isinstance(x, dict)
+                    else {"from_stage": "", "to_stage": "", "detail": str(x)}
+                    for x in raw.get("evidence", [])
+                    if isinstance(x, (dict, str))
+                ],
+                signoff_sha=raw.get("signoff_sha"),
+                created_at=int(raw["created_at"]),
+                updated_at=int(raw["updated_at"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        return record
+
+
+@dataclass
+class TaskSlipBook:
+    """All slips for one project, as stored in its preference row."""
+
+    slips: dict[str, TaskSlip] = field(default_factory=dict)
+    tasks: dict[str, TaskRecord] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, raw: str | None) -> TaskSlipBook:
+        try:
+            value = json.loads(raw) if raw else {}
+        except ValueError:
+            value = {}
+        if not isinstance(value, dict) or value.get("v") not in (1, TASK_SLIP_VERSION):
+            return cls()
+        slips = {}
+        for item in value.get("slips", []):
+            slip = TaskSlip.parse(item)
+            if slip is not None:
+                slips[slip.id] = slip
+        tasks = {}
+        for item in value.get("tasks", []):
+            record = TaskRecord.parse(item)
+            if record is not None:
+                tasks[record.id] = record
+        # v1 slips predate task records: synthesize one task per slip.
+        for slip in slips.values():
+            tasks.setdefault(
+                slip.task_id,
+                TaskRecord(
+                    id=slip.task_id,
+                    project_id=slip.project_id,
+                    parent_session_id=slip.parent_session_id,
+                    title=slip.brief[:120],
+                    stage=slip.stage,
+                    created_at=slip.created_at,
+                    updated_at=slip.updated_at,
+                ),
+            )
+        return cls(slips=slips, tasks=tasks)
+
+    def serialized(self) -> str:
+        return json.dumps(
+            {
+                "v": TASK_SLIP_VERSION,
+                "tasks": [t.document() for t in self.tasks.values()],
+                "slips": [s.document() for s in self.slips.values()],
+            },
+            separators=(",", ":"),
+        )
+
+    def fit(self, *, keep: str | None = None) -> None:
+        """Bound count/size by pruning oldest acked slips first, never *keep*."""
+        while len(self.slips) > TASK_SLIPS_MAX or (
+            len(self.serialized().encode()) > TASK_SLIP_VALUE_MAX_BYTES
+        ):
+            acked = sorted(
+                (s for s in self.slips.values() if s.phase == "acked" and s.id != keep),
+                key=lambda s: s.updated_at,
+            )
+            if not acked:
+                raise TaskSlipError("task slip store full of unacked slips")
+            del self.slips[acked[0].id]
+
+
+def _key(project_id: str) -> str:
+    return f"{TASK_SLIP_KEY_PREFIX}{project_id}"
+
+
+class SqlAlchemyTaskSlipStore:
+    """Per-project slip books in the shared ``preferences`` table (seen.py pattern)."""
+
+    def __init__(self, storage_location: str) -> None:
+        engine = get_or_create_engine(storage_location)
+        self._session = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.factory.task_slip"
+        )
+        self._session_immediate = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.factory.task_slip", immediate=True
+        )
+
+    def get_book(self, project_id: str) -> TaskSlipBook:
+        with self._session("select_factory_task_slips") as session:
+            row = session.get(SqlPreference, (current_workspace_id(), "", _key(project_id)))
+            return TaskSlipBook.parse(row.value if row is not None else None)
+
+    def update(
+        self,
+        project_id: str,
+        change: Callable[[TaskSlipBook, int], Any],
+        *,
+        keep: str | None = None,
+    ) -> Any:
+        key = _key(project_id)
+
+        def write(session: Session) -> Any:
+            values = {
+                "workspace_id": current_workspace_id(),
+                "user_id": "",
+                "key": key,
+                "value": TaskSlipBook().serialized(),
+            }
+            dialect = session.get_bind().dialect.name
+            if dialect == "mysql":
+                insert = mysql_insert(SqlPreference).values(**values)
+                stmt: Any = insert.on_duplicate_key_update(key=SqlPreference.__table__.c.key)
+            elif dialect == "sqlite":
+                stmt = sqlite_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+            else:
+                stmt = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+            session.execute(stmt)
+            row = session.get(
+                SqlPreference, (current_workspace_id(), "", key), with_for_update=True
+            )
+            assert row is not None
+            book = TaskSlipBook.parse(row.value)
+            result = change(book, now_epoch())
+            book.fit(keep=keep)
+            row.value = book.serialized()
+            return result
+
+        return run_write_transaction(self._session_immediate, "update_factory_task_slips", write)
+
+    def list_project_ids(self) -> list[str]:
+        """Projects with slip rows; the restart scanner's work list."""
+        with self._session("list_factory_task_slip_projects") as session:
+            keys = session.execute(
+                select(SqlPreference.key).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == "",
+                    SqlPreference.key.like(f"{TASK_SLIP_KEY_PREFIX}%"),
+                )
+            ).scalars()
+            return [k.removeprefix(TASK_SLIP_KEY_PREFIX) for k in keys]
+
+
+# Seams supplied by the caller: spawn a helper session for a slip, and
+# deliver a wake message to the parent session. Both return success.
+SpawnFn = Callable[[TaskSlip], str | None]  # -> worker session id
+WakeFn = Callable[[TaskSlip, str], bool]  # (slip, message) -> delivered
+
+
+class TaskSlipService:
+    """Queue/wake operations over the slip store. Flag-gated by caller."""
+
+    def __init__(
+        self,
+        store: SqlAlchemyTaskSlipStore,
+        *,
+        spawn: SpawnFn | None = None,
+        send_wake: WakeFn | None = None,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    ) -> None:
+        self._store = store
+        self._spawn = spawn
+        self._send_wake = send_wake
+        self._lease_seconds = lease_seconds
+
+    def task_spawn(
+        self,
+        project_id: str,
+        parent_session_id: str,
+        brief: str,
+        *,
+        access: Literal["read", "write"] | None = None,
+        task_id: str | None = None,
+        title: str | None = None,
+        stage: Stage = "triage",
+        skills: list[str] | None = None,
+        preset: str | None = None,
+        max_helpers: int | None = None,
+    ) -> TaskSlip:
+        """Write task + slip first, then spawn; spawn failure fails with result.
+
+        Without a spawn seam the slip stays queued for ``attach_worker``
+        (the Lead spawns the helper session, then attaches it).
+        """
+        if stage not in STAGES:
+            raise TaskSlipError(f"unknown stage {stage!r}")
+        stage_preset = STAGE_PRESETS[stage]
+        slip = TaskSlip(
+            id=uuid.uuid4().hex,
+            project_id=project_id,
+            parent_session_id=parent_session_id,
+            brief=brief,
+            task_id=task_id or uuid.uuid4().hex,
+            stage=stage,
+            preset=normalize_preset(preset or str(stage_preset["preset"])),
+            skills=list(skills) if skills is not None else list(stage_preset["skills"]),
+            access=access or stage_preset["access"],
+        )
+
+        def add(book: TaskSlipBook, now: int) -> TaskSlip:
+            if max_helpers is not None:
+                active = sum(
+                    1
+                    for other in book.slips.values()
+                    if other.parent_session_id == parent_session_id
+                    and other.phase in ("queued", "running")
+                )
+                if active >= max_helpers:
+                    raise TaskSlipError(f"helper limit {max_helpers} reached")
+            slip.created_at = slip.updated_at = now
+            book.tasks.setdefault(
+                slip.task_id,
+                TaskRecord(
+                    id=slip.task_id,
+                    project_id=project_id,
+                    parent_session_id=parent_session_id,
+                    title=(title or brief)[:120],
+                    stage=stage,
+                    created_at=now,
+                    updated_at=now,
+                ),
+            )
+            book.slips[slip.id] = slip
+            return slip
+
+        self._store.update(project_id, add, keep=slip.id)
+        if self._spawn is not None:
+            self._claim_and_spawn(project_id, slip.id)
+        return self._get(project_id, slip.id)
+
+    def attach_worker(self, project_id: str, slip_id: str, worker_session_id: str) -> TaskSlip:
+        """Record the helper session the Lead spawned; starts the lease."""
+
+        def attach(book: TaskSlipBook, now: int) -> TaskSlip:
+            slip = book.slips[slip_id]
+            if slip.phase == "queued":
+                slip.attempts += 1
+                slip.transition("running", now)
+            elif slip.phase != "running":
+                raise TaskSlipError(f"cannot attach worker to {slip.phase} slip")
+            slip.worker_session_id = worker_session_id
+            slip.lease_expires_at = now + self._lease_seconds
+            slip.updated_at = now
+            return slip
+
+        return self._store.update(project_id, attach, keep=slip_id)
+
+    def complete_by_worker(
+        self, project_id: str, worker_session_id: str, result: str
+    ) -> TaskSlip | None:
+        """Completion hook: helper end/fail saves result before wake."""
+        book = self._store.get_book(project_id)
+        for slip in book.slips.values():
+            if slip.worker_session_id == worker_session_id and slip.phase == "running":
+                return self.complete(project_id, slip.id, result)
+        return None
+
+    def advance_stage(
+        self,
+        project_id: str,
+        task_id: str,
+        evidence: str,
+        *,
+        actor_kind: Literal["lead", "helper", "human"] = "lead",
+        sha: str | None = None,
+    ) -> TaskRecord:
+        """Move one stage forward on evidence; sign-off -> done is human + exact SHA."""
+        if not evidence.strip():
+            raise TaskSlipError("stage advance needs evidence")
+
+        def advance(book: TaskSlipBook, now: int) -> TaskRecord:
+            record = book.tasks.get(task_id)
+            if record is None:
+                raise TaskSlipError(f"task {task_id} not found")
+            index = STAGES.index(record.stage)
+            if index >= len(STAGES) - 1:
+                raise TaskSlipError("task already done")
+            nxt = STAGES[index + 1]
+            if record.stage == "sign-off":
+                if actor_kind != "human":
+                    raise TaskSlipError("sign-off to done needs a human; helpers never approve")
+                if not sha:
+                    raise TaskSlipError("sign-off needs the exact SHA")
+                record.signoff_sha = sha
+            record.evidence.append(
+                {"from_stage": record.stage, "to_stage": nxt, "detail": evidence}
+            )
+            record.stage = nxt
+            record.updated_at = now
+            for slip in book.slips.values():
+                if slip.task_id == task_id:
+                    slip.stage = nxt
+            return record
+
+        return self._store.update(project_id, advance)
+
+    def task_list(self, project_id: str) -> list[dict[str, Any]]:
+        """Ticket-task rows + detail timeline, Muse/Duet task shape.
+
+        Row: title, stage chip, one-line status, helper count, updated time.
+        Detail: timeline grouped MAIN (Lead stage/evidence steps) then one
+        group per helper with its phase steps.
+        """
+        book = self._store.get_book(project_id)
+        rows = []
+        for record in sorted(book.tasks.values(), key=lambda r: -r.updated_at):
+            slips = sorted(
+                (s for s in book.slips.values() if s.task_id == record.id),
+                key=lambda s: s.created_at,
+            )
+            helpers = [s.document() for s in slips]
+            running = [s for s in slips if s.phase in ("queued", "running")]
+            waiting = [s for s in slips if s.phase in ("wake_pending", "delivered")]
+            if record.stage == "done":
+                status = "Done"
+            elif record.stage == "sign-off":
+                status = "Ready for sign-off"
+            elif waiting:
+                status = "Ready for review"
+            elif running:
+                status = f"{record.stage} running"
+            else:
+                status = record.stage
+            timeline = [
+                {
+                    "group": "MAIN",
+                    "steps": [
+                        {
+                            "label": (
+                                f"Stage: {step['from_stage']} -> {step['to_stage']}"
+                                if step["from_stage"]
+                                else f"Stage: {record.stage}"
+                            ),
+                            "detail": step["detail"],
+                        }
+                        for step in record.evidence
+                    ]
+                    or [{"label": f"Stage: {record.stage}", "detail": record.title}],
+                }
+            ]
+            for index, slip in enumerate(slips, start=1):
+                steps = [{"label": f"{slip.preset} helper spawned", "detail": slip.brief}]
+                if slip.worker_session_id:
+                    steps.append({"label": "Helper running", "detail": slip.worker_session_id})
+                if slip.result:
+                    steps.append({"label": "Report saved", "detail": slip.result})
+                if slip.acked_at:
+                    steps.append({"label": "Parent acked", "detail": slip.id})
+                timeline.append({"group": f"HELPER {index:02d}", "steps": steps})
+            rows.append(
+                {
+                    **record.document(),
+                    "stage_chip": record.stage,
+                    "status_line": status,
+                    "helper_count": len(helpers),
+                    "helpers": helpers,
+                    "timeline": timeline,
+                }
+            )
+        return rows
+
+    def _get(self, project_id: str, slip_id: str) -> TaskSlip:
+        slip = self._store.get_book(project_id).slips.get(slip_id)
+        if slip is None:
+            raise TaskSlipError(f"task slip {slip_id} not found")
+        return slip
+
+    def claim_for_spawn(self, project_id: str, slip_id: str) -> TaskSlip:
+        """Claim a queued slip for one spawn attempt; lease starts now."""
+
+        def claim(book: TaskSlipBook, now: int) -> TaskSlip:
+            slip = book.slips[slip_id]
+            if slip.attempts >= MAX_ATTEMPTS:
+                raise TaskSlipError("task slip attempts exhausted")
+            slip.attempts += 1
+            slip.lease_expires_at = now + self._lease_seconds
+            slip.transition("running", now)
+            return slip
+
+        return self._store.update(project_id, claim, keep=slip_id)
+
+    def release_claim(self, project_id: str, slip_id: str) -> TaskSlip:
+        """Claimed but no server spawn available: back to queued for attach."""
+        self._requeue(project_id, slip_id)
+        return self._get(project_id, slip_id)
+
+    def fail_spawn(self, project_id: str, slip_id: str, reason: str) -> TaskSlip:
+        """Spawn attempt failed: save fail result so the parent still wakes."""
+        return self.complete(project_id, slip_id, f"failed: {reason}")
+
+    def _claim_and_spawn(self, project_id: str, slip_id: str) -> None:
+        slip = self.claim_for_spawn(project_id, slip_id)
+        worker = self._spawn(slip) if self._spawn is not None else None
+        if worker is None:
+            self.fail_spawn(project_id, slip_id, "no worker session could be spawned")
+            return
+        self.attach_worker(project_id, slip_id, worker)
+
+    def expire_leases(self, now: int | None = None) -> dict[str, Any]:
+        """Expire running leases: requeue for respawn, or fail-with-result.
+
+        Returns counts plus requeued slips so an async caller (the
+        notifications dispatcher) can respawn helpers itself.
+        """
+        now = now_epoch() if now is None else now
+        counts: dict[str, Any] = {"retried": 0, "failed": 0, "requeued": []}
+        for project_id in self._store.list_project_ids():
+            book = self._store.get_book(project_id)
+            for slip in list(book.slips.values()):
+                if (
+                    slip.phase == "running"
+                    and slip.lease_expires_at is not None
+                    and slip.lease_expires_at <= now
+                ):
+                    if slip.attempts < MAX_ATTEMPTS:
+                        self._requeue(project_id, slip.id)
+                        counts["retried"] += 1
+                        counts["requeued"].append(self._get(project_id, slip.id))
+                    else:
+                        self.complete(
+                            project_id, slip.id, "failed: worker lease expired, attempts exhausted"
+                        )
+                        counts["failed"] += 1
+        return counts
+
+    def heartbeat(self, project_id: str, slip_id: str) -> None:
+        def beat(book: TaskSlipBook, now: int) -> None:
+            slip = book.slips[slip_id]
+            if slip.phase != "running":
+                raise TaskSlipError(f"heartbeat for {slip.phase} slip")
+            slip.lease_expires_at = now + self._lease_seconds
+            slip.updated_at = now
+
+        self._store.update(project_id, beat, keep=slip_id)
+
+    def complete(self, project_id: str, slip_id: str, result: str) -> TaskSlip:
+        """Persist result and enter wake_pending in one write (outbox)."""
+
+        def finish(book: TaskSlipBook, now: int) -> TaskSlip:
+            slip = book.slips[slip_id]
+            slip.result = result
+            slip.lease_expires_at = None
+            slip.transition("wake_pending", now)
+            return slip
+
+        return self._store.update(project_id, finish, keep=slip_id)
+
+    def ack(self, project_id: str, slip_id: str) -> TaskSlip:
+        def acknowledge(book: TaskSlipBook, now: int) -> TaskSlip:
+            slip = book.slips[slip_id]
+            slip.transition("acked", now)  # illegal unless delivered
+            slip.acked_at = now
+            return slip
+
+        return self._store.update(project_id, acknowledge, keep=slip_id)
+
+    def scan_once(self, now: int | None = None) -> dict[str, int]:
+        """One dispatcher pass: expire leases, deliver pending wakes.
+
+        Safe to run after restart and repeatedly: delivery dedupes by slip
+        phase, so an already-delivered slip is never resent; a delivered
+        but unacked slip returns to wake_pending only via ``redeliver``.
+        """
+        expired = self.expire_leases(now)
+        counts = {
+            "retried": expired["retried"],
+            "failed": expired["failed"],
+            "delivered": 0,
+            "pending": 0,
+        }
+        if self._spawn is not None:
+            for slip in expired["requeued"]:
+                self._claim_and_spawn(slip.project_id, slip.id)
+        # Without a spawn seam requeued slips stay queued for attach/respawn.
+        for project_id in self._store.list_project_ids():
+            book = self._store.get_book(project_id)
+            for slip in list(book.slips.values()):
+                if slip.phase != "wake_pending":
+                    continue
+                if self._deliver(project_id, slip):
+                    counts["delivered"] += 1
+                else:
+                    counts["pending"] += 1
+        return counts
+
+    def _requeue(self, project_id: str, slip_id: str) -> None:
+        def requeue(book: TaskSlipBook, now: int) -> None:
+            slip = book.slips[slip_id]
+            slip.lease_expires_at = None
+            slip.worker_session_id = None
+            slip.transition("queued", now)
+
+        self._store.update(project_id, requeue, keep=slip_id)
+
+    def _deliver(self, project_id: str, slip: TaskSlip) -> bool:
+        if self._send_wake is None:
+            return False
+        message = (
+            f"[task {slip.task_id} stage {slip.stage} helper {slip.id}] "
+            f"report for parent session {slip.parent_session_id}:\n{slip.result}\n"
+            f"Ack with task_ack(task_id={slip.id})."
+        )
+        if not self._send_wake(slip, message):
+            return False
+
+        def mark(book: TaskSlipBook, now: int) -> None:
+            current = book.slips[slip.id]
+            if current.phase == "wake_pending":  # dedupe concurrent dispatch
+                current.transition("delivered", now)
+                current.delivered_at = now
+
+        self._store.update(project_id, mark, keep=slip.id)
+        return True
+
+    def pending_wakes(self) -> list[TaskSlip]:
+        """Slips awaiting wake delivery, across projects (dispatcher work list)."""
+        wakes = []
+        for project_id in self._store.list_project_ids():
+            wakes.extend(
+                slip
+                for slip in self._store.get_book(project_id).slips.values()
+                if slip.phase == "wake_pending"
+            )
+        return wakes
+
+    def mark_delivered(self, project_id: str, slip_id: str) -> None:
+        def mark(book: TaskSlipBook, now: int) -> None:
+            slip = book.slips[slip_id]
+            if slip.phase == "wake_pending":
+                slip.transition("delivered", now)
+                slip.delivered_at = now
+
+        self._store.update(project_id, mark, keep=slip_id)
+
+    def redeliver_unacked(self, project_id: str, slip_id: str) -> None:
+        """Parent never acked (e.g. restarted): return slip to wake_pending."""
+
+        def reset(book: TaskSlipBook, now: int) -> None:
+            slip = book.slips[slip_id]
+            slip.transition("wake_pending", now)
+            slip.delivered_at = None
+
+        self._store.update(project_id, reset, keep=slip_id)
