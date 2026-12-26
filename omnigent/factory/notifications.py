@@ -520,12 +520,17 @@ class FactoryNotifications:
     def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
         """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
         self._enabled = turn_end_enabled
+        self._stops = [
+            self._runtime.on_turn_end(
+                self._task_slip_turn_end, enabled=lambda: True, eligible=turn_end_enabled
+            )
+        ]
         if self._owned_projects is not None:
             # Local writes are already durable. Coalesce them into the next scheduled pass.
             self._task = asyncio.create_task(self._poll_projects(), name="factory-notifications")
             return
         self._loop = asyncio.get_running_loop()
-        self._stops = [
+        self._stops += [
             self._runtime.on_ticket_events(lambda _change: self.wake()),
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
@@ -818,6 +823,73 @@ class FactoryNotifications:
                 del self._poll_delivery_tasks[task]
                 task.cancel()
 
+    async def _task_slip_pass(self) -> None:
+        """Deliver pending task-slip wakes to parent sessions (flag-gated, no load off)."""
+        from omnigent.factory.task_slip import task_slip_enabled
+
+        if not task_slip_enabled():
+            return
+        service = self._runtime.task_slip_service()
+        # Lease expiry: requeue, respawn server-side when available, else the
+        # slip stays queued for Lead attach. Exhausted attempts fail-with-result.
+        expired = await asyncio.to_thread(service.expire_leases)
+        if self._runtime.helper_spawn_available():
+            for slip in expired["requeued"]:
+                claimed = await asyncio.to_thread(
+                    service.claim_for_spawn, slip.project_id, slip.id
+                )
+                try:
+                    worker = await self._runtime.spawn_helper_session(claimed)
+                except Exception as exc:  # noqa: BLE001 - respawn failed: fail-with-result
+                    await asyncio.to_thread(
+                        service.fail_spawn,
+                        slip.project_id,
+                        slip.id,
+                        f"respawn failed: {type(exc).__name__}: {exc}",
+                    )
+                    continue
+                if worker is not None:
+                    await asyncio.to_thread(
+                        service.attach_worker, slip.project_id, slip.id, worker
+                    )
+                else:
+                    await asyncio.to_thread(service.release_claim, slip.project_id, slip.id)
+        for slip in await asyncio.to_thread(service.pending_wakes):
+            parent = await asyncio.to_thread(
+                self._runtime.session_conversation, slip.parent_session_id
+            )
+            project = await asyncio.to_thread(self._runtime.project, slip.project_id)
+            if parent is None or project is None:
+                continue
+            text = (
+                f"[ticket {slip.task_id} stage {slip.stage_name} helper {slip.id}] "
+                f"report:\n{slip.result}\nAck with task_ack(task_id={slip.id})."
+            )
+            delivered = await self._deliver(
+                parent,
+                text,
+                actor=TurnActor(project.user_id, level_cap=None),
+                stable_id=hashlib.sha256(f"task-slip:{slip.id}".encode()).hexdigest()[:32],
+                automatic="ticket_update",
+            )
+            if delivered:
+                await asyncio.to_thread(service.mark_delivered, slip.project_id, slip.id)
+
+    def _task_slip_turn_end(self, end: Any) -> None:
+        """Completion fallback: helper turn ended without task_complete."""
+        from omnigent.factory.task_slip import task_slip_enabled
+
+        if not task_slip_enabled() or end.conversation.project_id is None:
+            return
+        try:
+            self._runtime.task_slip_service().complete_by_worker(
+                end.conversation.project_id,
+                end.conversation.id,
+                f"helper turn ended: {end.status} (no task_complete result saved)",
+            )
+        except Exception:
+            _logger.exception("Task slip turn-end completion failed")
+
     async def run_pass(
         self, *, leased: bool = False, resolve: ResolveProjects | None = None
     ) -> bool:
@@ -825,6 +897,7 @@ class FactoryNotifications:
 
         :returns: Whether events are left that a later pass may deliver.
         """
+        await self._task_slip_pass()
         again = False
         exhausted: set[int] = set()
         self._pass_roles.clear()
