@@ -8,6 +8,7 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.factory.task_slip import (
+    BoardStage,
     SqlAlchemyTaskSlipStore,
     TaskSlip,
     TaskSlipError,
@@ -111,14 +112,15 @@ def test_no_sender_leaves_wake_pending(db_uri: str) -> None:
     assert counts == {"retried": 0, "failed": 0, "delivered": 0, "pending": 1}
 
 
-def test_stage_advance_evidence_and_human_signoff(db_uri: str) -> None:
+def test_stage_advance_follows_board_stages_and_human_signoff(db_uri: str) -> None:
     service = _service(db_uri, [])
     slip = service.task_spawn(PROJECT, "lead", "fix CI", title="Fix CI")
+    assert slip.stage_id == "open" and slip.preset == "Open helper"
     with pytest.raises(TaskSlipError):
         service.advance_stage(PROJECT, slip.task_id, "  ")
-    for evidence in ("root cause found", "fix pushed", "281/281 pass", "review clean"):
+    for evidence in ("root cause found", "fix pushed"):
         record = service.advance_stage(PROJECT, slip.task_id, evidence)
-    assert record.stage == "sign-off"
+    assert record.stage_id == "review" and record.stage_is_review
     with pytest.raises(TaskSlipError):
         service.advance_stage(PROJECT, slip.task_id, "looks good", actor_kind="helper", sha="abc")
     with pytest.raises(TaskSlipError):
@@ -126,36 +128,54 @@ def test_stage_advance_evidence_and_human_signoff(db_uri: str) -> None:
     done = service.advance_stage(
         PROJECT, slip.task_id, "approved", actor_kind="human", sha="abc123"
     )
-    assert done.stage == "done" and done.signoff_sha == "abc123"
+    assert done.stage_id == "done" and done.signoff_sha == "abc123"
     main_steps = service.task_list(PROJECT)[0]["timeline"][0]["steps"]
     assert [step["label"] for step in main_steps] == [
-        "Stage: triage -> implement",
-        "Stage: implement -> test",
-        "Stage: test -> review",
-        "Stage: review -> sign-off",
-        "Stage: sign-off -> done",
+        "Stage: open -> in_progress",
+        "Stage: in_progress -> review",
+        "Stage: review -> done",
     ]
     with pytest.raises(TaskSlipError):
         service.advance_stage(PROJECT, slip.task_id, "again", actor_kind="human", sha="abc123")
 
 
-def test_task_list_groups_helpers_under_task_with_stage(db_uri: str) -> None:
-    service = _service(db_uri, [])
-    first = service.task_spawn(PROJECT, "lead", "investigate", title="Fix CI", stage="triage")
-    second = service.task_spawn(
-        PROJECT, "lead", "implement", task_id=first.task_id, stage="implement"
+def test_custom_board_stage_preset_and_advance(db_uri: str) -> None:
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
+    stages = (
+        BoardStage("backlog", "Backlog", instructions="Clarify scope."),
+        BoardStage("security", "Security", instructions="Threat-model it.", is_review=True),
+        BoardStage("shipped", "Shipped", is_complete=True),
     )
-    assert second.access == "write" and second.preset == "implement helper"
+    slip = service.task_spawn(PROJECT, "lead", "brief", stage=stages[0], access="write")
+    assert slip.preset == "Backlog helper" and slip.stage_instructions == "Clarify scope."
+    record = service.advance_stage(PROJECT, slip.task_id, "scoped", stages=stages)
+    assert record.stage_id == "security" and record.stage_name == "Security"
+    with pytest.raises(TaskSlipError):
+        service.advance_stage(PROJECT, slip.task_id, "ok", stages=stages, actor_kind="lead")
+
+
+def test_task_list_groups_helpers_under_ticket_with_board_stage(db_uri: str) -> None:
+    service = _service(db_uri, [])
+    first = service.task_spawn(PROJECT, "lead", "investigate", title="Fix CI")
+    second = service.task_spawn(
+        PROJECT,
+        "lead",
+        "implement",
+        task_id=first.task_id,
+        stage=BoardStage("in_progress", "Working"),
+        access="write",
+    )
+    assert second.access == "write" and second.preset == "Working helper"
     rows = service.task_list(PROJECT)
     assert len(rows) == 1
-    assert rows[0]["title"] == "Fix CI" and rows[0]["stage"] == "triage"
+    assert rows[0]["title"] == "Fix CI" and rows[0]["stage_id"] == "open"
     assert {helper["id"] for helper in rows[0]["helpers"]} == {first.id, second.id}
 
 
 def test_attach_and_complete_by_worker_without_spawn_seam(db_uri: str) -> None:
     service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
     slip = service.task_spawn(PROJECT, "lead", "why red?")
-    assert slip.phase == "queued" and slip.skills == ["debugging"]
+    assert slip.phase == "queued" and slip.skills == []
     attached = service.attach_worker(PROJECT, slip.id, "helper-session")
     assert attached.phase == "running" and attached.lease_expires_at is not None
     done = service.complete_by_worker(PROJECT, "helper-session", "flaky")
@@ -180,28 +200,24 @@ def test_task_list_row_and_timeline_shape(db_uri: str) -> None:
     slip = service.task_spawn(PROJECT, "lead", "why red?", title="Fix CI")
     service.complete(PROJECT, slip.id, "flaky")
     row = service.task_list(PROJECT)[0]
-    assert row["stage_chip"] == "triage"
+    assert row["stage_chip"] == "Open"
     assert row["status_line"] == "Ready for review"
     assert row["helper_count"] == 1
     assert [group["group"] for group in row["timeline"]] == ["MAIN", "HELPER 01"]
     assert row["timeline"][1]["steps"][-1]["label"] == "Report saved"
 
 
-def test_preset_rename_aliases(db_uri: str) -> None:
+def test_preset_derived_from_board_stage_and_legacy_slip_maps(db_uri: str) -> None:
     service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
     for stage, preset in [
-        ("triage", "triage helper"),
-        ("implement", "implement helper"),
-        ("test", "test helper"),
-        ("review", "review helper"),
+        (BoardStage("open", "Open"), "Open helper"),
+        (BoardStage("in_progress", "Working"), "Working helper"),
+        (BoardStage("review", "Review", is_review=True), "Review helper"),
     ]:
-        slip = service.task_spawn(PROJECT, "lead", "brief", stage=stage)  # type: ignore[arg-type]
+        slip = service.task_spawn(PROJECT, "lead", "brief", stage=stage)
         assert slip.preset == preset
-    # Old preset names normalize instead of leaking role names.
-    old = service.task_spawn(PROJECT, "lead", "brief", preset="engineer")
-    assert old.preset == "implement helper"
-    parsed = TaskSlip.parse({**old.document(), "preset": "reviewer"})
-    assert parsed is not None and parsed.preset == "review helper"
+    legacy = TaskSlip.parse({**slip.document(), "stage": "triage", "stage_id": ""})
+    assert legacy is not None and legacy.stage_id == "open"
 
 
 def test_lease_expiry_without_spawn_stays_queued(db_uri: str) -> None:
@@ -260,8 +276,7 @@ def test_runtime_spawn_helper_session_builds_child_create() -> None:
         parent_session_id="lead-session",
         brief="why is CI red?",
         task_id="task-1",
-        preset="triage helper",
-        skills=["debugging"],
+        preset="Open helper",
     )
     assert runtime.helper_spawn_available()
     assert asyncio.run(runtime.spawn_helper_session(slip)) == "helper-session"
@@ -271,4 +286,4 @@ def test_runtime_spawn_helper_session_builds_child_create() -> None:
     assert body.parent_session_id == "lead-session"  # type: ignore[attr-defined]
     assert body.project_id == PROJECT  # type: ignore[attr-defined]
     text = body.initial_items[0].data["content"][0]["text"]  # type: ignore[attr-defined]
-    assert "triage helper" in text and "task_complete" in text
+    assert "Open helper" in text and "task_complete" in text

@@ -1,4 +1,4 @@
-"""Durable task slips: queue/wake statechart for task-first Factory (slice 1).
+"""Durable helper slips: queue/wake statechart for ticket-as-task Factory.
 
 A slip is the record that a Lead parent session
 delegated one unit of work and is owed a report. Lifecycle:
@@ -53,54 +53,61 @@ MAX_ATTEMPTS = 2
 DEFAULT_LEASE_SECONDS = 300
 
 Phase = Literal["queued", "running", "wake_pending", "delivered", "acked"]
-Stage = Literal["triage", "implement", "test", "review", "sign-off", "done"]
-STAGES: tuple[Stage, ...] = ("triage", "implement", "test", "review", "sign-off", "done")
-# Stage presets: brief shape + skills + access, no role session.
-STAGE_PRESETS: dict[str, dict[str, Any]] = {
-    "triage": {
-        "preset": "triage helper",
-        "access": "read",
-        "skills": ["debugging"],
-        "instruction": "Investigate and report evidence; no writes.",
-    },
-    "implement": {
-        "preset": "implement helper",
-        "access": "write",
-        "skills": [],
-        "instruction": "Implement in your own worktree; report files changed.",
-    },
-    "test": {
-        "preset": "test helper",
-        "access": "read",
-        "skills": [],
-        "instruction": "Run tests and report exact results; no writes.",
-    },
-    "review": {
-        "preset": "review helper",
-        "access": "read",
-        "skills": ["code-review"],
-        "instruction": "Review only; you cannot approve or merge.",
-    },
-    "sign-off": {
-        "preset": "sign-off",
-        "access": "read",
-        "skills": [],
-        "instruction": "Prepare evidence for human sign-off on exact SHA.",
-    },
-    "done": {"preset": "done", "access": "read", "skills": [], "instruction": "Closed."},
-}
 
-PRESET_ALIASES = {
-    "researcher": "triage helper",
-    "engineer": "implement helper",
-    "tester": "test helper",
-    "reviewer": "review helper",
+
+@dataclass(frozen=True)
+class BoardStage:
+    """Snapshot of one existing board stage (stages.py); never a parallel stage list."""
+
+    id: str
+    name: str
+    instructions: str = ""
+    is_complete: bool = False
+    is_review: bool = False
+
+
+# Default board stages, mirroring stages.default_stages(), for callers/tests
+# without project settings. Tools always pass the project's real stages.
+DEFAULT_BOARD_STAGES: tuple[BoardStage, ...] = (
+    BoardStage("open", "Open"),
+    BoardStage("in_progress", "Working"),
+    BoardStage("review", "Review", is_review=True),
+    BoardStage("done", "Done", is_complete=True),
+)
+
+# Pre-board-stage slips used invented stages; map them onto default board ids.
+_LEGACY_STAGE_IDS = {
+    "triage": "open",
+    "implement": "in_progress",
+    "test": "in_progress",
+    "sign-off": "review",
 }
 
 
-def normalize_preset(preset: str) -> str:
-    """Current preset name; pre-rename slips keep working via aliases."""
-    return PRESET_ALIASES.get(preset, preset)
+def preset_for_stage(stage: BoardStage) -> dict[str, Any]:
+    """Helper preset derived from the board stage name + instructions."""
+    return {
+        "preset": f"{stage.name} helper",
+        "access": "read",
+        "skills": [],
+        "instruction": stage.instructions
+        or f"Work the ticket's {stage.name} stage and report evidence.",
+    }
+
+
+def _stage_snapshot(raw: dict[str, Any]) -> BoardStage:
+    stage_id = str(
+        raw.get("stage_id")
+        or _LEGACY_STAGE_IDS.get(str(raw.get("stage")), raw.get("stage") or "open")
+    )
+    default = next((x for x in DEFAULT_BOARD_STAGES if x.id == stage_id), None)
+    return BoardStage(
+        id=stage_id,
+        name=str(raw.get("stage_name") or (default.name if default else stage_id)),
+        instructions=str(raw.get("stage_instructions") or ""),
+        is_complete=bool(raw.get("stage_is_complete", default.is_complete if default else False)),
+        is_review=bool(raw.get("stage_is_review", default.is_review if default else False)),
+    )
 
 
 # Legal transitions; anything else is rejected, never coerced.
@@ -128,8 +135,12 @@ class TaskSlip:
     parent_session_id: str
     brief: str
     task_id: str = ""
-    stage: Stage = "triage"
-    preset: str = "triage helper"
+    stage_id: str = "open"
+    stage_name: str = "Open"
+    stage_instructions: str = ""
+    stage_is_complete: bool = False
+    stage_is_review: bool = False
+    preset: str = "Open helper"
     skills: list[str] = field(default_factory=list)
     access: Literal["read", "write"] = "read"
     phase: Phase = "queued"
@@ -157,7 +168,11 @@ class TaskSlip:
             "parent_session_id": self.parent_session_id,
             "brief": self.brief,
             "task_id": self.task_id or self.id,
-            "stage": self.stage,
+            "stage_id": self.stage_id,
+            "stage_name": self.stage_name,
+            "stage_instructions": self.stage_instructions,
+            "stage_is_complete": self.stage_is_complete,
+            "stage_is_review": self.stage_is_review,
             "preset": self.preset,
             "skills": list(self.skills),
             "access": self.access,
@@ -183,8 +198,12 @@ class TaskSlip:
                 parent_session_id=str(raw["parent_session_id"]),
                 brief=str(raw["brief"]),
                 task_id=str(raw.get("task_id") or raw["id"]),
-                stage=raw.get("stage") if raw.get("stage") in STAGES else "triage",
-                preset=normalize_preset(str(raw.get("preset") or "triage helper")),
+                stage_id=_stage_snapshot(raw).id,
+                stage_name=_stage_snapshot(raw).name,
+                stage_instructions=_stage_snapshot(raw).instructions,
+                stage_is_complete=_stage_snapshot(raw).is_complete,
+                stage_is_review=_stage_snapshot(raw).is_review,
+                preset=str(raw.get("preset") or f"{_stage_snapshot(raw).name} helper"),
                 skills=[str(x) for x in raw.get("skills", []) if isinstance(x, str)],
                 access="write" if raw.get("access") == "write" else "read",
                 phase=raw["phase"],
@@ -218,7 +237,11 @@ class TaskRecord:
     project_id: str
     parent_session_id: str
     title: str
-    stage: Stage = "triage"
+    stage_id: str = "open"
+    stage_name: str = "Open"
+    stage_instructions: str = ""
+    stage_is_complete: bool = False
+    stage_is_review: bool = False
     # Each step: {"from_stage", "to_stage", "detail"}; legacy rows parse as detail-only.
     evidence: list[dict[str, str]] = field(default_factory=list)
     signoff_sha: str | None = None
@@ -231,7 +254,11 @@ class TaskRecord:
             "project_id": self.project_id,
             "parent_session_id": self.parent_session_id,
             "title": self.title,
-            "stage": self.stage,
+            "stage_id": self.stage_id,
+            "stage_name": self.stage_name,
+            "stage_instructions": self.stage_instructions,
+            "stage_is_complete": self.stage_is_complete,
+            "stage_is_review": self.stage_is_review,
             "evidence": [dict(step) for step in self.evidence],
             "signoff_sha": self.signoff_sha,
             "created_at": self.created_at,
@@ -248,7 +275,11 @@ class TaskRecord:
                 project_id=str(raw["project_id"]),
                 parent_session_id=str(raw["parent_session_id"]),
                 title=str(raw["title"]),
-                stage=raw.get("stage") if raw.get("stage") in STAGES else "triage",
+                stage_id=_stage_snapshot(raw).id,
+                stage_name=_stage_snapshot(raw).name,
+                stage_instructions=_stage_snapshot(raw).instructions,
+                stage_is_complete=_stage_snapshot(raw).is_complete,
+                stage_is_review=_stage_snapshot(raw).is_review,
                 evidence=[
                     {
                         "from_stage": str(x.get("from_stage", "")),
@@ -303,7 +334,11 @@ class TaskSlipBook:
                     project_id=slip.project_id,
                     parent_session_id=slip.parent_session_id,
                     title=slip.brief[:120],
-                    stage=slip.stage,
+                    stage_id=slip.stage_id,
+                    stage_name=slip.stage_name,
+                    stage_instructions=slip.stage_instructions,
+                    stage_is_complete=slip.stage_is_complete,
+                    stage_is_review=slip.stage_is_review,
                     created_at=slip.created_at,
                     updated_at=slip.updated_at,
                 ),
@@ -436,9 +471,8 @@ class TaskSlipService:
         access: Literal["read", "write"] | None = None,
         task_id: str | None = None,
         title: str | None = None,
-        stage: Stage = "triage",
+        stage: BoardStage | None = None,
         skills: list[str] | None = None,
-        preset: str | None = None,
         max_helpers: int | None = None,
     ) -> TaskSlip:
         """Write task + slip first, then spawn; spawn failure fails with result.
@@ -446,17 +480,20 @@ class TaskSlipService:
         Without a spawn seam the slip stays queued for ``attach_worker``
         (the Lead spawns the helper session, then attaches it).
         """
-        if stage not in STAGES:
-            raise TaskSlipError(f"unknown stage {stage!r}")
-        stage_preset = STAGE_PRESETS[stage]
+        stage = stage or DEFAULT_BOARD_STAGES[0]
+        stage_preset = preset_for_stage(stage)
         slip = TaskSlip(
             id=uuid.uuid4().hex,
             project_id=project_id,
             parent_session_id=parent_session_id,
             brief=brief,
             task_id=task_id or uuid.uuid4().hex,
-            stage=stage,
-            preset=normalize_preset(preset or str(stage_preset["preset"])),
+            stage_id=stage.id,
+            stage_name=stage.name,
+            stage_instructions=stage.instructions,
+            stage_is_complete=stage.is_complete,
+            stage_is_review=stage.is_review,
+            preset=str(stage_preset["preset"]),
             skills=list(skills) if skills is not None else list(stage_preset["skills"]),
             access=access or stage_preset["access"],
         )
@@ -479,7 +516,11 @@ class TaskSlipService:
                     project_id=project_id,
                     parent_session_id=parent_session_id,
                     title=(title or brief)[:120],
-                    stage=stage,
+                    stage_id=stage.id,
+                    stage_name=stage.name,
+                    stage_instructions=stage.instructions,
+                    stage_is_complete=stage.is_complete,
+                    stage_is_review=stage.is_review,
                     created_at=now,
                     updated_at=now,
                 ),
@@ -519,41 +560,60 @@ class TaskSlipService:
                 return self.complete(project_id, slip.id, result)
         return None
 
+    def get_record(self, project_id: str, task_id: str) -> TaskRecord | None:
+        return self._store.get_book(project_id).tasks.get(task_id)
+
     def advance_stage(
         self,
         project_id: str,
         task_id: str,
         evidence: str,
         *,
+        stages: tuple[BoardStage, ...] = DEFAULT_BOARD_STAGES,
         actor_kind: Literal["lead", "helper", "human"] = "lead",
         sha: str | None = None,
     ) -> TaskRecord:
-        """Move one stage forward on evidence; sign-off -> done is human + exact SHA."""
+        """Record evidence moving ticket to next board stage.
+
+        Board stages are canonical: *stages* is the project's ordered board
+        stage list. Leaving the review stage is human sign-off on exact SHA;
+        agent actors are refused. Caller moves the board ticket itself via
+        the existing ticket mechanism; this records the evidence/intent
+        linked by ticket id, never a second stage truth.
+        """
         if not evidence.strip():
             raise TaskSlipError("stage advance needs evidence")
 
         def advance(book: TaskSlipBook, now: int) -> TaskRecord:
             record = book.tasks.get(task_id)
             if record is None:
-                raise TaskSlipError(f"task {task_id} not found")
-            index = STAGES.index(record.stage)
-            if index >= len(STAGES) - 1:
-                raise TaskSlipError("task already done")
-            nxt = STAGES[index + 1]
-            if record.stage == "sign-off":
+                raise TaskSlipError(f"ticket {task_id} not found")
+            ids = [stage.id for stage in stages]
+            if record.stage_id not in ids:
+                raise TaskSlipError(f"ticket stage {record.stage_id!r} is not a board stage")
+            index = ids.index(record.stage_id)
+            current = stages[index]
+            if current.is_complete or index >= len(stages) - 1:
+                raise TaskSlipError("ticket already in an end stage")
+            nxt = stages[index + 1]
+            if current.is_review:
                 if actor_kind != "human":
-                    raise TaskSlipError("sign-off to done needs a human; helpers never approve")
+                    raise TaskSlipError("review sign-off needs a human; helpers never approve")
                 if not sha:
                     raise TaskSlipError("sign-off needs the exact SHA")
                 record.signoff_sha = sha
             record.evidence.append(
-                {"from_stage": record.stage, "to_stage": nxt, "detail": evidence}
+                {"from_stage": current.id, "to_stage": nxt.id, "detail": evidence}
             )
-            record.stage = nxt
+            record.stage_id, record.stage_name = nxt.id, nxt.name
+            record.stage_instructions = nxt.instructions
+            record.stage_is_complete, record.stage_is_review = nxt.is_complete, nxt.is_review
             record.updated_at = now
             for slip in book.slips.values():
                 if slip.task_id == task_id:
-                    slip.stage = nxt
+                    slip.stage_id, slip.stage_name = nxt.id, nxt.name
+                    slip.stage_instructions = nxt.instructions
+                    slip.stage_is_complete, slip.stage_is_review = nxt.is_complete, nxt.is_review
             return record
 
         return self._store.update(project_id, advance)
@@ -575,16 +635,16 @@ class TaskSlipService:
             helpers = [s.document() for s in slips]
             running = [s for s in slips if s.phase in ("queued", "running")]
             waiting = [s for s in slips if s.phase in ("wake_pending", "delivered")]
-            if record.stage == "done":
+            if record.stage_is_complete:
                 status = "Done"
-            elif record.stage == "sign-off":
+            elif record.stage_is_review:
                 status = "Ready for sign-off"
             elif waiting:
                 status = "Ready for review"
             elif running:
-                status = f"{record.stage} running"
+                status = f"{record.stage_name} running"
             else:
-                status = record.stage
+                status = record.stage_name
             timeline = [
                 {
                     "group": "MAIN",
@@ -593,13 +653,13 @@ class TaskSlipService:
                             "label": (
                                 f"Stage: {step['from_stage']} -> {step['to_stage']}"
                                 if step["from_stage"]
-                                else f"Stage: {record.stage}"
+                                else f"Stage: {record.stage_name}"
                             ),
                             "detail": step["detail"],
                         }
                         for step in record.evidence
                     ]
-                    or [{"label": f"Stage: {record.stage}", "detail": record.title}],
+                    or [{"label": f"Stage: {record.stage_name}", "detail": record.title}],
                 }
             ]
             for index, slip in enumerate(slips, start=1):
@@ -614,7 +674,7 @@ class TaskSlipService:
             rows.append(
                 {
                     **record.document(),
-                    "stage_chip": record.stage,
+                    "stage_chip": record.stage_name,
                     "status_line": status,
                     "helper_count": len(helpers),
                     "helpers": helpers,
@@ -760,7 +820,7 @@ class TaskSlipService:
         if self._send_wake is None:
             return False
         message = (
-            f"[task {slip.task_id} stage {slip.stage} helper {slip.id}] "
+            f"[ticket {slip.task_id} stage {slip.stage_name} helper {slip.id}] "
             f"report for parent session {slip.parent_session_id}:\n{slip.result}\n"
             f"Ack with task_ack(task_id={slip.id})."
         )

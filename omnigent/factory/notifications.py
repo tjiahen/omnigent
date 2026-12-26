@@ -862,7 +862,7 @@ class FactoryNotifications:
             if parent is None or project is None:
                 continue
             text = (
-                f"[task {slip.task_id} stage {slip.stage} helper {slip.id}] "
+                f"[ticket {slip.task_id} stage {slip.stage_name} helper {slip.id}] "
                 f"report:\n{slip.result}\nAck with task_ack(task_id={slip.id})."
             )
             delivered = await self._deliver(

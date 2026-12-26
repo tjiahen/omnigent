@@ -58,7 +58,7 @@ from omnigent.factory.router_source import require_router_source
 from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.stage_edits import StageEdit, set_stages
-from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages
+from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages, review_stage
 from omnigent.factory.ticket_routes import (
     COMPLETED_SINCE_MAX,
     CommentCreate,
@@ -197,7 +197,7 @@ class _TaskSpawn(_Arguments):
     brief: str = Field(min_length=1, max_length=4000)
     title: str | None = Field(default=None, max_length=120)
     task_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
-    stage: Literal["triage", "implement", "test", "review", "sign-off"] = "triage"
+    stage_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
     access: Literal["read", "write"] | None = None
     skills: list[str] | None = Field(default=None, max_length=10)
 
@@ -829,11 +829,42 @@ def _task_service(call: _Call) -> Any:
     return call.factory.task_slip_service()
 
 
+def _board_stages(settings: Any) -> tuple[Any, ...]:
+    """Project board stages as slip snapshots; review stage flagged for sign-off."""
+    from omnigent.factory.task_slip import BoardStage
+
+    stages = project_stages(settings)
+    review = review_stage(settings, stages)
+    return tuple(
+        BoardStage(
+            id=stage.id,
+            name=stage.name,
+            instructions=stage.instructions,
+            is_complete=stage.is_complete,
+            is_review=review is not None and stage.id == review.id,
+        )
+        for stage in stages.stages
+    )
+
+
 async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, _TaskSpawn)
     tickets.require_level(call.caller, LEVEL_EDIT)
     service = _task_service(call)
     settings = await to_thread_joined(factory_settings, call.caller.project.config)
+    board = _board_stages(settings)
+    stage_id = arguments.stage_id
+    title = arguments.title
+    if arguments.task_id is not None:
+        try:
+            ticket = await to_thread_joined(
+                tickets.get_ticket, call.factory, call.caller, arguments.task_id
+            )
+            stage_id = stage_id or ticket.get("stage_id")
+            title = title or ticket.get("title")
+        except OmnigentError:
+            pass  # Not a board ticket id: slip links by id, stage from arg/initial.
+    stage = next((x for x in board if x.id == stage_id), None) or board[0]
 
     def create_slip() -> Any:
         from omnigent.factory.task_slip import TaskSlipError
@@ -845,8 +876,8 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
                 arguments.brief,
                 access=arguments.access,
                 task_id=arguments.task_id,
-                title=arguments.title,
-                stage=arguments.stage,
+                title=title,
+                stage=stage,
                 skills=arguments.skills,
                 max_helpers=max_concurrent_helpers(settings),
             )
@@ -875,13 +906,14 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     elif worker is None and spawn_error is None and call.factory.helper_spawn_available():
         # Claimed but parent/project/agent gone: release back to queued.
         slip = await to_thread_joined(service.release_claim, call.caller.project.id, slip.id)
-    from omnigent.factory.task_slip import STAGE_PRESETS
+    from omnigent.factory.task_slip import preset_for_stage
 
-    preset = STAGE_PRESETS[arguments.stage]
+    preset = preset_for_stage(stage)
     return {
         "task_id": slip.task_id,
         "helper_id": slip.id,
-        "stage": slip.stage,
+        "stage_id": slip.stage_id,
+        "stage_name": slip.stage_name,
         "preset": slip.preset,
         "skills": slip.skills,
         "access": slip.access,
@@ -965,18 +997,54 @@ async def _task_stage_advance(call: _Call, arguments: BaseModel) -> dict[str, An
     assert isinstance(arguments, _TaskStageAdvance)
     tickets.require_level(call.caller, LEVEL_EDIT)
     service = _task_service(call)
+    settings = await to_thread_joined(factory_settings, call.caller.project.config)
+    board = _board_stages(settings)
+    record = await to_thread_joined(service.get_record, call.caller.project.id, arguments.task_id)
+    if record is None:
+        raise OmnigentError(f"ticket {arguments.task_id} not found", code=ErrorCode.INVALID_INPUT)
+    ids = [stage.id for stage in board]
+    if record.stage_id not in ids:
+        raise OmnigentError(
+            f"ticket stage {record.stage_id!r} is not a board stage", code=ErrorCode.INVALID_INPUT
+        )
+    index = ids.index(record.stage_id)
+    current = board[index]
+    if current.is_review:
+        raise OmnigentError(
+            "Review sign-off is human-only; this tool cannot move it",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if current.is_complete or index >= len(board) - 1:
+        raise OmnigentError("ticket already in an end stage", code=ErrorCode.INVALID_INPUT)
+    nxt = board[index + 1]
+    board_moved = False
+    try:
+        await to_thread_joined(
+            tickets.update_ticket,
+            call.factory,
+            call.caller,
+            arguments.task_id,
+            stage_id=nxt.id,
+            comment=arguments.evidence,
+        )
+        board_moved = True
+    except OmnigentError:
+        board_moved = False  # No such board ticket: record evidence/intent only.
 
     def advance() -> dict[str, Any]:
         from omnigent.factory.task_slip import TaskSlipError
 
         try:
-            # Agent sessions are never the human sign-off actor.
-            record = service.advance_stage(
-                call.caller.project.id, arguments.task_id, arguments.evidence, actor_kind="lead"
+            moved = service.advance_stage(
+                call.caller.project.id,
+                arguments.task_id,
+                arguments.evidence,
+                stages=board,
+                actor_kind="lead",
             )
         except TaskSlipError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        return record.document()
+        return {**moved.document(), "board_moved": board_moved}
 
     return await to_thread_joined(advance)
 
@@ -1238,9 +1306,10 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "task_spawn",
-        "Spawn a dynamic helper task under you (Lead parent, no role session). "
-        "Writes a durable slip first: task with stage triage|implement|test|review|"
-        "sign-off, stage preset (brief shape + skills + read/write), helper limit "
+        "Spawn a dynamic helper on a ticket under you (Lead parent, no role session). "
+        "Writes a durable slip first, linked by ticket id (task_id); stage follows "
+        "the ticket's board stage, preset derived from that stage's name/instructions, "
+        "helper limit "
         "enforced. Server spawns and attaches the helper session when it can; "
         "otherwise spawn it yourself and task_attach. Its report wakes you and "
         "you task_ack. Flag OMNIGENT_FACTORY_TASK_SLIP=1." + _SCOPE,
@@ -1270,16 +1339,16 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "task_list",
-        "List tasks instead of the board: each task's stage "
-        "(triage -> implement -> test -> review -> sign-off -> done) and its helpers "
+        "List tickets with helpers: each ticket's board stage and its helpers "
         "with phase, lease, attempts, result and ack state." + _SCOPE,
         _NoArguments,
         _task_list,
     ),
     _Tool(
         "task_stage_advance",
-        "Move a task one stage forward on evidence. Sign-off -> done is human-only "
-        "on exact SHA; this tool cannot do it." + _SCOPE,
+        "Move a ticket to the next board stage on evidence, through the existing "
+        "ticket mechanism. Leaving Review is human sign-off only; this tool cannot do it."
+        + _SCOPE,
         _TaskStageAdvance,
         _task_stage_advance,
     ),

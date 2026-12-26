@@ -26,14 +26,16 @@ async def spawn_helper_session(runtime: Any, app: Any, slip: Any) -> str | None:
         return None
     from fastapi import Request
 
-    from omnigent.factory.task_slip import STAGE_PRESETS
+    from omnigent.factory.task_slip import BoardStage, preset_for_stage
     from omnigent.server.schemas import ProjectSessionCreateRequest
 
-    instruction = STAGE_PRESETS.get(slip.stage, {}).get("instruction", "")
+    instruction = preset_for_stage(
+        BoardStage(slip.stage_id, slip.stage_name, slip.stage_instructions)
+    )["instruction"]
     skills = ", ".join(slip.skills) or "none"
     text = (
-        f"You are the {slip.preset} for task {slip.task_id} "
-        f"(stage {slip.stage}, access {slip.access}, skills: {skills}).\n"
+        f"You are the {slip.preset} for ticket {slip.task_id} "
+        f"(board stage {slip.stage_name}, access {slip.access}, skills: {skills}).\n"
         f"{instruction}\n\nBrief:\n{slip.brief}\n\n"
         "Before ending, call the Factory task_complete tool with your "
         "result; that report wakes the Lead parent. You cannot approve "
