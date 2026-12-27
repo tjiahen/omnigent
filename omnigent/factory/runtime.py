@@ -2434,7 +2434,7 @@ class FactoryRuntime:
         )
 
     def configure_task_helpers(self, app: Any) -> None:
-        """Remember the app so task_spawn can create helper sessions server-side."""
+        """Remember the app so helper_spawn can create helper sessions server-side."""
         self._task_helper_app = app
 
     def helper_spawn_available(self) -> bool:

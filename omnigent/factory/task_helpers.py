@@ -1,8 +1,8 @@
-"""Server-side helper spawn for helper attempts (flag-gated, additive).
+"""Server-side helper spawn for helper runs (flag-gated, additive).
 
 Reuses the existing session-create handler registered on ``app.state``;
 no new session storage, schema, or transport. Returns ``None`` when spawn
-is unavailable so the attempt stays queued for Lead attach; create failures
+is unavailable so the run stays queued for Lead attach; create failures
 raise so the caller can fail-with-result.
 """
 
@@ -30,12 +30,12 @@ async def spawn_helper_session(runtime: Any, app: Any, slip: Any) -> str | None:
 
     skills = ", ".join(slip.skills) or "none"
     text = (
-        f"You are a helper attempt for ticket {slip.task_id} "
+        f"You are a helper for ticket {slip.task_id} "
         f"(board stage {slip.stage_name}, access {slip.access}, skills: {skills}).\n"
         f"Brief:\n{slip.brief}\n\n"
-        "Report progress with task_progress(label, detail) as you work. "
+        "Report progress with helper_progress(label, detail) as you work. "
         "Your final message is delivered to the Lead parent automatically "
-        "when your turn ends; call task_complete(result) only to save "
+        "when your turn ends; call helper_complete(result) only to save "
         "explicit evidence. You cannot approve or merge your own work; "
         "sign-off is human on exact SHA."
     )

@@ -1,10 +1,12 @@
-"""Durable helper attempts: queue/wake statechart for ticket-as-task Factory.
+"""Durable helper runs: queue/wake statechart for ticket-as-task Factory.
 
-A HelperAttempt (internal storage name: slip) is the record that a Lead parent session
-delegated one unit of work and is owed a report. Lifecycle:
+A HelperRun (internal storage name: slip) is the record that a Lead parent session
+delegated one bounded job to a helper and is owed a report. Retry is a new
+run linked to the previous run, never a mutated terminal run. Lifecycle:
 
     queued -> running -> wake_pending -> delivered -> acked
-    running --lease expiry--> queued (retry) or wake_pending (fail result)
+    running --lease expiry--> new queued run (retry, previous_run_id set)
+    running --lease expiry, tries exhausted--> wake_pending (fail result)
 
 Result is persisted before any wake is attempted (outbox pattern): the
 dispatcher only delivers slips already in ``wake_pending``, dedupes by
@@ -160,6 +162,7 @@ class TaskSlip:
     delivered_at: int | None = None
     acked_at: int | None = None
     progress: list[dict[str, Any]] = field(default_factory=list)
+    previous_run_id: str | None = None
 
     def transition(self, to: Phase, now: int) -> None:
         if to not in _TRANSITIONS[self.phase]:
@@ -196,6 +199,7 @@ class TaskSlip:
             "delivered_at": self.delivered_at,
             "acked_at": self.acked_at,
             "progress": [dict(step) for step in self.progress[-20:]],
+            "previous_run_id": self.previous_run_id,
         }
 
     @classmethod
@@ -239,6 +243,7 @@ class TaskSlip:
                     for step in raw.get("progress", [])
                     if isinstance(step, dict) and step.get("label")
                 ][-20:],
+                previous_run_id=raw.get("previous_run_id"),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -601,7 +606,7 @@ class TaskSlipService:
                 return self.complete(project_id, slip.id, result, attempt_token=slip.attempt_token)
             if worker_session_id in slip.superseded_worker_ids:
                 raise TaskSlipError(
-                    f"stale helper attempt for slip {slip.id}: superseded, result rejected"
+                    f"stale helper run for slip {slip.id}: superseded, result rejected"
                 )
             if slip.worker_session_id == worker_session_id and slip.phase != "running":
                 raise TaskSlipError(
@@ -726,7 +731,13 @@ class TaskSlipService:
                 }
             ]
             for index, slip in enumerate(slips, start=1):
-                steps = [{"label": f"{slip.stage_name} helper spawned", "detail": slip.brief}]
+                steps = [
+                    {
+                        "label": f"{slip.stage_name} helper run spawned"
+                        + (" (retry)" if slip.previous_run_id else ""),
+                        "detail": slip.brief,
+                    }
+                ]
                 if slip.worker_session_id:
                     steps.append({"label": "Helper running", "detail": slip.worker_session_id})
                 steps.extend(
@@ -771,8 +782,21 @@ class TaskSlipService:
         return self._store.update(project_id, claim, keep=slip_id)
 
     def release_claim(self, project_id: str, slip_id: str) -> TaskSlip:
-        """Claimed but no server spawn available: back to queued for attach."""
-        self._requeue(project_id, slip_id)
+        """Claimed but no server spawn available: back to queued for attach.
+
+        Not a retry: same run, try count restored so attach does not
+        burn the bounded tries.
+        """
+
+        def release(book: TaskSlipBook, now: int) -> None:
+            slip = book.slips[slip_id]
+            slip.attempts = max(0, slip.attempts - 1)
+            slip.attempt_token += 1
+            slip.lease_expires_at = None
+            slip.worker_session_id = None
+            slip.transition("queued", now)
+
+        self._store.update(project_id, release, keep=slip_id)
         return self._get(project_id, slip_id)
 
     def fail_spawn(self, project_id: str, slip_id: str, reason: str) -> TaskSlip:
@@ -788,7 +812,7 @@ class TaskSlipService:
         self.attach_worker(project_id, slip_id, worker)
 
     def expire_leases(self, now: int | None = None) -> dict[str, Any]:
-        """Expire running leases: requeue for respawn, or fail-with-result.
+        """Expire running leases: new linked run for respawn, or fail-with-result.
 
         Returns counts plus requeued slips so an async caller (the
         notifications dispatcher) can respawn helpers itself.
@@ -804,9 +828,9 @@ class TaskSlipService:
                     and slip.lease_expires_at <= now
                 ):
                     if slip.attempts < MAX_ATTEMPTS:
-                        self._requeue(project_id, slip.id)
+                        retry = self._retry_run(project_id, slip.id)
                         counts["retried"] += 1
-                        counts["requeued"].append(self._get(project_id, slip.id))
+                        counts["requeued"].append(retry)
                     else:
                         self.complete(
                             project_id,
@@ -823,7 +847,7 @@ class TaskSlipService:
         def beat(book: TaskSlipBook, now: int) -> None:
             slip = book.slips[slip_id]
             if attempt_token is not None and attempt_token != slip.attempt_token:
-                raise TaskSlipError(f"stale helper attempt for slip {slip_id}: heartbeat rejected")
+                raise TaskSlipError(f"stale helper run for slip {slip_id}: heartbeat rejected")
             if slip.phase != "running":
                 raise TaskSlipError(f"heartbeat for {slip.phase} slip")
             slip.lease_expires_at = now + self._lease_seconds
@@ -851,7 +875,7 @@ class TaskSlipService:
             slip = book.slips[slip_id]
             if attempt_token is not None and attempt_token != slip.attempt_token:
                 raise TaskSlipError(
-                    f"stale helper attempt for slip {slip_id}: result rejected, "
+                    f"stale helper run for slip {slip_id}: result rejected, "
                     f"current attempt token is {slip.attempt_token}"
                 )
             if slip.phase in ("wake_pending", "delivered", "acked"):
@@ -885,7 +909,7 @@ class TaskSlipService:
         def record(book: TaskSlipBook, now: int) -> TaskSlip:
             slip = book.slips[slip_id]
             if attempt_token is not None and attempt_token != slip.attempt_token:
-                raise TaskSlipError(f"stale helper attempt for slip {slip_id}: progress rejected")
+                raise TaskSlipError(f"stale helper run for slip {slip_id}: progress rejected")
             if slip.phase not in ("queued", "running"):
                 raise TaskSlipError(
                     f"progress rejected: helper already {slip.result_kind or slip.phase}"
@@ -912,7 +936,7 @@ class TaskSlipService:
                 )
             if worker_session_id in slip.superseded_worker_ids:
                 raise TaskSlipError(
-                    f"stale helper attempt for slip {slip.id}: superseded, progress rejected"
+                    f"stale helper run for slip {slip.id}: superseded, progress rejected"
                 )
             if slip.worker_session_id == worker_session_id and slip.phase != "running":
                 raise TaskSlipError(
@@ -1064,11 +1088,60 @@ class TaskSlipService:
                     slip = self._get(project_id, slip.id)
                 if slip.phase != "wake_pending":
                     continue
+                if slip.result_kind == "retried":
+                    # Internal retry marker: new run owes Lead the report.
+                    self.mark_delivered(project_id, slip.id)
+                    self.ack(project_id, slip.id)
+                    continue
                 if self._deliver(project_id, slip):
                     counts["delivered"] += 1
                 else:
                     counts["pending"] += 1
         return counts
+
+    def _retry_run(self, project_id: str, slip_id: str) -> TaskSlip:
+        """Lease expired: close this run, open a new run linked to it.
+
+        Old run is terminal ``retried`` (internal: dispatcher acks it
+        without waking Lead; the new run owes the report). Old helper
+        session is fenced via superseded ids on both runs.
+        """
+
+        def retry(book: TaskSlipBook, now: int) -> TaskSlip:
+            old = book.slips[slip_id]
+            if old.worker_session_id:
+                old.superseded_worker_ids = [
+                    *old.superseded_worker_ids,
+                    old.worker_session_id,
+                ][-10:]
+            old.attempt_token += 1
+            old.result = "retried: helper lease expired, new helper run opened"
+            old.result_kind = "retried"
+            old.lease_expires_at = None
+            old.transition("wake_pending", now)
+            run = TaskSlip(
+                id=uuid.uuid4().hex,
+                project_id=old.project_id,
+                parent_session_id=old.parent_session_id,
+                brief=old.brief,
+                task_id=old.task_id,
+                stage_id=old.stage_id,
+                stage_name=old.stage_name,
+                stage_instructions=old.stage_instructions,
+                stage_is_complete=old.stage_is_complete,
+                stage_is_review=old.stage_is_review,
+                skills=list(old.skills),
+                access=old.access,
+                attempts=old.attempts,
+                superseded_worker_ids=list(old.superseded_worker_ids),
+                created_at=now,
+                updated_at=now,
+                previous_run_id=old.id,
+            )
+            book.slips[run.id] = run
+            return run
+
+        return self._store.update(project_id, retry)
 
     def _requeue(self, project_id: str, slip_id: str) -> None:
         def requeue(book: TaskSlipBook, now: int) -> None:
@@ -1105,7 +1178,7 @@ class TaskSlipService:
             wakes.extend(
                 slip
                 for slip in self._store.get_book(project_id).slips.values()
-                if slip.phase == "wake_pending"
+                if slip.phase == "wake_pending" and slip.result_kind != "retried"
             )
         return wakes
 
@@ -1129,8 +1202,14 @@ class TaskSlipService:
         self._store.update(project_id, reset, keep=slip_id)
 
 
-# User-facing name: one ticket has many helper attempts. Internal storage
-# keeps the legacy slip names/key for thin-fork compatibility.
+# User-facing name: Helper is the child agent, HelperRun is one bounded
+# job under a ticket; retry is a new run linked to the previous run.
+# Internal storage keeps legacy slip names/key for thin-fork compatibility.
+HelperRun = TaskSlip
+HelperRunError = TaskSlipError
+HelperRunBook = TaskSlipBook
+HelperRunService = TaskSlipService
+# Legacy aliases (previous user-facing name).
 HelperAttempt = TaskSlip
 HelperAttemptError = TaskSlipError
 HelperAttemptBook = TaskSlipBook

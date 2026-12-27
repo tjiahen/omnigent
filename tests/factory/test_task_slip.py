@@ -80,12 +80,15 @@ def test_lease_expiry_retries_then_fails_with_result(db_uri: str) -> None:
     assert lease is not None
     counts = service.scan_once(now=lease + 1)
     assert counts["retried"] == 1
-    retried = store.get_book(PROJECT).slips[slip.id]
-    assert retried.phase == "running" and retried.attempts == 2
-    assert retried.lease_expires_at is not None
-    counts = service.scan_once(now=retried.lease_expires_at + 1)
+    book = store.get_book(PROJECT)
+    old = book.slips[slip.id]
+    assert old.result_kind == "retried" and old.phase == "acked"  # no Lead wake
+    retry = next(x for x in book.slips.values() if x.previous_run_id == slip.id)
+    assert retry.phase == "running" and retry.attempts == 2
+    assert retry.lease_expires_at is not None and sent == []
+    counts = service.scan_once(now=retry.lease_expires_at + 1)
     assert counts["failed"] == 1
-    failed = store.get_book(PROJECT).slips[slip.id]
+    failed = store.get_book(PROJECT).slips[retry.id]
     # Fail wake is delivered in the same scan, acked on Lead incorporation.
     assert failed.phase == "delivered"
     assert "lease expired" in (failed.result or "")
@@ -221,9 +224,9 @@ def test_task_list_row_and_timeline_shape(db_uri: str) -> None:
 
 
 def test_helper_brief_derived_from_board_stage_and_legacy_slip_maps(db_uri: str) -> None:
-    from omnigent.factory.task_slip import HelperAttempt
+    from omnigent.factory.task_slip import HelperRun
 
-    assert HelperAttempt is TaskSlip
+    assert HelperRun is TaskSlip
     service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
     for stage in [
         BoardStage("open", "Open"),
@@ -244,13 +247,14 @@ def test_lease_expiry_without_spawn_stays_queued(db_uri: str) -> None:
     assert lease is not None
     counts = service.scan_once(now=lease + 1)
     assert counts["retried"] == 1 and counts["failed"] == 0
-    requeued = SqlAlchemyTaskSlipStore(db_uri).get_book(PROJECT).slips[slip.id]
-    # No spawn seam: queued for respawn/attach, not failed, worker cleared.
-    assert requeued.phase == "queued" and requeued.worker_session_id is None
+    book = SqlAlchemyTaskSlipStore(db_uri).get_book(PROJECT)
+    retry = next(x for x in book.slips.values() if x.previous_run_id == slip.id)
+    # No spawn seam: new run queued for respawn/attach, worker cleared.
+    assert retry.phase == "queued" and retry.worker_session_id is None
     # Respawn path: claim + attach a fresh helper, complete, wake, ack.
-    claimed = service.claim_for_spawn(PROJECT, slip.id)
+    claimed = service.claim_for_spawn(PROJECT, retry.id)
     assert claimed.phase == "running" and claimed.attempts == 2
-    service.attach_worker(PROJECT, slip.id, "helper-2")
+    service.attach_worker(PROJECT, retry.id, "helper-2")
     assert service.complete_by_worker(PROJECT, "helper-2", "done") is not None
 
 
@@ -260,7 +264,7 @@ def test_claim_release_and_fail_spawn(db_uri: str) -> None:
     claimed = service.claim_for_spawn(PROJECT, slip.id)
     assert claimed.phase == "running" and claimed.attempts == 1
     released = service.release_claim(PROJECT, slip.id)
-    assert released.phase == "queued"
+    assert released.phase == "queued" and released.attempts == 0
     service.claim_for_spawn(PROJECT, slip.id)
     failed = service.fail_spawn(PROJECT, slip.id, "create refused")
     assert failed.phase == "wake_pending"
@@ -302,7 +306,11 @@ def test_runtime_spawn_helper_session_builds_child_create() -> None:
     assert body.parent_session_id == "lead-session"  # type: ignore[attr-defined]
     assert body.project_id == PROJECT  # type: ignore[attr-defined]
     text = body.initial_items[0].data["content"][0]["text"]  # type: ignore[attr-defined]
-    assert "helper attempt" in text and "task_progress" in text and "final message" in text
+    assert (
+        "You are a helper for ticket" in text
+        and "helper_progress" in text
+        and "final message" in text
+    )
 
 
 def test_progress_steer_cancel_and_lead_ownership(db_uri: str) -> None:
@@ -444,7 +452,15 @@ def test_task_tools_registered() -> None:
     from omnigent.factory.tools import TOOLS
 
     names = {tool.name for tool in TOOLS}
-    assert {"task_spawn", "task_progress", "task_steer", "task_cancel", "task_complete"} <= names
+    assert {
+        "helper_spawn",
+        "helper_progress",
+        "helper_steer",
+        "helper_cancel",
+        "helper_complete",
+        "helper_list",
+    } <= names
+    assert not {name for name in names if name.startswith("task_")}
 
 
 def test_stale_attempt_fenced_after_lease_expiry(db_uri: str) -> None:
@@ -455,13 +471,15 @@ def test_stale_attempt_fenced_after_lease_expiry(db_uri: str) -> None:
     lease = service.get_slip(PROJECT, slip.id).lease_expires_at
     assert lease is not None
     service.scan_once(now=lease + 1)
-    service.claim_for_spawn(PROJECT, slip.id)
-    service.attach_worker(PROJECT, slip.id, "helper-new")
-    with pytest.raises(TaskSlipError, match="stale helper attempt"):
+    book = SqlAlchemyTaskSlipStore(db_uri).get_book(PROJECT)
+    retry = next(x for x in book.slips.values() if x.previous_run_id == slip.id)
+    service.claim_for_spawn(PROJECT, retry.id)
+    service.attach_worker(PROJECT, retry.id, "helper-new")
+    with pytest.raises(TaskSlipError, match="stale helper run"):
         service.complete(PROJECT, slip.id, "old write", attempt_token=old_token)
-    with pytest.raises(TaskSlipError, match="stale helper attempt"):
+    with pytest.raises(TaskSlipError, match="stale helper run"):
         service.complete_by_worker(PROJECT, "helper-old", "old write")
-    with pytest.raises(TaskSlipError, match="stale helper attempt"):
+    with pytest.raises(TaskSlipError, match="stale helper run"):
         service.progress_by_worker(PROJECT, "helper-old", "still writing")
     done = service.complete_by_worker(PROJECT, "helper-new", "new write")
     assert done is not None and done.result == "new write"
@@ -488,7 +506,7 @@ def test_stage_advance_supersedes_running_helper(db_uri: str) -> None:
     assert superseded.phase == "wake_pending"
     assert superseded.result_kind == "superseded"
     assert "stage advanced open -> in_progress" in (superseded.result or "")
-    with pytest.raises(TaskSlipError, match="stale helper attempt"):
+    with pytest.raises(TaskSlipError, match="stale helper run"):
         service.complete_by_worker(PROJECT, "worker-1", "stale result")
 
 

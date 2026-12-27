@@ -1027,8 +1027,8 @@ class FactoryNotifications:
         if not task_slip_enabled():
             return
         service = self._runtime.task_slip_service()
-        # Lease expiry: requeue, respawn server-side when available, else the
-        # slip stays queued for Lead attach. Exhausted attempts fail-with-result.
+        # Lease expiry: new linked helper run, respawn server-side when
+        # available, else the run stays queued for Lead attach.
         expired = await asyncio.to_thread(service.expire_leases)
         if self._runtime.helper_spawn_available():
             for slip in expired["requeued"]:
@@ -1078,7 +1078,7 @@ class FactoryNotifications:
     def _task_slip_turn_end(self, end: Any) -> None:
         """Turn-end completion: final assistant text reports to Lead.
 
-        Explicit task_complete evidence already saved wins; complete_by_worker
+        Explicit helper_complete evidence already saved wins; complete_by_worker
         only completes a still-running slip, so this is a no-op then.
         """
         from omnigent.factory.task_slip import task_slip_enabled
@@ -2838,8 +2838,8 @@ class FactoryNotifications:
                             _Delivery(
                                 lead,
                                 f"[ticket {ticket.id} comment] {text}\n"
-                                "You own this ticket. Decide: task_steer a running "
-                                "helper, task_spawn a new helper, or ignore. "
+                                "You own this ticket. Decide: helper_steer a running "
+                                "helper, helper_spawn a new helper, or ignore. "
                                 "The comment was not sent to any helper. "
                                 "Check the ticket for latest comments; bursts coalesce.",
                                 False,

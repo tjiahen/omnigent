@@ -895,7 +895,7 @@ def _task_service(call: _Call) -> Any:
 
     if not task_slip_enabled():
         raise OmnigentError(
-            "Task slips are off (OMNIGENT_FACTORY_TASK_SLIP=1 enables them)",
+            "Helper runs are off (OMNIGENT_FACTORY_TASK_SLIP=1 enables them)",
             code=ErrorCode.FORBIDDEN,
         )
     return call.factory.task_slip_service()
@@ -986,7 +986,8 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         "helper_id": slip.id,
         "stage_id": slip.stage_id,
         "stage_name": slip.stage_name,
-        "helper_attempt_id": slip.id,
+        "helper_run_id": slip.id,
+        "previous_run_id": slip.previous_run_id,
         "skills": slip.skills,
         "access": slip.access,
         "phase": slip.phase,
@@ -998,9 +999,9 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             if worker is not None
             else "Server spawn unavailable or failed; spawn the helper session "
             "yourself (sys_session_send) with derived helper brief: "
-            f"{slip.brief} Then call task_attach(task_id=helper_id, "
+            f"{slip.brief} Then call helper_attach(task_id=helper_id, "
             "worker_session_id=<child session>). The helper must call "
-            "task_progress as it works; its final message wakes you "
+            "helper_progress as it works; its final message wakes you "
             "automatically, no ack needed."
         ),
     }
@@ -1040,7 +1041,7 @@ async def _task_complete(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         if slip is None:
             raise OmnigentError(
-                "No running helper slip for this session", code=ErrorCode.INVALID_INPUT
+                "No running helper run for this session", code=ErrorCode.INVALID_INPUT
             )
         return slip.document()
 
@@ -1062,7 +1063,7 @@ async def _task_progress(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         if slip is None:
             raise OmnigentError(
-                "No running helper slip for this session", code=ErrorCode.INVALID_INPUT
+                "No running helper run for this session", code=ErrorCode.INVALID_INPUT
             )
         return slip.document()
 
@@ -1487,33 +1488,33 @@ TOOLS: tuple[_Tool, ...] = (
         _set_home_space,
     ),
     _Tool(
-        "task_spawn",
-        "Spawn a dynamic helper on a ticket under you (Lead parent, no role session). "
-        "Writes a durable slip first, linked by ticket id (task_id); stage follows "
+        "helper_spawn",
+        "Spawn a helper on a ticket under you (Lead parent, no role session). "
+        "Runtime records a durable helper run first, linked by ticket id (task_id); stage follows "
         "the ticket's board stage; helper brief derived from stage name/instructions "
         "at spawn, helper limit enforced. Server spawns/attaches the helper when it can; "
-        "otherwise spawn it yourself and task_attach. One ticket, many helper "
-        "attempts. Progress and final report "
+        "otherwise spawn it yourself and helper_attach. One ticket, many helper "
+        "runs; retry is a new run linked to the previous run. Progress and final report "
         "wake you automatically, no ack. Flag OMNIGENT_FACTORY_TASK_SLIP=1." + _SCOPE,
         _TaskSpawn,
         _task_spawn,
     ),
     _Tool(
-        "task_attach",
-        "Attach the helper session you spawned to its slip (task_id is the helper_id "
-        "from task_spawn); starts its lease." + _SCOPE,
+        "helper_attach",
+        "Attach the helper session you spawned to its run (task_id is the helper_id "
+        "from helper_spawn); starts its lease." + _SCOPE,
         _TaskAttach,
         _task_attach,
     ),
     _Tool(
-        "task_complete",
-        "Helper only, optional: save explicit evidence result on your slip. "
+        "helper_complete",
+        "Helper only, optional: save explicit evidence result on your run. "
         "Without it your final message is delivered automatically at turn end." + _SCOPE,
         _TaskComplete,
         _task_complete,
     ),
     _Tool(
-        "task_ack",
+        "helper_ack",
         "Parent only, fallback: ack a delivered helper report (task_id is the "
         "helper_id). Normal reports ack when your turn ends or you take a next task action."
         + _SCOPE,
@@ -1521,14 +1522,14 @@ TOOLS: tuple[_Tool, ...] = (
         _task_ack,
     ),
     _Tool(
-        "task_progress",
-        "Helper only: record one progress step on your slip timeline; extends "
-        "your lease. Lead sees it in task_list and on the board card." + _SCOPE,
+        "helper_progress",
+        "Helper only: record one progress step on your run timeline; extends "
+        "your lease. Lead sees it in helper_list and on the board card." + _SCOPE,
         _TaskProgress,
         _task_progress,
     ),
     _Tool(
-        "task_steer",
+        "helper_steer",
         "Lead parent only: send a steer message to your running helper "
         "(task_id is the helper_id). Ticket comments wake you, not the helper; "
         "you decide steer, spawn, or ignore." + _SCOPE,
@@ -1536,7 +1537,7 @@ TOOLS: tuple[_Tool, ...] = (
         _task_steer,
     ),
     _Tool(
-        "task_cancel",
+        "helper_cancel",
         "Lead parent only: cancel your queued/running helper (task_id is the "
         "helper_id), request session Stop, and wake yourself with the "
         "cancelled result." + _SCOPE,
@@ -1544,14 +1545,14 @@ TOOLS: tuple[_Tool, ...] = (
         _task_cancel,
     ),
     _Tool(
-        "task_list",
-        "List tickets with helpers: each ticket's board stage and its helpers "
-        "with phase, lease, attempts, result and ack state." + _SCOPE,
+        "helper_list",
+        "List tickets with helper runs: each ticket's board stage and its runs "
+        "with phase, lease, previous_run_id, result and ack state." + _SCOPE,
         _NoArguments,
         _task_list,
     ),
     _Tool(
-        "task_stage_advance",
+        "ticket_stage_advance",
         "Move a ticket to the next board stage on evidence, through the existing "
         "ticket mechanism. Leaving Review is human approval only; this tool cannot do it."
         + _SCOPE,
@@ -1566,7 +1567,22 @@ TOOLS: tuple[_Tool, ...] = (
         _interrupt,
     ),
 )
+# Legacy task_* names alias the helper_* tools (same handlers/schemas).
+_LEGACY_TOOL_ALIASES = {
+    "task_spawn": "helper_spawn",
+    "task_attach": "helper_attach",
+    "task_complete": "helper_complete",
+    "task_ack": "helper_ack",
+    "task_progress": "helper_progress",
+    "task_steer": "helper_steer",
+    "task_cancel": "helper_cancel",
+    "task_list": "helper_list",
+    "task_stage_advance": "ticket_stage_advance",
+}
 _BY_NAME = {tool.name: tool for tool in TOOLS}
+for _legacy, _primary in _LEGACY_TOOL_ALIASES.items():
+    _tool = _BY_NAME[_primary]
+    _BY_NAME[_legacy] = _Tool(_legacy, _tool.description, _tool.arguments, _tool.run)
 
 
 def _schema(model: type[BaseModel]) -> dict[str, Any]:
