@@ -71,6 +71,13 @@ def test_a_claim_is_workspace_wide_and_held_by_a_project_kind() -> None:
     kinds.check_doc_kinds({"claim": claim, "holder": DocKind(code=951, cap=1, key=key)})
 
 
+def test_every_doc_kind_has_a_unique_code() -> None:
+    """Stored kind codes are the document identity and must never collide."""
+    codes = [kind.code for kind in kinds.DOC_KINDS.values()]
+    assert len(codes) == len(set(codes))
+    assert kinds.DOC_KINDS["gitlab_binding"].code != kinds.DOC_KINDS["mandate_outcome"].code
+
+
 def test_duplicate_kind_codes_are_refused() -> None:
     """Two kinds sharing a storage code would corrupt each other's documents."""
     key = kinds.key_format(kinds.ID)

@@ -654,7 +654,8 @@ export function FactoryProjectChannels({
                       }}
                     />
                     <p className="text-muted-foreground text-xs">
-                      Webhook triggers: merge request, issue, note, pipeline.
+                      Webhook triggers: merge request, issue, note, pipeline · secret in
+                      Connections.
                     </p>
                     {verifiedYaml !== yaml && (
                       <p className="text-muted-foreground text-xs">Verify before saving.</p>

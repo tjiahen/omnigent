@@ -6,10 +6,21 @@ from typing import Any
 
 import pytest
 
-from omnigent.factory.beta import channels, gitlab_forwarding
+from omnigent.factory.beta import channels, gitlab_api, gitlab_forwarding
 from tests.server.test_factory_beta import make as make
 from tests.server.test_factory_beta_channels import _bot_mr, _live_yaml
-from tests.server.test_factory_beta_gitlab_link import _deliver, _drain, _link, _pipeline
+from tests.server.test_factory_beta_gitlab_link import (
+    _deliver,
+    _drain,
+    _link,
+    _pipeline,
+    _resolve_test_host,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stub_gitlab_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitlab_api, "resolve_host", _resolve_test_host)
 
 
 def _forwards(monkeypatch: pytest.MonkeyPatch) -> list[str]:
