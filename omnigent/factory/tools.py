@@ -76,8 +76,16 @@ from omnigent.planes.api import (
     TicketIntakeRequest,
     TicketUpdateRequest,
 )
+from omnigent.planes.image_admission import image_admission_gate
 from omnigent.planes.ticket_writes import dispatch_ticket_write, ticket_write_actor
-from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
+from omnigent.runtime.content_resolver import (
+    IMAGE_UNCOMPRESSED_UPLOAD_BYTES,
+    MAX_TEXT_UPLOAD_BYTES,
+)
+from omnigent.runtime.mcp_tool_result import (
+    encode_mcp_image_bytes_result,
+    valid_native_image_bytes,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
@@ -87,7 +95,7 @@ from omnigent.stores.conversation_store import (
 if TYPE_CHECKING:
     from fastapi import Request
 
-    from omnigent.entities import Project
+    from omnigent.entities import Project, StoredFile
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
@@ -101,6 +109,7 @@ _SCOPE = " Works on this session's project."
 _PAGING = ("after", "limit")
 #: Most characters of a text file one ``file_view`` call returns.
 FILE_VIEW_MAX_CHARS = 50_000
+_FILE_VIEW_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 Id = Field(min_length=1, max_length=_ID_MAX_CHARS)
 
@@ -212,6 +221,19 @@ class _TaskAttach(_TaskRef):
 
 class _TaskComplete(_Arguments):
     result: str = Field(min_length=1, max_length=8000)
+
+
+class _TaskProgress(_Arguments):
+    label: str = Field(min_length=1, max_length=120)
+    detail: str = Field(default="", max_length=500)
+
+
+class _TaskSteer(_TaskRef):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+class _TaskCancel(_TaskRef):
+    reason: str = Field(default="", max_length=500)
 
 
 class _TaskStageAdvance(_TaskRef):
@@ -501,7 +523,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     }
 
     rules = project_work_rules(settings)
-    result["work_rules"] = rules.document()
+    result["work_rules"] = rules.api_document()
     if rules.error:
         result["work_rules_error"] = rules.error
     return result
@@ -511,6 +533,13 @@ async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, StageEdit)
 
     def edit() -> dict[str, Any]:
+        project = call.caller.project
+        asker = call.factory.project_level(project, call.caller.user_id, known_active=True)
+        if asker is None or asker < LEVEL_MANAGE:
+            raise OmnigentError(
+                "Changing the project's stages needs a Manager or the owner to ask",
+                code=ErrorCode.FORBIDDEN,
+            )
         with call.factory.bounded_session_reads(COORDINATION_LABEL_KEYS):
             return set_stages(call.factory, call.caller, arguments, conversation=call.conversation)
 
@@ -591,7 +620,7 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
     """Refuse unless nobody but the owner can add input to the Lead's session. Reads a
     bounded number of grant pages and refuses when they don't settle it, when the cursor
     stalls, or when the check can't be answered."""
-    from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL
+    from omnigent.server.auth import LEVEL_COMMENT, RESERVED_USER_LOCAL, level_satisfies
 
     refusal = OmnigentError(
         "The Home space is linked only from a Lead session that is the owner's alone",
@@ -609,7 +638,10 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
             grants, next_cursor = permission_store.list_for_session(
                 source.id, after_user_id=cursor
             )
-            if any(grant.user_id != owner and grant.level >= LEVEL_EDIT for grant in grants):
+            if any(
+                grant.user_id != owner and level_satisfies(grant.level, LEVEL_COMMENT)
+                for grant in grants
+            ):
                 raise refusal
             if next_cursor is None:
                 return
@@ -763,18 +795,58 @@ async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
 
 async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _FileView)
-    stored = await to_thread_joined(
-        files.stored_file, call.factory, call.caller, arguments.file_id
-    )
-    content: bytes | None = None
-    if files.is_text(stored):
-        stored, content = await to_thread_joined(
-            files.read_file, call.factory, call.caller, stored
+    for _ in range(files.FILE_READ_ATTEMPTS):
+        stored = await to_thread_joined(
+            files.stored_file, call.factory, call.caller, arguments.file_id
         )
+        try:
+            if (
+                stored.content_type in _FILE_VIEW_IMAGE_TYPES
+                and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+            ):
+                # Keep admission until the captured blob's worker has joined, even on cancel.
+                async with image_admission_gate():
+                    return await to_thread_joined(_file_view_output, call, arguments, stored)
+            return await to_thread_joined(_file_view_output, call, arguments, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.NOT_FOUND:
+                raise
+    raise OmnigentError(
+        "The file changed during the read. Retry the request.", code=ErrorCode.STORAGE_UNAVAILABLE
+    )
+
+
+def _file_view_output(call: _Call, arguments: _FileView, stored: StoredFile) -> _ToolText:
+    """Read and render file content in a worker, including every image encoding pass."""
+    content: bytes | None = None
+    is_image = stored.content_type in _FILE_VIEW_IMAGE_TYPES
+    if (not is_image and files.is_text(stored)) or (
+        is_image and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    ):
+        content = files.file_bytes(call.factory, stored)
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
-    if not files.is_text(stored):
+    if stored.content_type in _FILE_VIEW_IMAGE_TYPES or not files.is_text(stored):
+        media_type = stored.content_type or ""
+        if (
+            media_type in _FILE_VIEW_IMAGE_TYPES
+            and content is not None
+            and len(content) <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+            and valid_native_image_bytes(content, media_type)
+        ):
+            return _ToolText(
+                encode_mcp_image_bytes_result(
+                    files.fenced(found),
+                    content,
+                    media_type,
+                    is_error=False,
+                )
+            )
         found["text"] = None
-        found["note"] = "This tool returns the text of text files only."
+        found["note"] = (
+            "This tool returns text files and valid PNG, JPEG, GIF or WebP images "
+            f"up to {IMAGE_UNCOMPRESSED_UPLOAD_BYTES // (1024 * 1024)} MB only. "
+            "Other binaries and oversized or invalid images come back without their content."
+        )
         return _ToolText(files.fenced(found))
     assert content is not None
     text = content.decode("utf-8", errors="replace")
@@ -830,7 +902,7 @@ def _task_service(call: _Call) -> Any:
 
 
 def _board_stages(settings: Any) -> tuple[Any, ...]:
-    """Project board stages as slip snapshots; review stage flagged for sign-off."""
+    """Project board stages as slip snapshots; review stage flagged for approval."""
     from omnigent.factory.task_slip import BoardStage
 
     stages = project_stages(settings)
@@ -851,6 +923,9 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, _TaskSpawn)
     tickets.require_level(call.caller, LEVEL_EDIT)
     service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
     settings = await to_thread_joined(factory_settings, call.caller.project.config)
     board = _board_stages(settings)
     stage_id = arguments.stage_id
@@ -906,30 +981,27 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     elif worker is None and spawn_error is None and call.factory.helper_spawn_available():
         # Claimed but parent/project/agent gone: release back to queued.
         slip = await to_thread_joined(service.release_claim, call.caller.project.id, slip.id)
-    from omnigent.factory.task_slip import preset_for_stage
-
-    preset = preset_for_stage(stage)
     return {
         "task_id": slip.task_id,
         "helper_id": slip.id,
         "stage_id": slip.stage_id,
         "stage_name": slip.stage_name,
-        "preset": slip.preset,
+        "helper_attempt_id": slip.id,
         "skills": slip.skills,
         "access": slip.access,
         "phase": slip.phase,
         "worker_session_id": slip.worker_session_id,
         "spawned_by_server": worker is not None,
         "next": (
-            "Helper session spawned by server and attached; its report wakes "
-            "you, then call task_ack(task_id=helper_id)."
+            "Helper session spawned by server and attached; progress and its "
+            "final report wake you automatically, no ack needed."
             if worker is not None
             else "Server spawn unavailable or failed; spawn the helper session "
-            "yourself (sys_session_send) with brief + preset instruction: "
-            f"{preset['instruction']} Then call task_attach(task_id=helper_id, "
+            "yourself (sys_session_send) with derived helper brief: "
+            f"{slip.brief} Then call task_attach(task_id=helper_id, "
             "worker_session_id=<child session>). The helper must call "
-            "task_complete(result=...) before ending; its report wakes you, "
-            "then call task_ack(task_id=helper_id)."
+            "task_progress as it works; its final message wakes you "
+            "automatically, no ack needed."
         ),
     }
 
@@ -958,9 +1030,14 @@ async def _task_complete(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     service = _task_service(call)
 
     def complete() -> dict[str, Any]:
-        slip = service.complete_by_worker(
-            call.caller.project.id, call.conversation.id, arguments.result
-        )
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            slip = service.complete_by_worker(
+                call.caller.project.id, call.conversation.id, arguments.result
+            )
+        except TaskSlipError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
         if slip is None:
             raise OmnigentError(
                 "No running helper slip for this session", code=ErrorCode.INVALID_INPUT
@@ -968,6 +1045,91 @@ async def _task_complete(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         return slip.document()
 
     return await to_thread_joined(complete)
+
+
+async def _task_progress(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskProgress)
+    service = _task_service(call)
+
+    def progress() -> dict[str, Any]:
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            slip = service.progress_by_worker(
+                call.caller.project.id, call.conversation.id, arguments.label, arguments.detail
+            )
+        except TaskSlipError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        if slip is None:
+            raise OmnigentError(
+                "No running helper slip for this session", code=ErrorCode.INVALID_INPUT
+            )
+        return slip.document()
+
+    return await to_thread_joined(progress)
+
+
+async def _task_steer(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskSteer)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    from omnigent.factory.task_slip import TaskSlipError
+
+    try:
+        slip = await to_thread_joined(
+            service.require_lead_helper,
+            call.caller.project.id,
+            arguments.task_id,
+            call.conversation.id,
+        )
+    except (TaskSlipError, KeyError) as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    if not slip.worker_session_id:
+        raise OmnigentError("Helper has no session yet to steer", code=ErrorCode.INVALID_INPUT)
+    if not await call.factory.steer_helper_session(slip, arguments.message):
+        raise OmnigentError(
+            "Steer delivery unavailable on this server", code=ErrorCode.RUNNER_UNAVAILABLE
+        )
+    updated = await to_thread_joined(
+        service.record_steer,
+        call.caller.project.id,
+        arguments.task_id,
+        call.conversation.id,
+        arguments.message,
+    )
+    return {**updated.document(), "steered": True}
+
+
+async def _task_cancel(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskCancel)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    from omnigent.factory.task_slip import TaskSlipError
+
+    try:
+        slip = await to_thread_joined(
+            service.require_lead_helper,
+            call.caller.project.id,
+            arguments.task_id,
+            call.conversation.id,
+        )
+    except (TaskSlipError, KeyError) as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    stopped = await call.factory.cancel_helper_session(slip)
+    updated = await to_thread_joined(
+        service.cancel,
+        call.caller.project.id,
+        arguments.task_id,
+        call.conversation.id,
+        arguments.reason,
+    )
+    return {**updated.document(), "session_stop_requested": stopped}
 
 
 async def _task_ack(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -997,6 +1159,12 @@ async def _task_stage_advance(call: _Call, arguments: BaseModel) -> dict[str, An
     assert isinstance(arguments, _TaskStageAdvance)
     tickets.require_level(call.caller, LEVEL_EDIT)
     service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
     settings = await to_thread_joined(factory_settings, call.caller.project.config)
     board = _board_stages(settings)
     record = await to_thread_joined(service.get_record, call.caller.project.id, arguments.task_id)
@@ -1011,7 +1179,7 @@ async def _task_stage_advance(call: _Call, arguments: BaseModel) -> dict[str, An
     current = board[index]
     if current.is_review:
         raise OmnigentError(
-            "Review sign-off is human-only; this tool cannot move it",
+            "Review approval is human-only; this tool cannot move it",
             code=ErrorCode.FORBIDDEN,
         )
     if current.is_complete or index >= len(board) - 1:
@@ -1081,7 +1249,8 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "stages_set",
-        "Replace this project's ordered stages (Editor). Read project_get first and "
+        "Replace this project's ordered stages when a Manager or the owner asks (Editor). "
+        "Read project_get first and "
         "send the full list, keeping existing ids where possible. For each removed stage "
         "that holds tickets, pass moves from its id to a remaining stage's id. "
         f"An edit can move at most {STAGE_EDIT_TICKET_MAX} tickets. "
@@ -1151,11 +1320,18 @@ TOOLS: tuple[_Tool, ...] = (
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
         "can't be deleted. Optional external_ref is an HTTP or HTTPS URL saved as a ticket link. "
+        "Optional source_ticket_id files a follow-up of a same-project ticket you can edit: "
+        "the source is linked as related. For automatic follow-ups, both requester and owner "
+        "use the source owner when you independently decide to extend that ticket; "
+        "for an explicit human request, set follow_up_for=caller. "
+        "Source labels and approvals are not copied; the actual filer is recorded for audit. "
+        "Ordinary approval rules use the chosen requester. "
         "Returns a receipt: the ticket's id, number, title, stage_id, labels and "
         "last_position. ticket_get reads the whole ticket." + _SCOPE,
         TicketCreate,
         _receipted(tickets.create_ticket, TicketCreateRequest),
     ),
+    # Factory isn't deployed yet, so accepting and advertising ship together.
     _Tool(
         "ticket_update",
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
@@ -1164,6 +1340,7 @@ TOOLS: tuple[_Tool, ...] = (
         "owner or a current project Reviewer using its own uncapped Manager authority. "
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
+        "Pass one-line choices without @ in ask_options; keep them readable in the question too. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
         "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
         "ticket_get reads the whole ticket." + _SCOPE,
@@ -1269,8 +1446,11 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "file_view",
-        "Read a project file by its id: its name, type and size, and for a text file up to "
-        f"{FILE_VIEW_MAX_CHARS:,} characters of its text from offset. Other files come back "
+        "Read a project file by its id (the file_id in an attachment link "
+        "/v1/projects/<project_id>/files/<file_id>/content): its name, type and size, "
+        f"and for a text file up to {FILE_VIEW_MAX_CHARS:,} characters from offset. "
+        "PNG, JPEG, GIF and WebP images come back as images the model can see, up to "
+        f"{IMAGE_UNCOMPRESSED_UPLOAD_BYTES // (1024 * 1024)} MB. Other files come back "
         "without their content." + _SCOPE,
         _FileView,
         _file_view,
@@ -1298,9 +1478,11 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "home_space_set",
         "Link a Space to the project's Home tab, or replace the one linked with another. "
-        "Only the Lead's own session may call, for a project its owner works in alone, and "
+        "Only the Lead's own session may call, including on a shared project, and "
         "the Space must be one of the owner's, published and not a template. It can't "
-        "unlink one." + _SCOPE,
+        "unlink one. On a shared project, keep the current Home or link a new candidate "
+        "created by this Lead session for this project. Other existing Spaces are the "
+        "owner's to choose." + _SCOPE,
         _HomeSpaceSet,
         _set_home_space,
     ),
@@ -1308,11 +1490,11 @@ TOOLS: tuple[_Tool, ...] = (
         "task_spawn",
         "Spawn a dynamic helper on a ticket under you (Lead parent, no role session). "
         "Writes a durable slip first, linked by ticket id (task_id); stage follows "
-        "the ticket's board stage, preset derived from that stage's name/instructions, "
-        "helper limit "
-        "enforced. Server spawns and attaches the helper session when it can; "
-        "otherwise spawn it yourself and task_attach. Its report wakes you and "
-        "you task_ack. Flag OMNIGENT_FACTORY_TASK_SLIP=1." + _SCOPE,
+        "the ticket's board stage; helper brief derived from stage name/instructions "
+        "at spawn, helper limit enforced. Server spawns/attaches the helper when it can; "
+        "otherwise spawn it yourself and task_attach. One ticket, many helper "
+        "attempts. Progress and final report "
+        "wake you automatically, no ack. Flag OMNIGENT_FACTORY_TASK_SLIP=1." + _SCOPE,
         _TaskSpawn,
         _task_spawn,
     ),
@@ -1325,17 +1507,41 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "task_complete",
-        "Helper only: save your result on your slip before ending. The result is "
-        "persisted first, then delivered to your parent session as a wake." + _SCOPE,
+        "Helper only, optional: save explicit evidence result on your slip. "
+        "Without it your final message is delivered automatically at turn end." + _SCOPE,
         _TaskComplete,
         _task_complete,
     ),
     _Tool(
         "task_ack",
-        "Parent only: ack a delivered helper report (task_id is the helper_id). "
-        "Unacked reports redeliver after restart." + _SCOPE,
+        "Parent only, fallback: ack a delivered helper report (task_id is the "
+        "helper_id). Normal reports ack when your turn ends or you take a next task action."
+        + _SCOPE,
         _TaskRef,
         _task_ack,
+    ),
+    _Tool(
+        "task_progress",
+        "Helper only: record one progress step on your slip timeline; extends "
+        "your lease. Lead sees it in task_list and on the board card." + _SCOPE,
+        _TaskProgress,
+        _task_progress,
+    ),
+    _Tool(
+        "task_steer",
+        "Lead parent only: send a steer message to your running helper "
+        "(task_id is the helper_id). Ticket comments wake you, not the helper; "
+        "you decide steer, spawn, or ignore." + _SCOPE,
+        _TaskSteer,
+        _task_steer,
+    ),
+    _Tool(
+        "task_cancel",
+        "Lead parent only: cancel your queued/running helper (task_id is the "
+        "helper_id), request session Stop, and wake yourself with the "
+        "cancelled result." + _SCOPE,
+        _TaskCancel,
+        _task_cancel,
     ),
     _Tool(
         "task_list",
@@ -1347,7 +1553,7 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "task_stage_advance",
         "Move a ticket to the next board stage on evidence, through the existing "
-        "ticket mechanism. Leaving Review is human sign-off only; this tool cannot do it."
+        "ticket mechanism. Leaving Review is human approval only; this tool cannot do it."
         + _SCOPE,
         _TaskStageAdvance,
         _task_stage_advance,

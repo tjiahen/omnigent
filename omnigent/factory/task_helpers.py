@@ -1,8 +1,8 @@
-"""Server-side helper spawn for task slips (flag-gated, additive).
+"""Server-side helper spawn for helper attempts (flag-gated, additive).
 
 Reuses the existing session-create handler registered on ``app.state``;
 no new session storage, schema, or transport. Returns ``None`` when spawn
-is unavailable so the slip stays queued for Lead attach; create failures
+is unavailable so the attempt stays queued for Lead attach; create failures
 raise so the caller can fail-with-result.
 """
 
@@ -26,27 +26,25 @@ async def spawn_helper_session(runtime: Any, app: Any, slip: Any) -> str | None:
         return None
     from fastapi import Request
 
-    from omnigent.factory.task_slip import BoardStage, preset_for_stage
     from omnigent.server.schemas import ProjectSessionCreateRequest
 
-    instruction = preset_for_stage(
-        BoardStage(slip.stage_id, slip.stage_name, slip.stage_instructions)
-    )["instruction"]
     skills = ", ".join(slip.skills) or "none"
     text = (
-        f"You are the {slip.preset} for ticket {slip.task_id} "
+        f"You are a helper attempt for ticket {slip.task_id} "
         f"(board stage {slip.stage_name}, access {slip.access}, skills: {skills}).\n"
-        f"{instruction}\n\nBrief:\n{slip.brief}\n\n"
-        "Before ending, call the Factory task_complete tool with your "
-        "result; that report wakes the Lead parent. You cannot approve "
-        "or merge your own work; sign-off is human on exact SHA."
+        f"Brief:\n{slip.brief}\n\n"
+        "Report progress with task_progress(label, detail) as you work. "
+        "Your final message is delivered to the Lead parent automatically "
+        "when your turn ends; call task_complete(result) only to save "
+        "explicit evidence. You cannot approve or merge your own work; "
+        "sign-off is human on exact SHA."
     )
     body = ProjectSessionCreateRequest.model_validate(
         {
             "agent_id": parent.agent_id,
             "project_id": slip.project_id,
             "parent_session_id": slip.parent_session_id,
-            "title": f"{slip.preset}: {slip.brief[:60]}",
+            "title": f"{slip.stage_name} helper: {slip.brief[:60]}",
             "initial_items": [
                 {
                     "type": "message",
@@ -60,3 +58,45 @@ async def spawn_helper_session(runtime: Any, app: Any, slip: Any) -> str | None:
     request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
     session = await create(request, project.user_id, body)
     return str(session.id)
+
+
+async def steer_helper_session(runtime: Any, app: Any, slip: Any, message: str) -> bool:
+    """Deliver a Lead steer turn to the running helper via turn delivery."""
+    delivery = getattr(app.state, "turn_delivery", None) if app is not None else None
+    if delivery is None or not slip.worker_session_id:
+        return False
+    project = await asyncio.to_thread(runtime.project, slip.project_id)
+    if project is None:
+        return False
+    import uuid
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.planes.api import TurnDeliveryRequest
+
+    delivered = await delivery.deliver(
+        slip.worker_session_id,
+        TurnDeliveryRequest(
+            workspace_id=current_workspace_id(),
+            project_id=slip.project_id,
+            stable_id=uuid.uuid4().hex,
+            text=f"[Lead steer for ticket {slip.task_id}] {message}",
+            user_id=project.user_id,
+            automatic="ticket_update",
+        ),
+    )
+    return bool(delivered)
+
+
+async def cancel_helper_session(app: Any, slip: Any) -> bool:
+    """Request ordinary Stop for the helper session; False when unavailable."""
+    handler = getattr(app.state, "session_interrupt", None) if app is not None else None
+    if handler is None or not slip.worker_session_id:
+        return False
+    from fastapi import Request
+
+    request = Request({"type": "http", "app": app, "headers": [], "query_string": b""})
+    try:
+        await handler(request, slip.worker_session_id)
+    except Exception:  # noqa: BLE001 - attempt cancel still records; stop is best effort
+        return False
+    return True

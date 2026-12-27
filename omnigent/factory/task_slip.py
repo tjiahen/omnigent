@@ -1,6 +1,6 @@
-"""Durable helper slips: queue/wake statechart for ticket-as-task Factory.
+"""Durable helper attempts: queue/wake statechart for ticket-as-task Factory.
 
-A slip is the record that a Lead parent session
+A HelperAttempt (internal storage name: slip) is the record that a Lead parent session
 delegated one unit of work and is owed a report. Lifecycle:
 
     queued -> running -> wake_pending -> delivered -> acked
@@ -8,7 +8,10 @@ delegated one unit of work and is owed a report. Lifecycle:
 
 Result is persisted before any wake is attempted (outbox pattern): the
 dispatcher only delivers slips already in ``wake_pending``, dedupes by
-task id, and redelivers until the parent acks. Restart is a self-loop:
+slip id, and leaves delivered slips unacked until the Lead incorporates
+the report (its turn ends or it takes a next task action); delivered
+slips older than the redelivery window return to ``wake_pending``.
+Restart is a self-loop:
 scanners rescan ``wake_pending`` and expired leases from the store.
 
 Storage follows the ``seen.py`` convention: one JSON document per project
@@ -51,6 +54,8 @@ TASK_SLIPS_MAX = 200
 TASK_SLIP_VALUE_MAX_BYTES = 256 * 1024
 MAX_ATTEMPTS = 2
 DEFAULT_LEASE_SECONDS = 300
+REDELIVER_AFTER_SECONDS = 300
+COMMENT_WAKE_WINDOW_SECONDS = 60
 
 Phase = Literal["queued", "running", "wake_pending", "delivered", "acked"]
 
@@ -84,15 +89,15 @@ _LEGACY_STAGE_IDS = {
 }
 
 
-def preset_for_stage(stage: BoardStage) -> dict[str, Any]:
-    """Helper preset derived from the board stage name + instructions."""
-    return {
-        "preset": f"{stage.name} helper",
-        "access": "read",
-        "skills": [],
-        "instruction": stage.instructions
-        or f"Work the ticket's {stage.name} stage and report evidence.",
-    }
+def helper_brief_for_stage(stage: BoardStage, brief: str) -> str:
+    """Derive helper brief from board stage name + instructions at spawn.
+
+    No stored Preset entity/config: stage is the only configuration.
+    """
+    instruction = (
+        stage.instructions or f"Work the ticket's {stage.name} stage and report evidence."
+    )
+    return f"[{stage.name} stage] {instruction}\n\n{brief}"
 
 
 def _stage_snapshot(raw: dict[str, Any]) -> BoardStage:
@@ -112,7 +117,7 @@ def _stage_snapshot(raw: dict[str, Any]) -> BoardStage:
 
 # Legal transitions; anything else is rejected, never coerced.
 _TRANSITIONS: dict[str, frozenset[str]] = {
-    "queued": frozenset({"running"}),
+    "queued": frozenset({"running", "wake_pending"}),  # cancel before spawn
     "running": frozenset({"queued", "wake_pending"}),
     "wake_pending": frozenset({"delivered"}),
     "delivered": frozenset({"acked", "wake_pending"}),
@@ -140,18 +145,21 @@ class TaskSlip:
     stage_instructions: str = ""
     stage_is_complete: bool = False
     stage_is_review: bool = False
-    preset: str = "Open helper"
     skills: list[str] = field(default_factory=list)
     access: Literal["read", "write"] = "read"
     phase: Phase = "queued"
     attempts: int = 0
+    attempt_token: int = 0
     worker_session_id: str | None = None
+    superseded_worker_ids: list[str] = field(default_factory=list)
+    result_kind: str | None = None
     lease_expires_at: int | None = None
     result: str | None = None
     created_at: int = 0
     updated_at: int = 0
     delivered_at: int | None = None
     acked_at: int | None = None
+    progress: list[dict[str, Any]] = field(default_factory=list)
 
     def transition(self, to: Phase, now: int) -> None:
         if to not in _TRANSITIONS[self.phase]:
@@ -173,18 +181,21 @@ class TaskSlip:
             "stage_instructions": self.stage_instructions,
             "stage_is_complete": self.stage_is_complete,
             "stage_is_review": self.stage_is_review,
-            "preset": self.preset,
             "skills": list(self.skills),
             "access": self.access,
             "phase": self.phase,
             "attempts": self.attempts,
+            "attempt_token": self.attempt_token,
             "worker_session_id": self.worker_session_id,
+            "superseded_worker_ids": list(self.superseded_worker_ids),
+            "result_kind": self.result_kind,
             "lease_expires_at": self.lease_expires_at,
             "result": self.result,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "delivered_at": self.delivered_at,
             "acked_at": self.acked_at,
+            "progress": [dict(step) for step in self.progress[-20:]],
         }
 
     @classmethod
@@ -203,18 +214,31 @@ class TaskSlip:
                 stage_instructions=_stage_snapshot(raw).instructions,
                 stage_is_complete=_stage_snapshot(raw).is_complete,
                 stage_is_review=_stage_snapshot(raw).is_review,
-                preset=str(raw.get("preset") or f"{_stage_snapshot(raw).name} helper"),
                 skills=[str(x) for x in raw.get("skills", []) if isinstance(x, str)],
                 access="write" if raw.get("access") == "write" else "read",
                 phase=raw["phase"],
                 attempts=int(raw["attempts"]),
+                attempt_token=int(raw.get("attempt_token") or raw["attempts"]),
                 worker_session_id=raw.get("worker_session_id"),
+                superseded_worker_ids=[
+                    str(x) for x in raw.get("superseded_worker_ids", []) if isinstance(x, str)
+                ][-10:],
+                result_kind=raw.get("result_kind"),
                 lease_expires_at=raw.get("lease_expires_at"),
                 result=raw.get("result"),
                 created_at=int(raw["created_at"]),
                 updated_at=int(raw["updated_at"]),
                 delivered_at=raw.get("delivered_at"),
                 acked_at=raw.get("acked_at"),
+                progress=[
+                    {
+                        "label": str(step.get("label") or "")[:120],
+                        "detail": str(step.get("detail") or "")[:500],
+                        "at": int(step.get("at") or 0),
+                    }
+                    for step in raw.get("progress", [])
+                    if isinstance(step, dict) and step.get("label")
+                ][-20:],
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -306,6 +330,7 @@ class TaskSlipBook:
 
     slips: dict[str, TaskSlip] = field(default_factory=dict)
     tasks: dict[str, TaskRecord] = field(default_factory=dict)
+    comment_wakes: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, raw: str | None) -> TaskSlipBook:
@@ -343,7 +368,16 @@ class TaskSlipBook:
                     updated_at=slip.updated_at,
                 ),
             )
-        return cls(slips=slips, tasks=tasks)
+        comment_wakes = {
+            str(ticket_id): {
+                "cursor": int(state.get("cursor") or 0),
+                "last_wake_at": int(state.get("last_wake_at") or 0),
+                "coalesced": int(state.get("coalesced") or 0),
+            }
+            for ticket_id, state in (value.get("comment_wakes") or {}).items()
+            if isinstance(state, dict)
+        }
+        return cls(slips=slips, tasks=tasks, comment_wakes=comment_wakes)
 
     def serialized(self) -> str:
         return json.dumps(
@@ -351,6 +385,7 @@ class TaskSlipBook:
                 "v": TASK_SLIP_VERSION,
                 "tasks": [t.document() for t in self.tasks.values()],
                 "slips": [s.document() for s in self.slips.values()],
+                "comment_wakes": self.comment_wakes,
             },
             separators=(",", ":"),
         )
@@ -481,21 +516,19 @@ class TaskSlipService:
         (the Lead spawns the helper session, then attaches it).
         """
         stage = stage or DEFAULT_BOARD_STAGES[0]
-        stage_preset = preset_for_stage(stage)
         slip = TaskSlip(
             id=uuid.uuid4().hex,
             project_id=project_id,
             parent_session_id=parent_session_id,
-            brief=brief,
+            brief=helper_brief_for_stage(stage, brief),
             task_id=task_id or uuid.uuid4().hex,
             stage_id=stage.id,
             stage_name=stage.name,
             stage_instructions=stage.instructions,
             stage_is_complete=stage.is_complete,
             stage_is_review=stage.is_review,
-            preset=str(stage_preset["preset"]),
-            skills=list(skills) if skills is not None else list(stage_preset["skills"]),
-            access=access or stage_preset["access"],
+            skills=list(skills) if skills is not None else [],
+            access=access or "read",
         )
 
         def add(book: TaskSlipBook, now: int) -> TaskSlip:
@@ -540,9 +573,17 @@ class TaskSlipService:
             slip = book.slips[slip_id]
             if slip.phase == "queued":
                 slip.attempts += 1
+                slip.attempt_token += 1
                 slip.transition("running", now)
             elif slip.phase != "running":
                 raise TaskSlipError(f"cannot attach worker to {slip.phase} slip")
+            elif slip.worker_session_id and slip.worker_session_id != worker_session_id:
+                # Replacement attempt fences the previous helper session.
+                slip.superseded_worker_ids = [
+                    *slip.superseded_worker_ids,
+                    slip.worker_session_id,
+                ][-10:]
+                slip.attempt_token += 1
             slip.worker_session_id = worker_session_id
             slip.lease_expires_at = now + self._lease_seconds
             slip.updated_at = now
@@ -557,7 +598,16 @@ class TaskSlipService:
         book = self._store.get_book(project_id)
         for slip in book.slips.values():
             if slip.worker_session_id == worker_session_id and slip.phase == "running":
-                return self.complete(project_id, slip.id, result)
+                return self.complete(project_id, slip.id, result, attempt_token=slip.attempt_token)
+            if worker_session_id in slip.superseded_worker_ids:
+                raise TaskSlipError(
+                    f"stale helper attempt for slip {slip.id}: superseded, result rejected"
+                )
+            if slip.worker_session_id == worker_session_id and slip.phase != "running":
+                raise TaskSlipError(
+                    f"helper already {slip.result_kind or slip.phase}; "
+                    f"completion rejected: {slip.result}"
+                )
         return None
 
     def get_record(self, project_id: str, task_id: str) -> TaskRecord | None:
@@ -576,7 +626,7 @@ class TaskSlipService:
         """Record evidence moving ticket to next board stage.
 
         Board stages are canonical: *stages* is the project's ordered board
-        stage list. Leaving the review stage is human sign-off on exact SHA;
+        stage list. Leaving the review stage is human approval on exact SHA;
         agent actors are refused. Caller moves the board ticket itself via
         the existing ticket mechanism; this records the evidence/intent
         linked by ticket id, never a second stage truth.
@@ -598,9 +648,9 @@ class TaskSlipService:
             nxt = stages[index + 1]
             if current.is_review:
                 if actor_kind != "human":
-                    raise TaskSlipError("review sign-off needs a human; helpers never approve")
+                    raise TaskSlipError("review approval needs a human; helpers never approve")
                 if not sha:
-                    raise TaskSlipError("sign-off needs the exact SHA")
+                    raise TaskSlipError("approval needs the exact SHA")
                 record.signoff_sha = sha
             record.evidence.append(
                 {"from_stage": current.id, "to_stage": nxt.id, "detail": evidence}
@@ -610,10 +660,22 @@ class TaskSlipService:
             record.stage_is_complete, record.stage_is_review = nxt.is_complete, nxt.is_review
             record.updated_at = now
             for slip in book.slips.values():
-                if slip.task_id == task_id:
-                    slip.stage_id, slip.stage_name = nxt.id, nxt.name
-                    slip.stage_instructions = nxt.instructions
-                    slip.stage_is_complete, slip.stage_is_review = nxt.is_complete, nxt.is_review
+                if slip.task_id == task_id and slip.phase in ("queued", "running"):
+                    # Stage moved under a live helper: supersede it with a
+                    # clear result/wake instead of stale brief continuing.
+                    if slip.worker_session_id:
+                        slip.superseded_worker_ids = [
+                            *slip.superseded_worker_ids,
+                            slip.worker_session_id,
+                        ][-10:]
+                    slip.attempt_token += 1
+                    slip.result = (
+                        f"superseded: ticket stage advanced {current.id} -> {nxt.id}; "
+                        "helper brief is stale, spawn a fresh helper for the new stage"
+                    )
+                    slip.result_kind = "superseded"
+                    slip.lease_expires_at = None
+                    slip.transition("wake_pending", now)
             return record
 
         return self._store.update(project_id, advance)
@@ -638,11 +700,12 @@ class TaskSlipService:
             if record.stage_is_complete:
                 status = "Done"
             elif record.stage_is_review:
-                status = "Ready for sign-off"
+                status = "Ready for approval"
             elif waiting:
                 status = "Ready for review"
             elif running:
-                status = f"{record.stage_name} running"
+                latest = running[-1].progress[-1]["label"] if running[-1].progress else ""
+                status = f"{record.stage_name} running" + (f" · {latest}" if latest else "")
             else:
                 status = record.stage_name
             timeline = [
@@ -663,13 +726,16 @@ class TaskSlipService:
                 }
             ]
             for index, slip in enumerate(slips, start=1):
-                steps = [{"label": f"{slip.preset} helper spawned", "detail": slip.brief}]
+                steps = [{"label": f"{slip.stage_name} helper spawned", "detail": slip.brief}]
                 if slip.worker_session_id:
                     steps.append({"label": "Helper running", "detail": slip.worker_session_id})
+                steps.extend(
+                    {"label": step["label"], "detail": step["detail"]} for step in slip.progress
+                )
                 if slip.result:
                     steps.append({"label": "Report saved", "detail": slip.result})
                 if slip.acked_at:
-                    steps.append({"label": "Parent acked", "detail": slip.id})
+                    steps.append({"label": "Report delivered", "detail": slip.id})
                 timeline.append({"group": f"HELPER {index:02d}", "steps": steps})
             rows.append(
                 {
@@ -697,6 +763,7 @@ class TaskSlipService:
             if slip.attempts >= MAX_ATTEMPTS:
                 raise TaskSlipError("task slip attempts exhausted")
             slip.attempts += 1
+            slip.attempt_token += 1
             slip.lease_expires_at = now + self._lease_seconds
             slip.transition("running", now)
             return slip
@@ -710,7 +777,7 @@ class TaskSlipService:
 
     def fail_spawn(self, project_id: str, slip_id: str, reason: str) -> TaskSlip:
         """Spawn attempt failed: save fail result so the parent still wakes."""
-        return self.complete(project_id, slip_id, f"failed: {reason}")
+        return self.complete(project_id, slip_id, f"failed: {reason}", result_kind="failed")
 
     def _claim_and_spawn(self, project_id: str, slip_id: str) -> None:
         slip = self.claim_for_spawn(project_id, slip_id)
@@ -742,14 +809,21 @@ class TaskSlipService:
                         counts["requeued"].append(self._get(project_id, slip.id))
                     else:
                         self.complete(
-                            project_id, slip.id, "failed: worker lease expired, attempts exhausted"
+                            project_id,
+                            slip.id,
+                            "failed: worker lease expired, attempts exhausted",
+                            result_kind="failed",
                         )
                         counts["failed"] += 1
         return counts
 
-    def heartbeat(self, project_id: str, slip_id: str) -> None:
+    def heartbeat(
+        self, project_id: str, slip_id: str, *, attempt_token: int | None = None
+    ) -> None:
         def beat(book: TaskSlipBook, now: int) -> None:
             slip = book.slips[slip_id]
+            if attempt_token is not None and attempt_token != slip.attempt_token:
+                raise TaskSlipError(f"stale helper attempt for slip {slip_id}: heartbeat rejected")
             if slip.phase != "running":
                 raise TaskSlipError(f"heartbeat for {slip.phase} slip")
             slip.lease_expires_at = now + self._lease_seconds
@@ -757,17 +831,198 @@ class TaskSlipService:
 
         self._store.update(project_id, beat, keep=slip_id)
 
-    def complete(self, project_id: str, slip_id: str, result: str) -> TaskSlip:
-        """Persist result and enter wake_pending in one write (outbox)."""
+    def complete(
+        self,
+        project_id: str,
+        slip_id: str,
+        result: str,
+        *,
+        attempt_token: int | None = None,
+        result_kind: str = "completed",
+    ) -> TaskSlip:
+        """Persist result and enter wake_pending in one write (outbox).
+
+        One terminal winner: a cancelled/superseded slip rejects a later
+        completion clearly; a completed slip keeps its first result so
+        turn-end after explicit task_complete stays a no-op.
+        """
 
         def finish(book: TaskSlipBook, now: int) -> TaskSlip:
             slip = book.slips[slip_id]
+            if attempt_token is not None and attempt_token != slip.attempt_token:
+                raise TaskSlipError(
+                    f"stale helper attempt for slip {slip_id}: result rejected, "
+                    f"current attempt token is {slip.attempt_token}"
+                )
+            if slip.phase in ("wake_pending", "delivered", "acked"):
+                if slip.result_kind in ("cancelled", "superseded") and result_kind == "completed":
+                    raise TaskSlipError(
+                        f"helper already {slip.result_kind}; completion rejected: {slip.result}"
+                    )
+                return slip
             slip.result = result
+            slip.result_kind = result_kind
             slip.lease_expires_at = None
             slip.transition("wake_pending", now)
             return slip
 
         return self._store.update(project_id, finish, keep=slip_id)
+
+    def get_slip(self, project_id: str, slip_id: str) -> TaskSlip:
+        return self._get(project_id, slip_id)
+
+    def record_progress(
+        self,
+        project_id: str,
+        slip_id: str,
+        label: str,
+        detail: str = "",
+        *,
+        attempt_token: int | None = None,
+    ) -> TaskSlip:
+        """Append one bounded progress step; also extends the helper lease."""
+
+        def record(book: TaskSlipBook, now: int) -> TaskSlip:
+            slip = book.slips[slip_id]
+            if attempt_token is not None and attempt_token != slip.attempt_token:
+                raise TaskSlipError(f"stale helper attempt for slip {slip_id}: progress rejected")
+            if slip.phase not in ("queued", "running"):
+                raise TaskSlipError(
+                    f"progress rejected: helper already {slip.result_kind or slip.phase}"
+                )
+            slip.progress = [
+                *slip.progress,
+                {"label": label[:120], "detail": detail[:500], "at": now},
+            ][-20:]
+            if slip.phase == "running":
+                slip.lease_expires_at = now + self._lease_seconds
+            slip.updated_at = now
+            return slip
+
+        return self._store.update(project_id, record, keep=slip_id)
+
+    def progress_by_worker(
+        self, project_id: str, worker_session_id: str, label: str, detail: str = ""
+    ) -> TaskSlip | None:
+        book = self._store.get_book(project_id)
+        for slip in book.slips.values():
+            if slip.worker_session_id == worker_session_id and slip.phase == "running":
+                return self.record_progress(
+                    project_id, slip.id, label, detail, attempt_token=slip.attempt_token
+                )
+            if worker_session_id in slip.superseded_worker_ids:
+                raise TaskSlipError(
+                    f"stale helper attempt for slip {slip.id}: superseded, progress rejected"
+                )
+            if slip.worker_session_id == worker_session_id and slip.phase != "running":
+                raise TaskSlipError(
+                    f"progress rejected: helper already {slip.result_kind or slip.phase}"
+                )
+        return None
+
+    def require_lead_helper(
+        self, project_id: str, slip_id: str, parent_session_id: str
+    ) -> TaskSlip:
+        """Return a running helper slip only to its Lead parent session."""
+        slip = self._get(project_id, slip_id)
+        if slip.parent_session_id != parent_session_id:
+            raise TaskSlipError("only the Lead parent can steer or cancel this helper")
+        if slip.phase not in ("queued", "running"):
+            raise TaskSlipError(
+                f"helper already {slip.result_kind or slip.phase}, not running: {slip.result}"
+            )
+        return slip
+
+    def record_steer(
+        self, project_id: str, slip_id: str, parent_session_id: str, message: str
+    ) -> TaskSlip:
+        self.require_lead_helper(project_id, slip_id, parent_session_id)
+        return self.record_progress(project_id, slip_id, "Lead steer", message)
+
+    def cancel(
+        self, project_id: str, slip_id: str, parent_session_id: str, reason: str = ""
+    ) -> TaskSlip:
+        """Cancel queued/running helper; cancelled result still wakes Lead."""
+        self.require_lead_helper(project_id, slip_id, parent_session_id)
+        detail = reason.strip() or "cancelled by Lead"
+        self.record_progress(project_id, slip_id, "Cancelled", detail)
+        return self.complete(project_id, slip_id, f"cancelled: {detail}", result_kind="cancelled")
+
+    def lead_parent_for_ticket(self, project_id: str, ticket_id: str) -> str | None:
+        book = self._store.get_book(project_id)
+        record = book.tasks.get(ticket_id)
+        if record is not None:
+            return record.parent_session_id
+        slips = [s for s in book.slips.values() if s.task_id == ticket_id]
+        return slips[-1].parent_session_id if slips else None
+
+    def helper_summary(self, project_id: str, ticket_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Board-card helper counts/status per ticket, one bounded store read."""
+        wanted = set(ticket_ids)
+        summary: dict[str, dict[str, Any]] = {}
+        for slip in self._store.get_book(project_id).slips.values():
+            if slip.task_id not in wanted:
+                continue
+            row = summary.setdefault(
+                slip.task_id,
+                {"total": 0, "running": 0, "waiting": 0, "done": 0, "latest": ""},
+            )
+            row["total"] += 1
+            if slip.phase in ("queued", "running"):
+                row["running"] += 1
+            elif slip.phase in ("wake_pending", "delivered"):
+                row["waiting"] += 1
+            else:
+                row["done"] += 1
+            if slip.progress:
+                row["latest"] = slip.progress[-1]["label"]
+        return summary
+
+    def ack_delivered_for_parent(self, project_id: str, parent_session_id: str) -> int:
+        """Lead incorporation signal: ack its delivered-unacked reports.
+
+        Called when the Lead turn that received wakes ends, or it takes a
+        next task action. Delivery alone never acks, so a Lead crash
+        mid-turn leaves slips delivered for redelivery after the window.
+        """
+
+        def acknowledge(book: TaskSlipBook, now: int) -> int:
+            count = 0
+            for slip in book.slips.values():
+                if slip.parent_session_id == parent_session_id and slip.phase == "delivered":
+                    slip.transition("acked", now)
+                    slip.acked_at = now
+                    count += 1
+            return count
+
+        return self._store.update(project_id, acknowledge)
+
+    def claim_comment_wake(
+        self, project_id: str, ticket_id: str, position: int, *, now: int | None = None
+    ) -> bool:
+        """Coalesce ticket comment wakes to Lead by cursor + window.
+
+        Same event position never wakes twice; bursts inside the window
+        coalesce into the first wake (its text tells Lead to check the
+        ticket for latest comments).
+        """
+        now = now_epoch() if now is None else now
+
+        def claim(book: TaskSlipBook, _now: int) -> bool:
+            state = book.comment_wakes.setdefault(
+                ticket_id, {"cursor": 0, "last_wake_at": 0, "coalesced": 0}
+            )
+            if position <= state["cursor"]:
+                return False
+            state["cursor"] = position
+            if now - state["last_wake_at"] < COMMENT_WAKE_WINDOW_SECONDS:
+                state["coalesced"] += 1
+                return False
+            state["last_wake_at"] = now
+            state["coalesced"] = 0
+            return True
+
+        return self._store.update(project_id, claim)
 
     def ack(self, project_id: str, slip_id: str) -> TaskSlip:
         def acknowledge(book: TaskSlipBook, now: int) -> TaskSlip:
@@ -782,8 +1037,8 @@ class TaskSlipService:
         """One dispatcher pass: expire leases, deliver pending wakes.
 
         Safe to run after restart and repeatedly: delivery dedupes by slip
-        phase, so an already-delivered slip is never resent; a delivered
-        but unacked slip returns to wake_pending only via ``redeliver``.
+        id/phase; delivered slips stay unacked until Lead incorporation,
+        and delivered slips older than the redelivery window are resent.
         """
         expired = self.expire_leases(now)
         counts = {
@@ -796,9 +1051,17 @@ class TaskSlipService:
             for slip in expired["requeued"]:
                 self._claim_and_spawn(slip.project_id, slip.id)
         # Without a spawn seam requeued slips stay queued for attach/respawn.
+        scan_now = now_epoch() if now is None else now
         for project_id in self._store.list_project_ids():
             book = self._store.get_book(project_id)
             for slip in list(book.slips.values()):
+                if (
+                    slip.phase == "delivered"
+                    and slip.delivered_at is not None
+                    and scan_now - slip.delivered_at >= REDELIVER_AFTER_SECONDS
+                ):
+                    self.redeliver_unacked(project_id, slip.id)
+                    slip = self._get(project_id, slip.id)
                 if slip.phase != "wake_pending":
                     continue
                 if self._deliver(project_id, slip):
@@ -810,6 +1073,12 @@ class TaskSlipService:
     def _requeue(self, project_id: str, slip_id: str) -> None:
         def requeue(book: TaskSlipBook, now: int) -> None:
             slip = book.slips[slip_id]
+            if slip.worker_session_id:
+                slip.superseded_worker_ids = [
+                    *slip.superseded_worker_ids,
+                    slip.worker_session_id,
+                ][-10:]
+            slip.attempt_token += 1
             slip.lease_expires_at = None
             slip.worker_session_id = None
             slip.transition("queued", now)
@@ -821,19 +1090,12 @@ class TaskSlipService:
             return False
         message = (
             f"[ticket {slip.task_id} stage {slip.stage_name} helper {slip.id}] "
-            f"report for parent session {slip.parent_session_id}:\n{slip.result}\n"
-            f"Ack with task_ack(task_id={slip.id})."
+            f"report for parent session {slip.parent_session_id}:\n{slip.result}"
         )
         if not self._send_wake(slip, message):
             return False
 
-        def mark(book: TaskSlipBook, now: int) -> None:
-            current = book.slips[slip.id]
-            if current.phase == "wake_pending":  # dedupe concurrent dispatch
-                current.transition("delivered", now)
-                current.delivered_at = now
-
-        self._store.update(project_id, mark, keep=slip.id)
+        self.mark_delivered(project_id, slip.id)
         return True
 
     def pending_wakes(self) -> list[TaskSlip]:
@@ -865,3 +1127,11 @@ class TaskSlipService:
             slip.delivered_at = None
 
         self._store.update(project_id, reset, keep=slip_id)
+
+
+# User-facing name: one ticket has many helper attempts. Internal storage
+# keeps the legacy slip names/key for thin-fork compatibility.
+HelperAttempt = TaskSlip
+HelperAttemptError = TaskSlipError
+HelperAttemptBook = TaskSlipBook
+HelperAttemptService = TaskSlipService

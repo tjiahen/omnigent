@@ -393,19 +393,30 @@ def enrich_ticket_page(
         named = _named_sessions(factory, caller, access, _candidates(links))
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
+    helpers: dict[str, dict[str, Any]] = {}
+    from omnigent.factory.task_slip import task_slip_enabled
+
+    if task_slip_enabled():
+        try:
+            helpers = factory.task_slip_service().helper_summary(caller.project.id, ticket_ids)
+        except Exception as exc:  # noqa: BLE001 - card helpers are best effort
+            _logger.warning("Could not read ticket card helpers (%s)", type(exc).__name__)
     try:
         stalls = _stall_clocks(factory, caller, rows, totals)
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card stall clocks (%s)", type(exc).__name__)
         stalls = {}
+    settings = factory_settings(caller.project.config)
     for row in rows:
         ask = open_ask(
             row["labels"],
             asks.get(row["id"]),
             requested_by=row["requested_by"],
+            stage_id=row["stage_id"],
             owner=caller.project.user_id,
+            settings=settings,
         )
-        row["ask"] = ask.view() if ask is not None else None
+        row["ask"] = ask.view(owner=caller.project.user_id) if ask is not None else None
         agents = (
             [
                 _agent(
@@ -432,6 +443,7 @@ def enrich_ticket_page(
             "agents_total_capped": totals.get(row["id"], 0) > CARD_AGENTS_TOTAL_MAX
             if totals is not None
             else None,
+            "helpers": helpers.get(row["id"]),
             "stall": stalls.get(row["id"])
             if _stall_claimable(row["id"], agents, totals, links, named.sessions)
             else None,
