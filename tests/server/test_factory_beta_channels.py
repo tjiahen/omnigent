@@ -834,7 +834,6 @@ async def test_small_batches_guardrail(make: Any, monkeypatch: pytest.MonkeyPatc
     assert ok.status_code == 200
 
 
-
 @pytest.mark.asyncio
 async def test_observe_default_has_zero_side_effects(
     make: Any, monkeypatch: pytest.MonkeyPatch

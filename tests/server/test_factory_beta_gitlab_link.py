@@ -756,9 +756,7 @@ def test_ssrf_trailing_dot_and_mapped_metadata_are_rejected(
     with pytest.raises(ValueError, match="metadata"):
         gitlab_api.assert_safe_instance_url("https://metadata.google.internal.")
     with pytest.raises(ValueError, match="metadata"):
-        gitlab_api.assert_safe_instance_url(
-            "https://[::ffff:169.254.169.254]", allow_private=True
-        )
+        gitlab_api.assert_safe_instance_url("https://[::ffff:169.254.169.254]", allow_private=True)
 
 
 def test_oauth_exchange_allows_private_instance_when_opted_in(
