@@ -4,6 +4,37 @@
  * may find no more than the baseline allows.
  */
 export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: string }>> = {
+  "src/components/GitLabInstancePicker.tsx › GitLabInstancePicker › Checkbox": {
+    count: 1,
+    reason:
+      "Admin Channels private-network opt-in checkbox, outside the upstream Settings catalog.",
+  },
+  "src/components/GitLabInstancePicker.tsx › GitLabInstancePicker › Input": {
+    count: 1,
+    reason: "Admin Channels self-managed GitLab URL input, outside the upstream Settings catalog.",
+  },
+  "src/components/GitLabInstancePicker.tsx › GitLabInstancePicker › input": {
+    count: 2,
+    reason: "Admin Channels GitLab instance radios, outside the upstream Settings catalog.",
+  },
+  "src/pages/settings/GitLabSubgroupsSettings.tsx › GitLabSubgroupsSettings › Button": {
+    count: 11,
+    reason:
+      "Admin Channels subgroup setup and management buttons, outside the upstream Settings catalog.",
+  },
+  "src/pages/settings/GitLabSubgroupsSettings.tsx › GitLabSubgroupsSettings › Input": {
+    count: 10,
+    reason:
+      "Admin Channels subgroup OAuth and token inputs, outside the upstream Settings catalog.",
+  },
+  "src/pages/settings/GitLabSubgroupsSettings.tsx › GitLabSubgroupsSettings › option": {
+    count: 6,
+    reason: "Admin Channels minimum access role options, outside the upstream Settings catalog.",
+  },
+  "src/pages/settings/GitLabSubgroupsSettings.tsx › GitLabSubgroupsSettings › select": {
+    count: 2,
+    reason: "Admin Channels minimum access role selectors, outside the upstream Settings catalog.",
+  },
   "src/components/ModelValueCombobox.tsx › ModelValueCombobox › button": {
     count: 1,
     reason: 'Model field\'s combobox; its accessible name includes "*".',

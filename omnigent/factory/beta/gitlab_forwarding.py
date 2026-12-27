@@ -29,6 +29,8 @@ from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_store import EventActor
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from omnigent.entities import Project
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.runtime import FactoryRuntime
@@ -80,9 +82,9 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
     ``{webhook-id}.{webhook-timestamp}.{raw body}``, compare ``v1,base64``
     against each space-separated candidate in constant time, and refuse
     timestamps over five minutes out. Without a signature header, the
-    legacy plain secret token is compared (existing non-``whsec_`` links,
-    and GitLab instances without signing-token support). An empty secret
-    fails closed.
+    legacy plain secret token is compared only for non-``whsec_`` secrets
+    an owner pasted explicitly. A ``whsec_`` secret never downgrades to
+    plain-token comparison. An empty secret fails closed.
     """
     if not secret:
         return False
@@ -106,6 +108,8 @@ def verify_delivery(secret: str, headers: Any, body: bytes) -> bool:
             "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
         )
         return any(_signatures_match(expected, candidate) for candidate in signature.split())
+    if secret.startswith("whsec_"):
+        return False
     token = headers.get("x-gitlab-token") or headers.get("X-Gitlab-Token") or ""
     if not token or len(token) != len(secret):
         return False
@@ -274,16 +278,6 @@ def _mapped_ticket(
             continue
         doc = store.get_doc(
             project_id, TICKET_KIND, _ticket_key(binding, kind, event["entity_number"])
-        )
-        if doc is not None and doc.payload.get("v") == 1 and doc.payload.get("ticket_id"):
-            return doc.payload
-    if event["entity_kind"] == "pipeline" and event.get("commit"):
-        doc = store.get_doc(
-            project_id,
-            TICKET_KIND,
-            _hash_key(
-                binding["instance_url"], binding["gitlab_project_id"], "sha", event["commit"]
-            ),
         )
         if doc is not None and doc.payload.get("v") == 1 and doc.payload.get("ticket_id"):
             return doc.payload
@@ -464,24 +458,52 @@ def _finish_ticket_mapping(
             return None
         return {**mapping, "v": 1}
 
-    if not hasattr(store, "update_doc") or not store.update_doc(
-        project_id, TICKET_KIND, key, finish
-    ):
+    if not store.update_doc(project_id, TICKET_KIND, key, finish):
         store.put_doc(project_id, TICKET_KIND, key, {**mapping, "v": 1})
-    if mapping.get("ticket_id"):
-        # Reverse index: ticket -> bound GitLab destination
-        # with one read instead of scanning mappings.
-        store.put_doc(
-            project_id,
-            channels.INDEX_KIND,
-            f"r:{channels._hash(mapping['ticket_id'])}",
-            {"v": 1, **mapping},
-        )
 
 
 RETRYABLE_REASONS = frozenset(
     {"lead_not_started", "runner_offline", "delivery_unavailable", "delivery_refused"}
 )
+
+
+def _lead_host_local(
+    factory: FactoryRuntime,
+    project: Project,
+    lead_is_local: Callable[[str | None, str | None], bool] | None,
+) -> bool:
+    """True when this replica should deliver to Lead (or host affinity is off)."""
+    if lead_is_local is None:
+        return True
+    identity = project_router(factory, project)
+    session = factory.live_identity_session(project, identity) if identity is not None else None
+    if session is None:
+        return True
+    runner_id = getattr(session, "runner_id", None)
+    if not session.host_id and not runner_id:
+        return True
+    return bool(lead_is_local(session.host_id, runner_id))
+
+
+def _remote_fallback_due(payload: dict[str, Any], now: int) -> bool:
+    wait_since = payload.get("remote_wait_since")
+    if wait_since is None:
+        return False
+    return (now - int(wait_since)) >= channels.REMOTE_HOST_FALLBACK_SECONDS
+
+
+def _batch_waiting_for_remote_host(batch: dict[str, Any], now: int) -> bool:
+    """Skip due live Lead batches on non-owner replicas until fallback."""
+    if (
+        batch.get("state") != "pending"
+        or batch.get("reclaimed")
+        or batch.get("action") == "ignore"
+    ):
+        return False
+    if batch.get("remote_wait_since") is not None:
+        return not _remote_fallback_due(batch, now)
+    due_at = max(int(batch.get("flush_at") or 0), int(batch.get("next_retry_at") or 0))
+    return due_at > 0 and (now - due_at) < channels.REMOTE_HOST_FALLBACK_SECONDS
 
 
 def _act(
@@ -587,13 +609,15 @@ def _flush_batch(
     binding: dict[str, Any],
     batch: dict[str, Any],
     lead_deliver: Any,
+    lead_is_local: Callable[[str | None, str | None], bool] | None = None,
 ) -> None:
     # Kill switch: queued work rechecks current config before acting.
-    current = channels.current_rule(project, batch.get("event_type") or "")
+    current = channels.current_rule(project, batch.get("rule") or "")
     latest = batch.get("latest_event") or {}
     if (
         current is None
         or current.mode != "live"
+        or current.event_type != batch.get("event_type")
         or _revoked(binding)
         or channels.hard_rule_reason(latest, binding.get("bot_username"))
     ):
@@ -607,7 +631,7 @@ def _flush_batch(
         return
     batch = {
         **batch,
-        "rule": current.name,
+        "rule": current.id,
         "do": current.do,
         "action": current.action,
         "max_attempts": current.max_attempts,
@@ -629,6 +653,16 @@ def _flush_batch(
                 attempts=attempts,
             )
             channels.finish_batch(factory.beta, project.id, batch, **outcome)
+            return
+    if batch["action"] != "ignore" and not _lead_host_local(factory, project, lead_is_local):
+        now = channels.now_seconds()
+        if batch.get("remote_wait_since") is not None:
+            fallback_due = _remote_fallback_due(batch, now)
+        else:
+            due_at = max(int(batch.get("flush_at") or 0), int(batch.get("next_retry_at") or 0))
+            fallback_due = due_at > 0 and (now - due_at) >= channels.REMOTE_HOST_FALLBACK_SECONDS
+        if not fallback_due:
+            channels.defer_batch_for_remote_host(factory.beta, project.id, batch)
             return
     budget = _budget_outcome(factory, project, batch["action"])
     if budget is not None:
@@ -678,6 +712,7 @@ def _channels_stage(
     event: dict[str, Any],
     claim: dict[str, Any],
     lead_deliver: Any,
+    lead_is_local: Callable[[str | None, str | None], bool] | None = None,
 ) -> bool:
     """Gate and act in the worker. True suppresses tracking maintenance.
 
@@ -712,7 +747,8 @@ def _channels_stage(
         # run ticket-mapping maintenance (not admission).
         bot = binding.get("bot_username")
         tracking_only = bool(
-            bot
+            not payload.get("parent_event_key")
+            and bot
             and event.get("actor") == bot
             and event.get("entity_kind") == "mr"
             and event.get("action") in ("opened", "reopened")
@@ -723,10 +759,13 @@ def _channels_stage(
         )
         return suppress
     # Kill switch: retrying/queued live work rechecks current config.
-    current = channels.current_rule(project, payload["type"])
+    current = channels.current_rule(project, payload.get("rule") or "")
+    source = payload.get("source") or "gitlab"
     if (
         current is None
         or current.mode != "live"
+        or current.event_type != payload["type"]
+        or current.source != source
         or _revoked(binding)
         or channels.hard_rule_reason(event, binding.get("bot_username"))
     ):
@@ -743,8 +782,9 @@ def _channels_stage(
         )
         return True
     rule = channels.Rule(
+        id=current.id,
+        source=current.source,
         event_type=payload["type"],
-        name=current.name,
         mode="live",
         when=None,
         do=current.do,
@@ -777,7 +817,7 @@ def _channels_stage(
         )
         claimed = channels.claim_batch_flush(store, project.id, batch["key"])
         if claimed is not None:
-            _flush_batch(factory, project, binding, claimed, lead_deliver)
+            _flush_batch(factory, project, binding, claimed, lead_deliver, lead_is_local)
         return True
     if rule.action == "lead_forward":
         attempts = channels.attempt_history(
@@ -807,6 +847,18 @@ def _channels_stage(
                 **outcome,
             )
             return True
+    if (
+        rule.action != "ignore"
+        and not _lead_host_local(factory, project, lead_is_local)
+        and not _remote_fallback_due(payload, channels.now_seconds())
+    ):
+        channels.defer_event_for_remote_host(
+            store,
+            project.id,
+            claim["key"],
+            expect_token=payload.get("claim_token"),
+        )
+        return True
     budget = _budget_outcome(factory, project, rule.action)
     if budget is not None:
         channels.finish_event(
@@ -967,12 +1019,16 @@ def process_event(
     payload: dict[str, Any],
     binding_for: Any,
     lead_deliver: Any,
+    lead_is_local: Callable[[str | None, str | None], bool] | None = None,
 ) -> None:
     """Process one claimed pending event: Channels stage, then tracking."""
     store = factory.beta
     binding_id = payload.get("binding_id") or ""
     key = payload.get("key") or channels._event_key(
-        binding_id, payload.get("source") or "gitlab", payload["external_id"]
+        binding_id,
+        payload.get("source") or "gitlab",
+        payload["external_id"],
+        payload.get("pinned_rule_id"),
     )
     event = dict(payload.get("pending_event") or {})
     try:
@@ -1024,7 +1080,7 @@ def process_event(
         return
     try:
         suppress = _channels_stage(
-            factory, project, binding_id, binding, event, claim, lead_deliver
+            factory, project, binding_id, binding, event, claim, lead_deliver, lead_is_local
         )
     except Exception:
         _logger.warning("Channels stage failed", exc_info=True)
@@ -1041,7 +1097,7 @@ def process_event(
     # Re-read: the stage may have rescheduled (retrying) or finished the row.
     current = store.get_doc(project.id, channels.EVENT_KIND, key)
     current_payload = current.payload if current is not None else {}
-    if current_payload.get("state") in ("retrying", "failed", "done", "batched"):
+    if current_payload.get("state") in ("pending", "retrying", "failed", "done", "batched"):
         return
     if suppress:
         channels.finish_event(store, project.id, key, channels_done=True, legacy_done=True)
@@ -1075,31 +1131,52 @@ def drain_project(
     project: Project,
     binding_for: Any,
     lead_deliver: Any = None,
+    lead_is_local: Callable[[str | None, str | None], bool] | None = None,
 ) -> int:
     """Drain due pending events (oldest first) and due batches for a project.
 
     Explicit and synchronous so tests drive it with an injected clock;
-    the background worker calls this on a tick. Returns events processed.
+    the background worker calls this on a tick. Returns events and batches
+    processed.
     """
     store = factory.beta
     channels.ensure_index(store, project.id)
     processed = 0
-    for item in channels.due_events(store, project.id):
-        claimed = channels.claim_processing(
-            store,
-            project.id,
-            item["key"],
-        )
-        if claimed is None:
-            continue
-        process_event(factory, project, claimed, binding_for, lead_deliver)
-        processed += 1
+    seen_keys: set[str] = set()
+    lead_local = _lead_host_local(factory, project, lead_is_local)
+    now = channels.now_seconds()
+    while processed < channels.DUE_PAGE:
+        due = [
+            item
+            for item in channels.due_events(store, project.id, skip_remote_deferred=not lead_local)
+            if item["key"] not in seen_keys
+        ]
+        if not due:
+            break
+        for item in due:
+            seen_keys.add(item["key"])
+            if not lead_local and channels.event_waiting_for_remote_host(item, now):
+                continue
+            claimed = channels.claim_processing(
+                store,
+                project.id,
+                item["key"],
+            )
+            if claimed is None:
+                continue
+            process_event(factory, project, claimed, binding_for, lead_deliver, lead_is_local)
+            processed += 1
+            if processed >= channels.DUE_PAGE:
+                break
     for batch in channels.pending_batches(store, project.id):
+        if not lead_local and _batch_waiting_for_remote_host(batch, now):
+            continue
         claimed_batch = channels.claim_batch_flush(store, project.id, batch["key"])
         if claimed_batch is None:
             continue
         if claimed_batch.get("reclaimed"):
             channels._settle_reclaimed_batch(store, project.id, claimed_batch)
+            processed += 1
             continue
         try:
             binding = {
@@ -1110,8 +1187,10 @@ def drain_project(
             channels.finish_batch(
                 store, project.id, claimed_batch, decision="action_failed", reason="binding_gone"
             )
+            processed += 1
             continue
-        _flush_batch(factory, project, binding, claimed_batch, lead_deliver)
+        _flush_batch(factory, project, binding, claimed_batch, lead_deliver, lead_is_local)
+        processed += 1
     return processed
 
 

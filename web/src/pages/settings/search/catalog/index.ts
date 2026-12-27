@@ -38,6 +38,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   "managed-memory": [MANAGED_MEMORY_ENTRY],
   account: ACCOUNT_SETTINGS,
   admin: ADMIN_SETTINGS,
+  "admin-channels": [],
   members: MEMBERS_SETTINGS,
   policies: POLICIES_SETTINGS,
   sharing: SHARING_SETTINGS,

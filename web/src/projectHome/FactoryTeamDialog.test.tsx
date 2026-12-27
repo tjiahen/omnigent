@@ -535,6 +535,14 @@ describe("a role's session settings", () => {
     expect(identityPermissionModes(null)).toEqual([]);
   });
 
+  it("offers Pi's ask mode only once the server declares it", () => {
+    expect(identityPermissionModes("pi-native")).toEqual([]);
+    expect(identityPermissionModes("pi-native", { "claude-native": "default" })).toEqual([]);
+    expect(identityPermissionModes("native-pi", { "pi-native": "ask" })).toEqual([
+      { value: "ask", label: "Ask before Pi’s changes" },
+    ]);
+  });
+
   it.each(["modern", "legacy", "redacted"])(
     "keeps owner settings unchanged on a Manager save (response: %s)",
     async (representation) => {
@@ -563,7 +571,7 @@ describe("a role's session settings", () => {
         recorded.find(
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         )?.path,
-      ).toBe(`${PROJECT}/identities?limit=100`);
+      ).toBe(`${PROJECT}/identities?limit=100&include_sessions=true`);
       if (legacyAgent) {
         expect(dialog).toHaveTextContent("Set by owner: Agent, Permission mode, Workspace.");
       } else {
@@ -1636,7 +1644,7 @@ describe("the Factory Team", () => {
     const dialog = await screen.findByTestId("factory-team-dialog");
     expect(await within(dialog).findByText("Couldn’t load this project’s team.")).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "Try again" })).toBeVisible();
-    expect(within(dialog).queryByText(/Rules are unavailable/)).toBeNull();
+    expect(within(dialog).queryByText(/Config is unavailable/)).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {

@@ -40,17 +40,31 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
-/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+/** Filters within a condition must all match. */
 export interface ApprovalCondition {
+  no_kind?: boolean;
   kinds: string[];
   risk: boolean | null;
   requester: "any" | "owner" | "non_owner" | "external";
 }
+export interface Approvers {
+  roles: ("owner" | "manager" | "editor")[];
+  members: string[];
+  revision?: string;
+}
+
+export function describeApprovers({ roles, members }: Approvers) {
+  const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+  return [...roles.map((role) => labels[role]), ...members.map((id) => "@" + id)].join(" or ");
+}
+
 export interface ApprovalRule {
+  approvers?: Approvers;
   key: string;
   name: string;
   enabled: boolean;
   required: boolean;
+  ask_at?: "start" | "completion";
   when: ApprovalCondition[];
 }
 export interface FactoryWorkRules {
@@ -59,15 +73,8 @@ export interface FactoryWorkRules {
   kinds: {
     id: string;
     name: string;
-    file_by?: string;
     start?: { instructions?: string };
-    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
   }[];
-}
-
-export interface FactoryLandingProfile {
-  allowed: boolean;
-  requires: string[];
 }
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
@@ -84,9 +91,13 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
-  approval_defaults?: ApprovalRule[];
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
+  software_template?: FactoryWorkRules;
+  approval_delegation?: boolean;
+  approval_limits?: { ordinary: number; confirmation_key: string };
+  kind_limit_reached?: boolean;
+  kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -244,62 +255,6 @@ export function formatMicroUsd(micros: number): string {
 /** Display an API epoch day as an ISO date, independent of the viewer's time zone. */
 export function formatUtcDay(day: number): string {
   return new Date(day * 86_400_000).toISOString().slice(0, 10);
-}
-
-/** Counts of surviving usage events, rather than unique people or completed work. */
-export interface FactoryTelemetry {
-  object: "project.telemetry";
-  project_id: string;
-  first_day: number;
-  last_day: number;
-  counts: Record<string, number>;
-  by_day: { day: number; counts: Record<string, number> }[];
-  approximate: boolean;
-  reasons: string[];
-}
-
-export interface FactoryMergedPr {
-  v: 1;
-  url: string;
-  merged_at: number | null;
-  session_id: string | null;
-  ticket_ids: string[];
-  ticket_count: number;
-}
-
-export interface FactoryPrRefresh {
-  complete: boolean;
-  building?: boolean;
-  generation?: string | null;
-  refreshed_at?: number | null;
-  count?: number | null;
-  skipped_invalid_urls?: number | null;
-}
-
-export interface FactoryPrBuild extends FactoryPrRefresh {
-  building: boolean;
-  progress: { phase: string; sources_read: number } | null;
-}
-
-export interface FactoryMetricPage<T> {
-  items: T[];
-  next_cursor: string | null;
-  unreadable: number;
-}
-
-export interface FactoryMergedPrPage extends FactoryMetricPage<FactoryMergedPr> {
-  refresh: FactoryPrRefresh | null;
-}
-
-/** Caller-reported commit counts, independent of the merged-PR index. */
-export interface FactoryCommitLineStats {
-  v: 1;
-  sha: string;
-  added: number;
-  removed: number;
-  raw_added: number;
-  raw_removed: number;
-  files: number;
 }
 
 export interface TicketLabel {
@@ -557,11 +512,6 @@ export const factoryKeys = {
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
-  telemetry: (projectId: string, days: number) =>
-    ["factory", projectId, "telemetry", days] as const,
-  mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
-  prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
-  lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   mandateProposalState: (projectId: string, proposalId: string) =>
     ["factory", projectId, "mandate-proposal-state", proposalId] as const,
@@ -600,7 +550,7 @@ export const factoryKeys = {
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   gitlabLinks: (projectId: string) => ["factory", projectId, "gitlab-links"] as const,
-  gitlabOAuthApps: (projectId: string) => ["factory", projectId, "gitlab-oauth-apps"] as const,
+  gitlabSubgroups: (projectId: string) => ["factory", projectId, "gitlab-subgroups"] as const,
   connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -688,41 +638,6 @@ export interface GitLabLink {
   webhook_secret?: string;
 }
 
-/** One configured GitLab OAuth application; the secret is never returned. */
-export interface GitLabOAuthApp {
-  instance_url: string;
-  client_id: string;
-  configured: boolean;
-}
-
-/** OAuth setup state: env app (service owner) beats per-project app. */
-export interface GitLabOAuthApps {
-  data: GitLabOAuthApp[];
-  redirect_uri: string;
-  env: {
-    configured: boolean;
-    instance_url: string | null;
-    /** Owner-set OMNIGENT_GITLAB_INSTANCE; form prefill only, overridable. */
-    default_instance_url: string | null;
-  };
-  env_redirect_uri: string;
-}
-
-export type GitLabOAuthSource = "env" | "project" | "none";
-
-/** Which Connect path applies for one GitLab instance. */
-export function gitlabOAuthSource(
-  apps: GitLabOAuthApps | undefined,
-  instanceUrl: string,
-): GitLabOAuthSource {
-  const instance = instanceUrl.trim().replace(/\/$/, "");
-  if (apps?.env?.configured && (!apps.env.instance_url || apps.env.instance_url === instance)) {
-    return "env";
-  }
-  if ((apps?.data ?? []).some((app) => app.instance_url === instance)) return "project";
-  return "none";
-}
-
 /** One deterministic channel health check; ok null means unknown/retry. */
 export interface GitLabChannelHealth {
   binding_id: string;
@@ -734,7 +649,6 @@ export interface GitLabChannelHealth {
   webhook_url: string;
   last_delivery_at: number | null;
   recent_failures: number;
-  oauth_available: boolean;
   steps?: { name: string; ok: boolean | null; action: string; detail: string }[];
 }
 
@@ -779,6 +693,7 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+export const TICKET_EVENTS_PAGE_SIZE = PAGE;
 /** Linked sessions an agent tooltip names; the server's largest ticket page. */
 const TICKET_SESSION_NAMES = 100;
 
@@ -802,8 +717,6 @@ function query(
   const text = search.toString();
   return text ? `?${text}` : "";
 }
-
-export { request as factoryRequest };
 
 async function request<T>(
   path: string,
@@ -914,49 +827,12 @@ export function getFactoryMemoryEntry(
   return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
 }
 
-export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
-  return request(projectPath(projectId, `/telemetry${query({ days })}`));
-}
-
-export function listFactoryMergedPrs(
-  projectId: string,
-  after: string | null = null,
-  signal?: AbortSignal,
-): Promise<FactoryMergedPrPage> {
-  return request(
-    projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: PAGE })}`),
-    {
-      signal,
-    },
-  );
-}
-
-export function rebuildFactoryMergedPrs(
-  projectId: string,
-  signal?: AbortSignal,
-): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
-    method: "POST",
-    signal,
-  });
-}
-
-export function listFactoryLineStats(
-  projectId: string,
-  after: string | null = null,
-  signal?: AbortSignal,
-): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
-  return request(
-    projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: PAGE })}`),
-    {
-      signal,
-    },
-  );
-}
-
 export async function updateWorkRules(
   projectId: string,
-  rules: FactoryWorkRules,
+  rules:
+    | FactoryWorkRules
+    | { action: "add_kinds"; kinds: Omit<FactoryWorkRules["kinds"][number], "id">[] }
+    | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
@@ -1077,16 +953,6 @@ export function linkGitLabProject(projectId: string, link: GitLabLinkInput): Pro
   return send(projectPath(projectId, "/gitlab/links"), "POST", link, true);
 }
 
-/** Re-issue a GitLab link's webhook secret without unlinking (owner only). */
-export function repairGitLabLink(projectId: string, linkId: string): Promise<GitLabLink> {
-  return send(
-    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/repair`),
-    "POST",
-    {},
-    true,
-  );
-}
-
 /** Store/rotate the service account token (owner only); it is never echoed back. */
 export function setGitLabServiceAccount(
   projectId: string,
@@ -1101,15 +967,7 @@ export function setGitLabServiceAccount(
   );
 }
 
-/** Remove the service account token (owner only); inbound webhooks keep working. */
-export function removeGitLabServiceAccount(projectId: string, linkId: string): Promise<GitLabLink> {
-  return request(
-    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/service-account`),
-    { method: "DELETE" },
-  );
-}
-
-/** Create the project webhook in GitLab with the service token (owner only). */
+/** Create Developer bot + webhook with one-time maintainer token (owner only). */
 export function createGitLabBotToken(
   projectId: string,
   linkId: string,
@@ -1122,43 +980,6 @@ export function createGitLabBotToken(
     ),
     "POST",
     change,
-    true,
-  );
-}
-
-/** OAuth apps configured for the project, plus the redirect URI to register. */
-export function listGitLabOAuthApps(projectId: string): Promise<GitLabOAuthApps> {
-  return request(projectPath(projectId, "/gitlab/oauth-app"));
-}
-
-/** Save GitLab OAuth app credentials for one instance (owner only). */
-export function setGitLabOAuthApp(
-  projectId: string,
-  change: { instance_url: string; client_id: string; client_secret: string },
-): Promise<GitLabOAuthApp & { redirect_uri: string }> {
-  return send(projectPath(projectId, "/gitlab/oauth-app"), "PUT", change, true);
-}
-
-/** Remove GitLab OAuth app credentials for one instance (owner only). */
-export function removeGitLabOAuthApp(
-  projectId: string,
-  instanceUrl: string,
-): Promise<{ deleted: boolean }> {
-  return request(
-    projectPath(projectId, `/gitlab/oauth-app?instance_url=${encodeURIComponent(instanceUrl)}`),
-    { method: "DELETE" },
-  );
-}
-
-/** Begin OAuth setup for one link; returns the GitLab authorize URL. */
-export function startGitLabOAuth(
-  projectId: string,
-  linkId: string,
-): Promise<{ authorize_url: string; redirect_uri: string; app_source?: string }> {
-  return send(
-    projectPath(projectId, `/gitlab/links/${encodeURIComponent(linkId)}/oauth/start`),
-    "POST",
-    {},
     true,
   );
 }
@@ -1247,6 +1068,9 @@ export interface GitLabSubgroups {
     configured?: boolean;
     instance_url?: string | null;
     default_instance_url: string | null;
+    factory_base_url?: string | null;
+    factory_redirect_uri?: string | null;
+    factory_base_url_error?: string | null;
   };
   is_admin?: boolean;
   admin_breadcrumb?: string;
@@ -1653,12 +1477,13 @@ export function listTicketEvents(
   after: string | null,
   newestFirst = false,
   sincePosition?: number,
+  beforePosition?: number,
 ): Promise<Page<TicketEvent>> {
   return request(
     ticketPath(
       projectId,
       ticketId,
-      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition })}`,
+      `/events${query({ after, limit: TICKET_EVENTS_PAGE_SIZE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition, before_position: beforePosition })}`,
     ),
   );
 }
@@ -1686,12 +1511,16 @@ export function listTicketSessionNames(
 }
 
 export interface TicketSignOffs {
+  membership?: string | null;
   approvals?: {
     key: string;
     name: string;
     required: boolean;
+    ask_at?: "start" | "completion";
     applies: boolean;
     recorded: boolean;
+    approvers?: Approvers;
+    approved_by?: string | null;
     scope: "ticket" | "commit";
     action: "approve" | "withdraw" | null;
     unavailable_reason: string | null;
@@ -1709,6 +1538,7 @@ export interface TicketSignOffs {
 }
 
 export interface TicketSignOffSubmission {
+  sha?: string;
   key: string;
   withdraw?: boolean;
   snapshot: string;
@@ -1753,7 +1583,7 @@ export function getTicketPullRequestStatuses(
 /** File a ticket in the project's first stage. */
 export function createTicket(
   projectId: string,
-  ticket: { title: string; description: string },
+  ticket: { title: string; description: string; labels?: TicketLabel[] },
 ): Promise<Ticket> {
   // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
   return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {
@@ -1875,6 +1705,15 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  /** Optional sidebar summary; older servers omit it. */
+  active_session?: {
+    id: string;
+    title: string | null;
+    state: string;
+    pending_elicitations_count: number;
+    blocked_on: string | null;
+    updated_at: number;
+  } | null;
   session_started_by?: string;
   session_stopped_by?: string;
   /** Set when an agent created the identity. */
@@ -2070,12 +1909,19 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 /** One bounded page of project identities, oldest first, with optional cancellation. */
 export async function listIdentities(
   projectId: string,
-  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
+  {
+    after = null,
+    signal,
+    includeSessions = false,
+  }: { after?: string | null; signal?: AbortSignal; includeSessions?: boolean } = {},
 ): Promise<IdentityPage> {
   const observer = observeFactoryRoleResource(projectId, "identities", signal);
   try {
     const page = await request<IdentityPage>(
-      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      projectPath(
+        projectId,
+        `/identities${query({ after, limit: IDENTITY_PAGE, include_sessions: includeSessions ? "true" : undefined })}`,
+      ),
       { signal },
     );
     const value = { ...page, data: page.data.map(normalizeIdentity) };

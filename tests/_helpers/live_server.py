@@ -183,6 +183,7 @@ def isolated_local_server(
     env: Mapping[str, str | None] | None = None,
     base_env: Mapping[str, str] | None = None,
     extra_args: Sequence[str] = (),
+    port: int | None = None,
     cwd: Path | str | None = None,
     executable: str = sys.executable,
 ) -> Iterator[str]:
@@ -198,7 +199,7 @@ def isolated_local_server(
     tmp_path.mkdir(parents=True, exist_ok=True)
     home = tmp_path / "server-home"
     home.mkdir(exist_ok=True)
-    port = find_free_port()
+    port = port or find_free_port()
     base_url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "server.log"
     with log_path.open("w") as log:

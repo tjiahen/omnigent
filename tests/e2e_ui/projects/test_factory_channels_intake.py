@@ -32,7 +32,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.compat import compat_server_cwd, server_executable, server_pythonpath
-from tests._helpers.live_server import isolated_local_server
+from tests._helpers.live_server import find_free_port, isolated_local_server
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, _REPO_ROOT
 
 pytestmark = pytest.mark.min_server_version("0.26.0")
@@ -43,18 +43,32 @@ _DESKTOP = pytest.mark.browser_context_args(viewport=_VIEWPORT, record_video_siz
 _BEAT_MS = 1200
 
 
+_CIPHER_BOOTSTRAP = (
+    "from omnigent.factory.beta import gitlab_secrets\n"
+    "from tests.server.test_credential_store import _FakeCipher\n"
+    "_cipher = _FakeCipher()\n"
+    "gitlab_secrets.cipher_factory = lambda: _cipher\n"
+    "from omnigent.cli import main\n"
+    "main()\n"
+)
+
+
 @pytest.fixture(scope="module")
 def channels_server(
     built_spa: None, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[tuple[str, Path]]:
     """A dedicated server with Factory boards on; yields (URL, server tmp dir)."""
     server_tmp = tmp_path_factory.mktemp("channels_server")
+    port = find_free_port()
     with isolated_local_server(
         server_tmp,
+        port=port,
+        bootstrap=_CIPHER_BOOTSTRAP,
         env={
             "OMNIGENT_FEATURES": "factory,project_kanban",
             "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
             "PYTHONPATH": server_pythonpath(_REPO_ROOT),
+            "OMNIGENT_FACTORY_BASE_URL": f"http://127.0.0.1:{port}",
         },
         executable=server_executable(),
         cwd=compat_server_cwd(),
@@ -69,10 +83,14 @@ def oauth_channels_server(
 ) -> Iterator[tuple[str, Path, Any]]:
     """Server with env GitLab OAuth app pinned to the mock instance."""
     server_tmp = tmp_path_factory.mktemp("oauth_channels_server")
+    port = find_free_port()
     with _MockGitLab() as gitlab:
         with isolated_local_server(
             server_tmp,
+            port=port,
+            bootstrap=_CIPHER_BOOTSTRAP,
             env={
+                "OMNIGENT_FACTORY_BASE_URL": f"http://127.0.0.1:{port}",
                 "OMNIGENT_FEATURES": "factory,project_kanban",
                 "OMNIGENT_WEB_UI_DIST": str(_BUILD_OUTPUT),
                 "PYTHONPATH": server_pythonpath(_REPO_ROOT),
@@ -125,19 +143,18 @@ def _seed(base_url: str) -> tuple[str, str]:
             "gitlab_project_id": 42,
             "project_path": "group/project",
             "bot_username": "factory-bot",
+            "allow_private_instance": True,
         },
     )
 
     def deliver(payload: dict[str, Any]) -> None:
-        _post(
+        status = _signed_delivery(
             base_url,
             f"/v1/projects/{project_id}/gitlab/webhooks/{binding['id']}",
+            binding["webhook_secret"],
             payload,
-            headers={
-                "X-Gitlab-Token": binding["webhook_secret"],
-                "X-Gitlab-Event-UUID": uuid.uuid4().hex,
-            },
         )
+        assert status == 200, status
 
     def pipeline(iid: int, sha: str) -> dict[str, Any]:
         return {
@@ -192,13 +209,13 @@ def _seed(base_url: str) -> tuple[str, str]:
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
-        # Default observe is a true shadow: would_route, nothing acts.
+        # Default observe is a true shadow: would_batch (10m default), nothing acts.
         matched = [
             i
             for i in items
             if i["type"] == "pipeline_failed"
             and i["entity_key"].endswith("gitlab:pipeline:9")
-            and i["decision"] in ("would_route", "retrying", "routed")
+            and i["decision"] in ("would_batch", "would_route", "retrying", "routed")
         ]
         if matched and len([i for i in items if i["decision"] == "dropped"]) >= 2:
             return project_id, name
@@ -221,7 +238,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     # Channel switcher + readable stream state:
     # tracked red CI matched factory-ci in observe, noise dropped.
     expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=30_000)
-    expect(page.get_by_text("Would wake Lead").first).to_be_visible()
+    expect(page.get_by_text("Would batch").first).to_be_visible()
     expect(page.get_by_text("factory-ci").first).to_be_visible()
     expect(page.get_by_text("Dropped noise:")).to_be_visible()
     page.wait_for_timeout(_BEAT_MS)
@@ -231,7 +248,7 @@ def test_channels_stream_and_flip_rule_live(page: Page, channels_server: tuple[s
     editor = page.get_by_label("Intake YAML")
     expect(editor).to_be_visible(timeout=30_000)
     yaml_text = editor.input_value()
-    assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
+    assert "factory-ci:" in yaml_text and "mode: observe" in yaml_text
     page.wait_for_timeout(_BEAT_MS)
 
     page.get_by_role("button", name="Verify").click()
@@ -335,7 +352,10 @@ class _MockGitLab:
                     if username is None:
                         return self._reply(401, {"message": "401 Unauthorized"})
                     return self._reply(200, {"id": 7, "username": username})
-                if path in ("/api/v4/groups/100", "/api/v4/groups/innersource") and self.command == "GET":
+                if self.command == "GET" and path in (
+                    "/api/v4/groups/100",
+                    "/api/v4/groups/innersource",
+                ):
                     return self._reply(200, {"id": 100, "full_path": "innersource"})
                 if path == "/api/v4/groups/100/hooks" and self.command == "GET":
                     return self._reply(200, outer.hooks)
@@ -518,17 +538,14 @@ def test_channels_full_process_create_bot_signed_intake(
             json={
                 "yaml": (
                     "version: 1\n"
-                    "intake:\n"
-                    "  gitlab:\n"
-                    "    pipeline_failed:\n"
-                    "      name: factory-ci\n"
-                    "      mode: observe\n"
-                    '      when: "mr.tracked && !mr.draft"\n'
-                    "      do: Keep factory MRs green. Human merges.\n"
-                    "    issue_opened:\n"
-                    "      mode: live\n"
-                    "      when: \"'factory' in issue.labels\"\n"
-                    "      do: lead\n"
+                    "automations:\n"
+                    "  factory-ci:\n"
+                    "    mode: observe\n"
+                    "  work-item-to-lead:\n"
+                    "    mode: live\n"
+                    "    batch: immediate\n"
+                    "    when: \"'factory' in issue.labels\"\n"
+                    "    do: lead\n"
                 ),
                 "confirm_multi_live": True,
             },
@@ -536,7 +553,7 @@ def test_channels_full_process_create_bot_signed_intake(
             trust_env=False,
         ).raise_for_status()
 
-        # 1. Connections UI: create the bot token for me.
+        # 1. Channels tab: Repair dialog creates the Developer bot + webhook.
         page.set_default_timeout(30_000)
         page.goto(
             f"{base_url}/projects/{name}?projectId={project_id}&tab=channels",
@@ -555,18 +572,18 @@ def test_channels_full_process_create_bot_signed_intake(
                 timeout=45_000
             )
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Connections", exact=True).click()
-        page.get_by_role("button", name="Manage project links").click()
-        expect(page.get_by_role("dialog", name="Connections · GitLab projects")).to_be_visible(
+        page.get_by_role("button", name="Channel actions").click()
+        page.get_by_role("menuitem", name="Repair").click()
+        expect(page.get_by_role("dialog", name="Repair group/project")).to_be_visible(
             timeout=30_000
         )
-        maintainer_input = page.get_by_label("Maintainer token for group/project")
-        maintainer_input.scroll_into_view_if_needed()
-        maintainer_input.fill(_MAINTAINER_TOKEN)
+        page.get_by_label("Maintainer token (once, not stored)").fill(_MAINTAINER_TOKEN)
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Create bot token for group/project").click()
-        expect(page.get_by_text("Configured as factory-bot")).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("maintainer token was not stored")).to_be_visible()
+        page.get_by_role("button", name="Repair bot + webhook").click()
+        expect(page.get_by_text("Repair complete: bot and webhook are healthy.")).to_be_visible(
+            timeout=30_000
+        )
+        expect(page.get_by_text("Developer bot recreated", exact=False).first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
 
         created = gitlab.captured("POST", "/access_tokens")
@@ -582,8 +599,6 @@ def test_channels_full_process_create_bot_signed_intake(
         assert _MAINTAINER_TOKEN not in page.content()
         for db_file in server_tmp.glob("chat.db*"):
             assert _MAINTAINER_TOKEN.encode() not in db_file.read_bytes()
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(_BEAT_MS)
 
         # 2. Signed deliveries to the real receiver; one tampered.
         mr_url = f"{gitlab.base_url}/group/project/-/merge_requests/9"
@@ -651,26 +666,29 @@ def test_channels_full_process_create_bot_signed_intake(
             _signed_delivery(base_url, receiver_path, signing_token, tampered, tamper=True) == 403
         )
 
-        # Wait for the gate decisions + ticket mapping to settle.
+        # Wait for the gate decisions to settle (no Lead session runs in this E2E).
         deadline = time.monotonic() + 60
-        ticket_id = None
+        settled = False
         while time.monotonic() < deadline:
             items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
             pipeline_rows = [
                 i
                 for i in items
-                if i["type"] == "pipeline_failed" and i["decision"] == "would_route"
+                if i["type"] == "pipeline_failed"
+                and i["decision"] in ("would_batch", "would_route")
             ]
             issue_rows = [
                 i
                 for i in items
-                if i["type"] == "issue_opened" and i["decision"] == "routed" and i["ticket_id"]
+                if i["type"] == "issue_opened"
+                and i["rule"] == "work-item-to-lead"
+                and i["decision"] in ("retrying", "routed", "action_failed")
             ]
             if pipeline_rows and issue_rows:
-                ticket_id = issue_rows[0]["ticket_id"]
+                settled = True
                 break
             time.sleep(0.5)
-        assert ticket_id, f"channel events never settled: {items}"
+        assert settled, f"channel events never settled: {items}"
         # Tampered delivery recorded nothing trusted.
         assert not [i for i in items if "c" * 8 in json.dumps(i)]
 
@@ -751,7 +769,7 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         expect(maintainer).to_be_visible(timeout=30_000)
         maintainer.fill(_MAINTAINER_TOKEN)
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Create bot token for me").click()
+        page.get_by_role("button", name="Create bot + webhook").click()
         expect(page.get_by_text("maintainer token was not stored")).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         hooks = gitlab.captured("POST", "/hooks")
@@ -759,13 +777,6 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         signing_token = hooks[0]["body"]["signing_token"]
         receiver_path = urlparse(hooks[0]["body"]["url"]).path
 
-        page.get_by_role("button", name="Next").click()
-        expect(page.get_by_text("Observe-first defaults")).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Apply observe defaults").click()
-        expect(page.get_by_text("Intake defaults saved as v1 (observe)")).to_be_visible(
-            timeout=30_000
-        )
         page.get_by_role("button", name="Next").click()
         page.get_by_role("button", name="Send signed test delivery").click()
         expect(page.get_by_text("health checks pass", exact=False).first).to_be_visible(
@@ -827,7 +838,8 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         while time.monotonic() < deadline:
             items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
             if any(
-                i["type"] == "pipeline_failed" and i["decision"] == "would_route" for i in items
+                i["type"] == "pipeline_failed" and i["decision"] in ("would_batch", "would_route")
+                for i in items
             ) and any(i["type"] == "issue_opened" for i in items):
                 break
             time.sleep(0.5)
@@ -839,7 +851,7 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         page.get_by_role("link", name="Channels", exact=True).click()
         expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=60_000)
         expect(page.get_by_text("factory-ci").first).to_be_visible()
-        expect(page.get_by_text("Would wake Lead").first).to_be_visible()
+        expect(page.get_by_text("Would batch").first).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="Observe", exact=True).click()
         expect(page.get_by_text("Pipeline failed").first).to_be_visible()
@@ -848,12 +860,6 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="All", exact=True).click()
         expect(page.get_by_text("Issue opened").first).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
-
-        # Health section check.
-        page.get_by_role("button", name="Health").click()
-        page.get_by_role("button", name="Check channel health for group/project").click()
-        expect(page.get_by_text("merge_gate", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
 
         # Edit intake, test vs last 100, flip factory-ci live, save.
@@ -873,16 +879,10 @@ def test_channel_intake_only_wizard_to_live(page: Page, channels_server: tuple[s
             timeout=30_000
         )
         page.get_by_role("button", name="Save", exact=True).click()
-        expect(page.get_by_text("intake v2", exact=False).first).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("intake v1", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
-        assert intake["version"] == 2 and "mode: live" in intake["yaml"]
-
-        # Setup section: GitLab mapper preset is read-only in v0.
-        page.get_by_role("button", name="Setup").click()
-        expect(page.get_by_text("Edit custom mapper").first).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("not editable yet", exact=False).first).to_be_visible()
-        page.wait_for_timeout(_BEAT_MS)
+        assert intake["version"] == 1 and "mode: live" in intake["yaml"]
 
 
 @pytest.mark.browser_context_args(
@@ -964,7 +964,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         add_repo.scroll_into_view_if_needed()
         add_repo.click()
         expect(page.get_by_role("dialog", name="Add repo")).to_be_visible(timeout=30_000)
-        expect(page.get_by_text("1 Repo", exact=False).first).to_be_visible()
+        expect(page.get_by_text("default observe intake rules", exact=False).first).to_be_visible()
         expect(page.get_by_role("button", name="Connect a single repo →")).to_be_visible()
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="Connect GitLab").click()
@@ -992,25 +992,11 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_label("Select innersource/payments-api").click()
         page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Continue").click()
-        # Step 2: explicit observe YAML; verify gates Save.
-        wizard_editor = page.get_by_label("Intake YAML")
-        expect(wizard_editor).to_be_visible(timeout=30_000)
-        wizard_yaml = wizard_editor.input_value()
-        assert "mode: observe" in wizard_yaml
-        assert 'when: "mr.tracked && !mr.draft"' in wizard_yaml
-        expect(page.get_by_role("button", name="Save", exact=True)).to_be_disabled()
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Verify").click()
-        expect(page.get_by_text("Verified vs last", exact=False).last).to_be_visible(
-            timeout=30_000
-        )
-        page.wait_for_timeout(_BEAT_MS)
-        page.get_by_role("button", name="Save", exact=True).click()
-        expect(page.get_by_text("Saved intake v1", exact=False).first).to_be_visible(
-            timeout=30_000
-        )
+        page.get_by_role("button", name="Add selected").click()
         expect(page.get_by_role("dialog", name="Add repo")).to_have_count(0)
+        expect(
+            page.get_by_text("Using default observe intake rules", exact=False).first
+        ).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         assert _MAINTAINER_TOKEN not in page.content()
 
@@ -1046,7 +1032,8 @@ def test_channel_onboarding_admin_subgroup_to_live(
         while time.monotonic() < deadline:
             items = _get(base_url, f"/v1/projects/{project_id}/factory/channels/events")["items"]
             if any(
-                i["type"] == "pipeline_failed" and i["decision"] == "would_route" for i in items
+                i["type"] == "pipeline_failed" and i["decision"] in ("would_batch", "would_route")
+                for i in items
             ):
                 break
             time.sleep(0.5)
@@ -1057,7 +1044,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("link", name="Channels", exact=True).click()
         expect(page.get_by_text("Pipeline failed").first).to_be_visible(timeout=60_000)
-        expect(page.get_by_text("Would wake Lead").first).to_be_visible()
+        expect(page.get_by_text("Would batch").first).to_be_visible()
         expect(page.get_by_text("factory-ci").first).to_be_visible()
         page.get_by_text("Pipeline failed").first.scroll_into_view_if_needed()
         page.wait_for_timeout(_BEAT_MS * 3)
@@ -1069,7 +1056,7 @@ def test_channel_onboarding_admin_subgroup_to_live(
         expect(editor).to_be_visible(timeout=30_000)
         assert page.get_by_role("dialog").count() == 0
         yaml_text = editor.input_value()
-        assert "pipeline_failed:" in yaml_text and "mode: observe" in yaml_text
+        assert "factory-ci:" in yaml_text and "mode: observe" in yaml_text
         page.wait_for_timeout(_BEAT_MS)
         page.get_by_role("button", name="Verify").scroll_into_view_if_needed()
         page.get_by_role("button", name="Verify").click()
@@ -1084,10 +1071,10 @@ def test_channel_onboarding_admin_subgroup_to_live(
             timeout=30_000
         )
         page.get_by_role("button", name="Save", exact=True).click()
-        expect(page.get_by_text("intake v2", exact=False).first).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("intake v1", exact=False).first).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_BEAT_MS)
         intake = _get(base_url, f"/v1/projects/{project_id}/factory/channels/intake")
-        assert intake["version"] == 2 and "mode: live" in intake["yaml"]
+        assert intake["version"] == 1 and "mode: live" in intake["yaml"]
 
         # 5. Repo-ingress channel seeded off-camera with no bot/webhook
         # (subgroup repair is admin-only, so Repair/Unlink film here).

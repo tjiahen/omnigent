@@ -58,10 +58,16 @@ describe("GitLabSubgroupsSettings", () => {
   it("admin connects subgroup by pasting service token and webhook secret", async () => {
     vi.mocked(factoryApi.listGitLabSubgroupsAdmin).mockResolvedValueOnce({
       data: [],
-      env: { default_instance_url: null },
+      env: {
+        default_instance_url: null,
+        factory_base_url: "https://factory.example.com",
+        factory_redirect_uri: "https://factory.example.com/v1/gitlab/oauth/callback",
+        factory_base_url_error: null,
+      },
     } as never);
     render(<GitLabSubgroupsSettings />);
     expect(await screen.findByText(/1 Setup GitLab app/)).toBeTruthy();
+    expect(screen.getByText("https://factory.example.com/v1/gitlab/oauth/callback")).toBeTruthy();
     expect(screen.getByText(/2 Connected/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Setup GitLab app" })).toBeTruthy();
     expect(screen.getByText(/\/v1\/gitlab\/oauth\/callback/)).toBeTruthy();
@@ -223,6 +229,22 @@ describe("GitLabSubgroupsSettings", () => {
     expect(await screen.findByText(/authorization was denied/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Setup GitLab app" })).toBeTruthy();
     expect(window.location.search).toBe("");
+  });
+
+  it("missing Factory base URL stops setup with a clear error", async () => {
+    vi.mocked(factoryApi.listGitLabSubgroupsAdmin).mockResolvedValueOnce({
+      data: [],
+      env: {
+        default_instance_url: null,
+        factory_base_url: null,
+        factory_redirect_uri: null,
+        factory_base_url_error:
+          "Factory base URL is not configured. Set OMNIGENT_FACTORY_BASE_URL, restart, then retry setup.",
+      },
+    } as never);
+    render(<GitLabSubgroupsSettings />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/OMNIGENT_FACTORY_BASE_URL/);
+    expect(screen.getByRole("button", { name: "Setup GitLab app" })).toBeDisabled();
   });
 
   it("non-admin sees breadcrumb, no connect controls", async () => {
