@@ -1055,64 +1055,94 @@ class FactoryNotifications:
                 task.cancel()
 
     async def _task_slip_pass(self) -> None:
-        """Deliver pending task-slip wakes to parent sessions (flag-gated, no load off)."""
+        """Deliver pending task-slip wakes to parent sessions (flag-gated, no load off).
+
+        Every stage and every slip is isolated: a helper-store or
+        delivery failure is logged and skipped, never aborting this
+        pass or the upstream ticket-activity pages after it.
+        """
         from omnigent.factory.task_slip import task_slip_enabled
 
         if not task_slip_enabled():
             return
-        service = self._runtime.task_slip_service()
+        try:
+            service = self._runtime.task_slip_service()
+        except Exception:
+            _logger.exception("Task slip service unavailable; skipping helper pass")
+            return
         # Lease expiry: new linked helper run, respawn server-side when
         # available, else the run stays queued for Lead attach.
-        expired = await asyncio.to_thread(service.expire_leases)
+        try:
+            expired = await asyncio.to_thread(service.expire_leases)
+        except Exception:
+            _logger.exception("Task slip lease expiry failed; continuing helper pass")
+            expired = {"requeued": []}
         if self._runtime.helper_spawn_available():
             for slip in expired["requeued"]:
-                claimed = await asyncio.to_thread(
-                    service.claim_for_spawn, slip.project_id, slip.id
-                )
                 try:
-                    worker = await self._runtime.spawn_helper_session(claimed)
-                except Exception as exc:  # noqa: BLE001 - respawn failed: fail-with-result
-                    await asyncio.to_thread(
-                        service.fail_spawn,
-                        slip.project_id,
-                        slip.id,
-                        f"respawn failed: {type(exc).__name__}: {exc}",
+                    claimed = await asyncio.to_thread(
+                        service.claim_for_spawn, slip.project_id, slip.id
                     )
-                    continue
-                if worker is not None:
-                    await asyncio.to_thread(
-                        service.attach_worker, slip.project_id, slip.id, worker
-                    )
-                else:
-                    await asyncio.to_thread(service.release_claim, slip.project_id, slip.id)
+                    if not claimed.claimed:
+                        continue  # Another dispatcher claimed it; no duplicate spawn.
+                    try:
+                        worker = await self._runtime.spawn_helper_session(claimed)
+                    except Exception as exc:  # noqa: BLE001 - respawn failed: fail-with-result
+                        await asyncio.to_thread(
+                            service.fail_spawn,
+                            slip.project_id,
+                            slip.id,
+                            f"respawn failed: {type(exc).__name__}: {exc}",
+                        )
+                        continue
+                    if worker is not None:
+                        await asyncio.to_thread(
+                            service.attach_worker,
+                            slip.project_id,
+                            slip.id,
+                            worker,
+                            parent_session_id=slip.parent_session_id,
+                        )
+                    else:
+                        await asyncio.to_thread(service.release_claim, slip.project_id, slip.id)
+                except Exception:
+                    _logger.exception("Task slip respawn failed for slip %s", slip.id)
         # Redeliver delivered-but-unacked reports past the window (Lead
         # crash mid-turn) and settle internal retried markers, so the
         # pending-wake delivery below resends under the same stable id.
-        await asyncio.to_thread(service.prepare_wake_pass)
-        for slip in await asyncio.to_thread(service.pending_wakes):
-            parent = await asyncio.to_thread(
-                self._runtime.session_conversation, slip.parent_session_id
-            )
-            project = await asyncio.to_thread(self._runtime.project, slip.project_id)
-            if parent is None or project is None:
-                continue
-            text = (
-                f"[ticket {slip.task_id} stage {slip.stage_name} helper {slip.id}] "
-                f"report:\n{slip.result}"
-            )
-            delivered = await self._deliver(
-                parent,
-                text,
-                actor=TurnActor(project.user_id, level_cap=None),
-                stable_id=hashlib.sha256(f"task-slip:{slip.id}".encode()).hexdigest()[:32],
-                automatic="ticket_update",
-            )
-            _record_outcome("delivered" if delivered else "failed")
-            if delivered:
-                # Delivered, not acked: ack waits for Lead incorporation
-                # (its turn ends / next task action), so a Lead crash
-                # mid-turn redelivers after the window instead of losing it.
-                await asyncio.to_thread(service.mark_delivered, slip.project_id, slip.id)
+        try:
+            await asyncio.to_thread(service.prepare_wake_pass)
+            pending = await asyncio.to_thread(service.pending_wakes)
+        except Exception:
+            _logger.exception("Task slip wake preparation failed; skipping wake delivery")
+            return
+        for slip in pending:
+            try:
+                parent = await asyncio.to_thread(
+                    self._runtime.session_conversation, slip.parent_session_id
+                )
+                project = await asyncio.to_thread(self._runtime.project, slip.project_id)
+                if parent is None or project is None:
+                    continue
+                text = (
+                    f"[ticket {slip.task_id} stage {slip.stage_name} helper {slip.id}] "
+                    f"report:\n{slip.result}"
+                )
+                delivered = await self._deliver(
+                    parent,
+                    text,
+                    actor=TurnActor(project.user_id, level_cap=None),
+                    stable_id=hashlib.sha256(f"task-slip:{slip.id}".encode()).hexdigest()[:32],
+                    automatic="ticket_update",
+                )
+                _record_outcome("delivered" if delivered else "failed")
+                if delivered:
+                    # Delivered, not acked: ack waits for Lead incorporation
+                    # (explicit ack / next task action, never turn end), so
+                    # a queued wake is never acked unseen.
+                    await asyncio.to_thread(service.mark_delivered, slip.project_id, slip.id)
+            except Exception:
+                _logger.exception("Task slip wake delivery failed for slip %s", slip.id)
 
     def _task_slip_turn_end(self, end: Any) -> None:
         """Turn-end completion: final assistant text reports to Lead.
@@ -1133,12 +1163,14 @@ class FactoryNotifications:
             else:
                 result = f"helper turn ended: {end.status} (no final text)"
             service = self._runtime.task_slip_service()
-            completed = service.complete_by_worker(
+            # Helper turn end only. A Lead turn end never acks reports:
+            # that turn may have started before a queued wake arrived,
+            # so acking here could lose a report the Lead never saw.
+            # Ack is explicit helper_ack or the Lead's next task action;
+            # unacked reports redeliver after the window.
+            service.complete_by_worker(
                 end.conversation.project_id, end.conversation.id, result[:8000]
             )
-            if completed is None:
-                # Lead turn that received wakes ended: incorporation signal.
-                service.ack_delivered_for_parent(end.conversation.project_id, end.conversation.id)
         except Exception:
             _logger.exception("Task slip turn-end completion failed")
 
@@ -1183,7 +1215,10 @@ class FactoryNotifications:
 
         :returns: Whether events are left that a later pass may deliver.
         """
-        await self._task_slip_pass()
+        try:
+            await self._task_slip_pass()
+        except Exception:
+            _logger.exception("Task slip pass failed; continuing ticket activity pass")
         again = False
         exhausted: set[int] = set()
         self._pass_roles.clear()

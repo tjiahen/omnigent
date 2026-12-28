@@ -584,3 +584,163 @@ def test_dispatcher_redelivers_delivered_unacked_after_lead_crash(
     assert len(deliveries) == 1
     assert service.ack_delivered_for_parent(PROJECT, "lead-session") == 1
     assert store.get_book(PROJECT).slips[slip.id].phase == "acked"
+
+
+def test_snapshot_races_expire_prepare_and_claim_noop(db_uri: str) -> None:
+    """B2: state changed after snapshot read is rechecked in the write."""
+    service = _service(db_uri, [])
+    store = SqlAlchemyTaskSlipStore(db_uri)
+
+    # Expire-vs-complete: helper completes between snapshot and expiry.
+    slip = service.task_spawn(PROJECT, "lead-session", "brief")
+    lease = store.get_book(PROJECT).slips[slip.id].lease_expires_at
+    assert lease is not None
+    real_get_book = service._store.get_book  # type: ignore[attr-defined]
+    raced = {"done": False}
+
+    def get_book_then_complete(project_id: str):  # type: ignore[no-untyped-def]
+        book = real_get_book(project_id)
+        if not raced["done"]:
+            raced["done"] = True
+            service.complete(PROJECT, slip.id, "finished just in time")
+        return book
+
+    service._store.get_book = get_book_then_complete  # type: ignore[attr-defined,method-assign]
+    counts = service.expire_leases(now=lease + 1)
+    service._store.get_book = real_get_book  # type: ignore[attr-defined,method-assign]
+    assert counts["retried"] == 0 and counts["failed"] == 0
+    kept = store.get_book(PROJECT).slips[slip.id]
+    assert kept.phase == "wake_pending" and kept.result == "finished just in time"
+
+    # Prepare-vs-ack: Lead acks between snapshot and redelivery prep.
+    service.mark_delivered(PROJECT, slip.id)
+    delivered_at = store.get_book(PROJECT).slips[slip.id].delivered_at
+    assert delivered_at is not None
+
+    def backdate(book, _now):  # type: ignore[no-untyped-def]
+        book.slips[slip.id].delivered_at = delivered_at - 301
+
+    store.update(PROJECT, backdate, keep=slip.id)
+    service.ack(PROJECT, slip.id, parent_session_id="lead-session")
+    assert service.prepare_wake_pass(now=delivered_at + 1)["redelivered"] == 0
+    assert store.get_book(PROJECT).slips[slip.id].phase == "acked"
+    # Direct redeliver of an acked slip is a no-op, never illegal.
+    service.redeliver_unacked(PROJECT, slip.id)
+    assert store.get_book(PROJECT).slips[slip.id].phase == "acked"
+
+    # Double claim: second dispatcher no-ops, attempts unchanged.
+    queued = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri)).task_spawn(
+        PROJECT, "lead-session", "queued"
+    )
+    first = service.claim_for_spawn(PROJECT, queued.id)
+    second = service.claim_for_spawn(PROJECT, queued.id)
+    assert first.claimed and not second.claimed
+    assert second.phase == "running" and second.attempts == first.attempts == 1
+
+
+def test_parent_authorization_attach_ack_and_list_scope(db_uri: str) -> None:
+    """B5: only the Lead parent attaches/acks; list shows only own runs."""
+    service = TaskSlipService(SqlAlchemyTaskSlipStore(db_uri))
+    mine = service.task_spawn(PROJECT, "lead-a", "secret brief", title="Mine")
+    theirs = service.task_spawn(PROJECT, "lead-b", "other brief", title="Theirs")
+    with pytest.raises(TaskSlipError, match="only the Lead parent"):
+        service.attach_worker(PROJECT, mine.id, "hijack", parent_session_id="lead-b")
+    attached = service.attach_worker(PROJECT, mine.id, "worker-a", parent_session_id="lead-a")
+    assert attached.worker_session_id == "worker-a"
+    service.complete(PROJECT, mine.id, "done")
+    service.mark_delivered(PROJECT, mine.id)
+    with pytest.raises(TaskSlipError, match="only the Lead parent"):
+        service.ack(PROJECT, mine.id, parent_session_id="lead-b")
+    assert service.ack(PROJECT, mine.id, parent_session_id="lead-a").phase == "acked"
+    rows = service.task_list(PROJECT, parent_session_id="lead-a")
+    assert [row["title"] for row in rows] == ["Mine"]
+    assert {helper["id"] for helper in rows[0]["helpers"]} == {mine.id}
+    assert theirs.id not in str(rows)
+
+
+def test_lead_turn_end_never_acks_queued_wake(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3: ending turn may predate queued wake; ack waits for Lead action."""
+    from types import SimpleNamespace
+
+    from omnigent.factory.notifications import FactoryNotifications
+
+    monkeypatch.setenv("OMNIGENT_FACTORY_TASK_SLIP", "1")
+    service = _service(db_uri, [])
+    slip = service.task_spawn(PROJECT, "lead-session", "brief")
+    service.complete(PROJECT, slip.id, "done")
+    service.mark_delivered(PROJECT, slip.id)
+    worker = object.__new__(FactoryNotifications)
+    worker._runtime = SimpleNamespace(  # type: ignore[attr-defined]
+        task_slip_service=lambda: service,
+        conversation_store=SimpleNamespace(
+            list_items=lambda *args, **kwargs: SimpleNamespace(data=[])
+        ),
+    )
+    end = SimpleNamespace(
+        conversation=SimpleNamespace(id="lead-session", project_id=PROJECT, next_position=9),
+        status="completed",
+    )
+    worker._task_slip_turn_end(end)
+    store = SqlAlchemyTaskSlipStore(db_uri)
+    assert store.get_book(PROJECT).slips[slip.id].phase == "delivered"
+    # Next task action is the incorporation signal.
+    assert service.ack_delivered_for_parent(PROJECT, "lead-session") == 1
+    assert store.get_book(PROJECT).slips[slip.id].phase == "acked"
+
+
+def test_dispatcher_isolates_poison_slip_and_upstream_pass(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1: one failing wake never blocks other slips or upstream pages."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from omnigent.factory.notifications import FactoryNotifications
+
+    monkeypatch.setenv("OMNIGENT_FACTORY_TASK_SLIP", "1")
+    service = _service(db_uri, [])
+    poison = service.task_spawn(PROJECT, "lead-poison", "brief")
+    service.complete(PROJECT, poison.id, "boom")
+    good = service.task_spawn(PROJECT, "lead-good", "brief")
+    service.complete(PROJECT, good.id, "done")
+
+    deliveries: list[str] = []
+
+    async def deliver(session, text, *, actor, stable_id, automatic):  # type: ignore[no-untyped-def]
+        if session.id == "lead-poison":
+            raise RuntimeError("delivery exploded")
+        deliveries.append(session.id)
+        return True
+
+    runtime = SimpleNamespace(
+        task_slip_service=lambda: service,
+        helper_spawn_available=lambda: False,
+        session_conversation=lambda session_id: SimpleNamespace(id=session_id),
+        project=lambda project_id: SimpleNamespace(user_id="owner-1"),
+    )
+    worker = object.__new__(FactoryNotifications)
+    worker._runtime = runtime  # type: ignore[attr-defined]
+    worker._deliver = deliver  # type: ignore[attr-defined]
+    asyncio.run(worker._task_slip_pass())
+    store = SqlAlchemyTaskSlipStore(db_uri)
+    assert deliveries == ["lead-good"]
+    assert store.get_book(PROJECT).slips[good.id].phase == "delivered"
+    assert store.get_book(PROJECT).slips[poison.id].phase == "wake_pending"
+
+    # Even a whole helper-pass failure leaves upstream pages running:
+    # _run_pass_pages proceeds past it to the background gate check.
+    async def exploding_pass() -> None:
+        raise RuntimeError("helper pass exploded")
+
+    async def background_closed() -> bool:
+        return False
+
+    worker._task_slip_pass = exploding_pass  # type: ignore[attr-defined,method-assign]
+    worker._background_open = background_closed  # type: ignore[attr-defined,method-assign]
+    worker._pass_roles = {}  # type: ignore[attr-defined]
+    worker._end_pass_sessions = lambda: None  # type: ignore[attr-defined,method-assign]
+    worker._attempted_batches = set()  # type: ignore[attr-defined]
+    worker._owned_projects = None  # type: ignore[attr-defined]
+    assert asyncio.run(worker._run_pass_pages()) is False

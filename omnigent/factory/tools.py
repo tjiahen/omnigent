@@ -1006,21 +1006,28 @@ async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     # unavailable the slip stays queued for Lead-spawn + task_attach.
     worker: str | None = None
     spawn_error: str | None = None
+    claimed_run = False
     if call.factory.helper_spawn_available():
         claimed = await to_thread_joined(service.claim_for_spawn, call.caller.project.id, slip.id)
-        try:
-            worker = await call.factory.spawn_helper_session(claimed)
-        except Exception as exc:  # noqa: BLE001 - create failed: fail-with-result, parent wakes
-            spawn_error = f"{type(exc).__name__}: {exc}"
+        claimed_run = bool(claimed.claimed)
+        if claimed_run:
+            try:
+                worker = await call.factory.spawn_helper_session(claimed)
+            except Exception as exc:  # noqa: BLE001 - create failed: fail-with-result
+                spawn_error = f"{type(exc).__name__}: {exc}"
     if worker is not None:
         slip = await to_thread_joined(
-            service.attach_worker, call.caller.project.id, slip.id, worker
+            service.attach_worker,
+            call.caller.project.id,
+            slip.id,
+            worker,
+            parent_session_id=call.conversation.id,
         )
     elif spawn_error is not None:
         slip = await to_thread_joined(
             service.fail_spawn, call.caller.project.id, slip.id, spawn_error
         )
-    elif worker is None and spawn_error is None and call.factory.helper_spawn_available():
+    elif claimed_run and worker is None and spawn_error is None:
         # Claimed but parent/project/agent gone: release back to queued.
         slip = await to_thread_joined(service.release_claim, call.caller.project.id, slip.id)
     return {
@@ -1059,7 +1066,10 @@ async def _task_attach(call: _Call, arguments: BaseModel) -> dict[str, Any]:
 
         try:
             slip = service.attach_worker(
-                call.caller.project.id, arguments.task_id, arguments.worker_session_id
+                call.caller.project.id,
+                arguments.task_id,
+                arguments.worker_session_id,
+                parent_session_id=call.conversation.id,
             )
         except (TaskSlipError, KeyError) as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
@@ -1184,7 +1194,11 @@ async def _task_ack(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         from omnigent.factory.task_slip import TaskSlipError
 
         try:
-            return service.ack(call.caller.project.id, arguments.task_id).document()
+            return service.ack(
+                call.caller.project.id,
+                arguments.task_id,
+                parent_session_id=call.conversation.id,
+            ).document()
         except (TaskSlipError, KeyError) as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
@@ -1194,7 +1208,9 @@ async def _task_ack(call: _Call, arguments: BaseModel) -> dict[str, Any]:
 async def _task_list(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     tickets.require_level(call.caller, LEVEL_READ)
     service = _task_service(call)
-    tasks = await to_thread_joined(service.task_list, call.caller.project.id)
+    tasks = await to_thread_joined(
+        service.task_list, call.caller.project.id, parent_session_id=call.conversation.id
+    )
     return {"tasks": tasks}
 
 
