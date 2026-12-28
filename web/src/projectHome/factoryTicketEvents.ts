@@ -12,6 +12,7 @@ export interface TaskAttemptEventPayload {
   stage_id: string;
   depth: number;
   status: string;
+  access?: "read" | "write";
   worker_session_id: string | null;
   result: string | null;
   evidence: TaskAttemptEvidence;
@@ -46,6 +47,7 @@ export function parseTaskAttemptEvent(event: TicketEvent): TaskAttemptEventPaylo
     stage_id: typeof payload.stage_id === "string" ? payload.stage_id : "",
     depth: typeof payload.depth === "number" ? payload.depth : 0,
     status: payload.status as string,
+    access: payload.access === "read" || payload.access === "write" ? payload.access : undefined,
     worker_session_id:
       typeof payload.worker_session_id === "string" && payload.worker_session_id.trim()
         ? payload.worker_session_id
@@ -302,7 +304,6 @@ export function eventBody(event: TicketEvent): string | null {
 
 /** "Final update" for an agent's closing summary, "Work update" for its progress reports. */
 export function eventTag(event: TicketEvent): string | null {
-  if (isTaskAttemptEvent(event)) return null;
   if (event.payload.final === true) return "Final update";
   if (event.kind === "execution") return "Work update";
   return null;

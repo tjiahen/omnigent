@@ -159,11 +159,9 @@ def test_attempt_token_rejects_stale_writes_from_superseded_attempt(db_uri: str)
     )
     assert att2.attempt_number == 2 and att2.attempt_token != stale_token
 
-    # Superseded attempt 1 cannot renew lease, record progress, advance stage, or complete.
+    # Superseded attempt 1 cannot renew lease, advance stage, or complete.
     with pytest.raises(TaskAttemptError, match="stale or superseded"):
         service.renew_lease(PROJECT, att1.id, attempt_token=stale_token)
-    with pytest.raises(TaskAttemptError, match="stale or superseded"):
-        service.record_progress(PROJECT, att1.id, "late", attempt_token=stale_token)
     with pytest.raises(TaskAttemptError, match="stale or superseded"):
         service.advance_stage(PROJECT, att1.id, "build", stages, attempt_token=stale_token)
     with pytest.raises(TaskAttemptError, match="stale or superseded"):
@@ -194,12 +192,17 @@ def test_attempt_token_rejects_stale_writes_from_superseded_attempt(db_uri: str)
         "attempt_completed",
     ]
     payload = audit_event_payload(audit_events[-1])
-    assert payload["attempt_number"] == 2 and payload["evidence"]["test_summary"] == "32/32 passed"
+    assert payload["attempt_number"] == 2
+    assert payload["access"] == "write"
+    assert payload["evidence"]["test_summary"] == "32/32 passed"
 
 
 def test_max_spawn_depth_allows_depth_one_and_rejects_depth_two(db_uri: str) -> None:
     stages = _custom_stages()
-    service = TaskAttemptService(SqlAlchemyTaskAttemptStore(db_uri))
+    audit_events: list[AttemptAuditEvent] = []
+    service = TaskAttemptService(
+        SqlAlchemyTaskAttemptStore(db_uri), audit_hook=audit_events.append
+    )
     assert MAX_SPAWN_DEPTH == 1
 
     primary = service.start_attempt(
@@ -221,6 +224,7 @@ def test_max_spawn_depth_allows_depth_one_and_rejects_depth_two(db_uri: str) -> 
     assert specialist.depth == 1
     assert specialist.parent_attempt_id == primary.id
     assert specialist.attempt_number == 2
+    assert audit_event_payload(audit_events[-1])["access"] == "read"
     specialist = service.bind_worker(
         PROJECT, specialist.id, "helper-1", attempt_token=specialist.attempt_token
     )
@@ -343,7 +347,7 @@ def test_lease_renewal_for_ci_wait_and_ack_succeeds_at_capacity(db_uri: str) -> 
         assert len(row.value.encode("utf-8")) > TASK_ATTEMPTS_VALUE_MAX_BYTES
 
     acked = service.ack(PROJECT, finished.id)
-    assert acked.status == "completed" and acked.acked_at == now[0]
+    assert acked.status == "completed" and acked.updated_at == now[0]
 
 
 def test_result_persisted_before_wake_and_stable_wake_id_across_redeliveries(
@@ -366,7 +370,7 @@ def test_result_persisted_before_wake_and_stable_wake_id_across_redeliveries(
     assert pending.status == "wake_pending" and pending.result == "patched timeout"
     gen0_wake_id = pending.wake_id
     # Generation 0 wake_id is deterministic and idempotent across repeated dispatches.
-    assert gen0_wake_id == pending.delivery_wake_id()
+    assert len(gen0_wake_id) == 32
     assert service.pending_wakes(project_ids=[PROJECT])[0].wake_id == gen0_wake_id
     assert [w.id for w in service.pending_wakes(project_ids=[PROJECT])] == [att.id]
     assert att.id in format_wake_message(pending)
@@ -384,8 +388,7 @@ def test_result_persisted_before_wake_and_stable_wake_id_across_redeliveries(
     assert requeued[0].status == "wake_pending"
     assert requeued[0].redelivery_count == 1
     gen1_wake_id = requeued[0].wake_id
-    assert gen1_wake_id != gen0_wake_id
-    assert gen1_wake_id == requeued[0].delivery_wake_id()
+    assert gen1_wake_id != gen0_wake_id and len(gen1_wake_id) == 32
     assert service.pending_wakes(project_ids=[PROJECT])[0].wake_id == gen1_wake_id
 
     # Second redelivery rotates to generation-2 wake_id; third is capped by max_redeliveries=2.
@@ -395,7 +398,6 @@ def test_result_persisted_before_wake_and_stable_wake_id_across_redeliveries(
     )
     assert len(requeued2) == 1
     assert requeued2[0].redelivery_count == 2
-    assert requeued2[0].wake_id == requeued2[0].delivery_wake_id()
     assert requeued2[0].wake_id not in (gen0_wake_id, gen1_wake_id)
     service.mark_delivered(PROJECT, att.id)
     assert (
@@ -504,6 +506,7 @@ def test_policy_sync_invalidates_cache_fails_closed_allows_skills_and_cleans_orp
         "Bash",
         "exec_command",
         "_omnigent_factory__ticket_update",
+        "_omnigent_factory__attempt_progress",
     ):
         assert evaluate({"type": "tool_call", "data": {"name": denied_tool}}) is not None
 
@@ -526,14 +529,18 @@ def test_policy_sync_invalidates_cache_fails_closed_allows_skills_and_cleans_orp
         deleted.append(session_id)
         return True
 
+    orphan_runtime = SimpleNamespace(
+        session_conversation=runtime.session_conversation,
+        project=runtime.project,
+        conversation_store=SimpleNamespace(delete_conversation=fake_delete),
+    )
     orphan_deps = SpawnDependencies(
         session_create=create_then_cancel,  # type: ignore[arg-type]
         policy_store=policy_store,
         turn_delivery=SimpleNamespace(deliver=ok_deliver_noop, interrupt=fake_interrupt),
-        conversation_store=SimpleNamespace(delete_conversation=fake_delete),
     )
     with pytest.raises(TaskAttemptError, match="stale or superseded"):
-        asyncio.run(spawn_attempt_session(runtime, orphan_deps, service, att_cancel))
+        asyncio.run(spawn_attempt_session(orphan_runtime, orphan_deps, service, att_cancel))
     assert len(interrupted) == 1
     assert isinstance(interrupted[0], SessionInterruptRequest)
     assert interrupted[0].session_id == orphan_sid and interrupted[0].project_id == PROJECT

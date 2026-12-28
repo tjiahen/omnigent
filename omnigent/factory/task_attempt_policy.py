@@ -39,7 +39,6 @@ TASK_ATTEMPT_POLICY_NAME = "__task_attempt_read_only"
 
 _READ_ONLY_FACTORY_TOOLS: tuple[str, ...] = (
     "attempt_complete",
-    "attempt_progress",
     "attempt_renew",
     "attempt_list",
     "ticket_get",
@@ -105,28 +104,21 @@ class TurnDeliveryProtocol(Protocol):
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> object: ...
 
 
-class ConversationDeleteProtocol(Protocol):
-    def delete_conversation(self, conversation_id: str) -> object: ...
-
-
 class AttemptRuntimeProtocol(Protocol):
     def session_conversation(self, session_id: str) -> _ConversationRef | None: ...
     def project(self, project_id: str) -> _ProjectRef | None: ...
 
 
 SessionCreateFn = Callable[[Request, str, ProjectSessionCreateRequest], Awaitable[_SessionRef]]
-SessionInterruptFn = Callable[[SessionInterruptRequest], Awaitable[object]]
 
 
 @dataclass(frozen=True)
 class SpawnDependencies:
-    """Explicit server dependencies for spawning, steering, and stopping attempt sessions."""
+    """Explicit server dependencies for spawning and stopping attempt sessions."""
 
     session_create: SessionCreateFn | None = None
     policy_store: PolicyStoreProtocol | None = None
     turn_delivery: TurnDeliveryProtocol | None = None
-    session_interrupt: SessionInterruptFn | None = None
-    conversation_store: ConversationDeleteProtocol | None = None
     app: object | None = None
 
 
@@ -141,8 +133,6 @@ def spawn_deps_from_app(app: object | None) -> SpawnDependencies:
         session_create=getattr(state, "session_create", None),
         policy_store=getattr(state, "policy_store", None),
         turn_delivery=getattr(state, "turn_delivery", None),
-        session_interrupt=getattr(state, "session_interrupt", None),
-        conversation_store=getattr(state, "conversation_store", None),
         app=app,
     )
 
@@ -214,10 +204,9 @@ def build_attempt_prompt(attempt: ExecutionAttempt) -> str:
     if attempt.brief:
         lines.append(f"\nBrief:\n{attempt.brief}")
     lines.append(
-        "\nRecord milestones with attempt_progress and extend long waits (e.g. CI) with "
-        "attempt_renew. When finished, call attempt_complete with your result, evidence "
-        "(commit SHA, MR URL, test summary), and attempt_token. You cannot self-approve "
-        "human sign-off gates."
+        "\nExtend long waits (e.g. CI) with attempt_renew. When finished, call attempt_complete "
+        "with your result, evidence (commit SHA, MR URL, test summary), and attempt_token. You "
+        "cannot self-approve human sign-off gates."
     )
     return "\n".join(lines)
 
@@ -267,7 +256,7 @@ async def spawn_attempt_session(
             await apply_read_only_policy(
                 deps.policy_store, attempt.project_id, attempt.id, session_id
             )
-        # Bind worker_session_id BEFORE Turn 1 so fast completion/progress calls always match.
+        # Bind worker_session_id BEFORE Turn 1 so fast completion calls always match.
         bound = await to_thread_joined(
             service.bind_worker,
             attempt.project_id,
@@ -311,7 +300,7 @@ async def cleanup_orphan_session(
             attempt.id,
             exc_info=True,
         )
-    store = getattr(runtime, "conversation_store", None) or deps.conversation_store
+    store = getattr(runtime, "conversation_store", None)
     delete = getattr(store, "delete_conversation", None) if store is not None else None
     if delete is None:
         return
@@ -328,36 +317,6 @@ async def cleanup_orphan_session(
         )
 
 
-async def steer_attempt_session(
-    runtime: AttemptRuntimeProtocol,
-    deps_or_app: object | None,
-    attempt: ExecutionAttempt,
-    message: str,
-) -> bool:
-    """Deliver a steering turn to an active attempt session."""
-    deps = spawn_deps_from_app(deps_or_app)
-    if deps.turn_delivery is None or not attempt.worker_session_id:
-        return False
-    project = await asyncio.to_thread(runtime.project, attempt.project_id)
-    if project is None:
-        return False
-    delivered = await deps.turn_delivery.deliver(
-        attempt.worker_session_id,
-        TurnDeliveryRequest(
-            workspace_id=current_workspace_id(),
-            project_id=attempt.project_id,
-            stable_id=uuid.uuid4().hex,
-            text=(
-                f"[Steer for ticket {attempt.ticket_id} attempt #{attempt.attempt_number}] "
-                f"{message}"
-            ),
-            user_id=project.user_id,
-            automatic="ticket_update",
-        ),
-    )
-    return bool(delivered)
-
-
 async def cancel_attempt_session(
     runtime: AttemptRuntimeProtocol | None,
     deps_or_app: object | None,
@@ -372,8 +331,7 @@ async def cancel_attempt_session(
     if not target_session_id:
         return False
     plane_interrupt = getattr(deps.turn_delivery, "interrupt", None)
-    handler = plane_interrupt if callable(plane_interrupt) else deps.session_interrupt
-    if handler is None:
+    if not callable(plane_interrupt):
         return False
     interrupt_req = SessionInterruptRequest(
         workspace_id=current_workspace_id(),
@@ -381,7 +339,7 @@ async def cancel_attempt_session(
         session_id=target_session_id,
     )
     try:
-        res = handler(interrupt_req)
+        res = plane_interrupt(interrupt_req)
         if inspect.isawaitable(res):
             await res
     except Exception:

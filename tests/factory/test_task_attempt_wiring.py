@@ -258,7 +258,6 @@ def test_register_tool_provider_end_to_end_with_custom_stages(
     assert names == {
         "attempt_start",
         "attempt_renew",
-        "attempt_progress",
         "attempt_complete",
         "attempt_spawn_helper",
         "attempt_ack",
@@ -317,28 +316,28 @@ def test_register_tool_provider_end_to_end_with_custom_stages(
     assert renewed["stage_name"] == "Build"
     assert renewed["status"] == "waiting"
 
-    # 3. Record progress checkpoint; stale token must be rejected.
+    # 3. Stale token must be rejected on attempt_renew; live worker renew without token succeeds.
     is_err, bad = asyncio.run(
         call_json(
             worker,
-            "attempt_progress",
+            "attempt_renew",
             {
                 "attempt_id": started["id"],
                 "attempt_token": "stale-token",
-                "label": "Should fail",
+                "waiting": False,
             },
         )
     )
     assert is_err and "stale or superseded" in bad
 
-    is_err, progressed = asyncio.run(
+    is_err, resumed = asyncio.run(
         call_json(
             worker,
-            "attempt_progress",
-            {"label": "CI green", "detail": "pytest 120/120"},
+            "attempt_renew",
+            {"waiting": False, "lease_seconds": 300},
         )
     )
-    assert not is_err and progressed["id"] == started["id"]
+    assert not is_err and resumed["id"] == started["id"] and resumed["status"] == "running"
 
     # 4. Primary worker spawns optional specialist helper (depth=1); depth=2 is rejected.
     is_err, spawned_helper = asyncio.run(
@@ -431,10 +430,11 @@ def test_turn_end_preserves_multiturn_primary_worker_and_handles_terminal_failur
     assert still_alive.status == "running"
     assert still_alive.result is None
 
-    # Subsequent progress call with the original token still succeeds.
-    service.record_progress(
-        project.id, primary.id, "Turn 2 work", attempt_token=primary.attempt_token
+    # Subsequent lease renewal with the original token still succeeds on Turn 2.
+    renewed = service.renew_lease(
+        project.id, primary.id, attempt_token=primary.attempt_token, lease_seconds=600
     )
+    assert renewed.status == "running"
 
     # One-shot depth=1 specialist ending a turn without attempt_complete IS finalized.
     handle_task_attempt_turn_end(runtime, SessionTurnEnd(helper, OWNER, "completed"))
@@ -664,9 +664,7 @@ def test_http_summary_endpoints_and_settings_flag(
     project = _create_project(runtime, project_store)
     stages = Stages.model_validate(project.config["factory"]["stages"])
     service = runtime.task_attempts()
-    service.start_attempt(
-        project.id, "t-http", "lead-1", stages, worker_session_id="w-http"
-    )
+    service.start_attempt(project.id, "t-http", "lead-1", stages, worker_session_id="w-http")
 
     app = FastAPI()
 
@@ -759,6 +757,7 @@ def test_audit_hook_persists_durable_ticket_events_and_tolerates_missing_tickets
     assert kinds == ["attempt_started", "attempt_completed"]
     completed_payload = audit_events[-1].payload
     assert completed_payload["attempt_id"] == attempt.id
+    assert completed_payload["access"] == "write"
     assert completed_payload["result"] == "Shipped fix"
     assert completed_payload["evidence"]["commit_sha"] == "a" * 40
     assert completed_payload["evidence"]["mr_url"] == "https://gitlab.example/mr/99"
@@ -784,9 +783,6 @@ def test_supersede_and_lease_expiry_interrupt_workers_and_guard_missing_tickets(
 
     events_order: list[tuple[str, str]] = []
 
-    async def spy_interrupt(req: Any) -> None:
-        events_order.append(("interrupt", req.session_id))
-
     async def spy_create(_req: Any, _uid: str, _body: Any) -> Any:
         events_order.append(("spawn", "worker-new"))
         return SimpleNamespace(id="worker-new")
@@ -795,13 +791,14 @@ def test_supersede_and_lease_expiry_interrupt_workers_and_guard_missing_tickets(
         async def deliver(self, _sid: str, _req: Any) -> bool:
             return True
 
+        async def interrupt(self, req: Any) -> None:
+            events_order.append(("interrupt", req.session_id))
+
     fake_app = SimpleNamespace(
         state=SimpleNamespace(
-            session_interrupt=spy_interrupt,
             session_create=spy_create,
             turn_delivery=_StubDelivery(),
             policy_store=None,
-            conversation_store=None,
         )
     )
     bind_task_attempt_app(runtime, fake_app)

@@ -628,6 +628,7 @@ function InlineTaskAttemptBody({
           <span className="font-medium text-foreground tabular-nums">{label}</span>
           <Badge variant={meta.badgeVariant}>{meta.label}</Badge>
           {stageName && <Badge variant="outline">{stageName}</Badge>}
+          {attempt.access === "read" && <Badge variant="outline">read-only</Badge>}
         </span>
         {timestamp}
       </div>

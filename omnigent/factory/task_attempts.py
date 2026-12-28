@@ -23,12 +23,10 @@ from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import select
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlPreference, current_workspace_id
+from omnigent.db.preference_rows import insert_preference_row_if_missing
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -52,9 +50,6 @@ BRIEF_MAX_CHARS = 2_000
 RESULT_MAX_CHARS = 4_000
 EVIDENCE_TEXT_MAX_CHARS = 1_000
 STAGE_INSTRUCTIONS_MAX_CHARS = 500
-PROGRESS_LABEL_MAX_CHARS = 120
-PROGRESS_DETAIL_MAX_CHARS = 500
-PROGRESS_MAX_ENTRIES = 12
 
 AttemptStatus = Literal[
     "queued", "running", "waiting", "wake_pending", "delivered", "completed", "failed", "cancelled"
@@ -80,11 +75,9 @@ _SUMMARY_EXCLUDE: set[str] = {
     "attempt_token",
     "final_status",
     "lease_expires_at",
-    "progress",
     "wake_id",
     "redelivery_count",
     "delivered_at",
-    "acked_at",
 }
 _AUDIT_FIELDS: set[str] = {
     "project_id",
@@ -92,6 +85,7 @@ _AUDIT_FIELDS: set[str] = {
     "attempt_number",
     "stage_id",
     "depth",
+    "access",
     "status",
     "worker_session_id",
     "result",
@@ -166,16 +160,6 @@ class AttemptEvidence(BaseModel):
         )
 
 
-class ProgressEntry(BaseModel):
-    """One bounded progress checkpoint emitted by a running attempt."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    label: str = Field(min_length=1, max_length=PROGRESS_LABEL_MAX_CHARS)
-    detail: str = Field(default="", max_length=PROGRESS_DETAIL_MAX_CHARS)
-    at: int = Field(default=0, ge=0)
-
-
 class ExecutionAttempt(BaseModel):
     """One logical execution attempt for a Factory ticket."""
 
@@ -199,11 +183,9 @@ class ExecutionAttempt(BaseModel):
     lease_expires_at: int | None = None
     result: str | None = Field(default=None, max_length=RESULT_MAX_CHARS)
     evidence: AttemptEvidence = Field(default_factory=AttemptEvidence)
-    progress: list[ProgressEntry] = Field(default_factory=list)
     wake_id: str = Field(min_length=1, max_length=64)
     redelivery_count: int = Field(default=0, ge=0)
     delivered_at: int | None = None
-    acked_at: int | None = None
     access: AttemptAccess = "write"
     created_at: int = Field(default=0, ge=0)
     updated_at: int = Field(default=0, ge=0)
@@ -248,10 +230,6 @@ class ExecutionAttempt(BaseModel):
         self.attempt_token = uuid.uuid4().hex
         self.transition("wake_pending", now)
 
-    def delivery_wake_id(self) -> str:
-        """Deterministic stable_id scoped to the current redelivery generation."""
-        return _make_wake_id(self.id, self.redelivery_count)
-
     def summary(self) -> dict[str, Any]:
         """Public read-only projection; never exposes ``attempt_token``."""
         return self.model_dump(mode="json", exclude=_SUMMARY_EXCLUDE)
@@ -269,6 +247,7 @@ class AttemptAuditEvent(BaseModel):
     attempt_number: int
     stage_id: str
     depth: int
+    access: AttemptAccess
     status: AttemptStatus
     worker_session_id: str | None
     result: str | None
@@ -403,9 +382,6 @@ class TaskAttemptBook:
             key=lambda a: a.updated_at,
         )
         for attempt in candidates:
-            if attempt.progress:
-                attempt.progress = []
-                return True
             if attempt.stage_instructions:
                 attempt.stage_instructions = ""
                 return True
@@ -417,27 +393,6 @@ class TaskAttemptBook:
 
 def _pref_key(project_id: str) -> str:
     return f"{TASK_ATTEMPTS_KEY_PREFIX}{project_id}"
-
-
-def _ensure_pref_row(session: Session, key: str) -> None:
-    values = {
-        "workspace_id": current_workspace_id(),
-        "user_id": "",
-        "key": key,
-        "value": TaskAttemptBook().serialized(),
-    }
-    dialect = session.get_bind().dialect.name
-    if dialect == "mysql":
-        stmt: Any = (
-            mysql_insert(SqlPreference)
-            .values(**values)
-            .on_duplicate_key_update(key=SqlPreference.__table__.c.key)
-        )
-    elif dialect == "sqlite":
-        stmt = sqlite_insert(SqlPreference).values(**values).on_conflict_do_nothing()
-    else:
-        stmt = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
-    session.execute(stmt)
 
 
 class SqlAlchemyTaskAttemptStore:
@@ -469,7 +424,9 @@ class SqlAlchemyTaskAttemptStore:
         key = _pref_key(project_id)
 
         def write(session: Session) -> _T:
-            _ensure_pref_row(session, key)
+            insert_preference_row_if_missing(
+                session, user_id="", key=key, value=TaskAttemptBook().serialized()
+            )
             row = session.get(
                 SqlPreference, (current_workspace_id(), "", key), with_for_update=True
             )
@@ -776,31 +733,6 @@ class TaskAttemptService:
 
         return self._update_one(project_id, attempt_id, mutate)
 
-    def record_progress(
-        self,
-        project_id: str,
-        attempt_id: str,
-        label: str,
-        detail: str = "",
-        *,
-        attempt_token: str,
-    ) -> ExecutionAttempt:
-        """Append a bounded progress checkpoint and refresh the attempt's lease."""
-        clean_label = label.strip()[:PROGRESS_LABEL_MAX_CHARS]
-        if not clean_label:
-            raise TaskAttemptError("progress label cannot be blank")
-        clean_detail = detail.strip()[:PROGRESS_DETAIL_MAX_CHARS]
-
-        def mutate(a: ExecutionAttempt, now: int) -> None:
-            a.assert_token(attempt_token, "record_progress", require_started=True)
-            a.progress = [
-                *a.progress,
-                ProgressEntry(label=clean_label, detail=clean_detail, at=now),
-            ][-PROGRESS_MAX_ENTRIES:]
-            a.lease_expires_at, a.updated_at = now + self._lease_seconds, now
-
-        return self._update_one(project_id, attempt_id, mutate)
-
     def complete(
         self,
         project_id: str,
@@ -870,7 +802,6 @@ class TaskAttemptService:
             if a.status != "delivered" or a.final_status is None:
                 raise TaskAttemptError(f"cannot ack attempt in status {a.status}")
             a.transition(a.final_status, now)
-            a.acked_at = now
 
         return self._update_one(project_id, attempt_id, mutate, allow_fit_fail=False)
 

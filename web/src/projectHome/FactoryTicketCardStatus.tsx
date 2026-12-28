@@ -106,7 +106,6 @@ export function CardStatusProvider({
   canEdit = false,
   refreshSettings = false,
   watchSettings = false,
-  attemptsEnabled,
   attemptsByTicket: providedAttemptsByTicket,
   children,
 }: {
@@ -119,8 +118,6 @@ export function CardStatusProvider({
   refreshSettings?: boolean;
   /** Owner only: keep the settings connection open so a pushed change re-reads settings. */
   watchSettings?: boolean;
-  /** Override feature-flag detection for task-attempt card summaries (tests). */
-  attemptsEnabled?: boolean;
   /** Pre-supplied task-attempt summaries by ticket id (tests / SSR). */
   attemptsByTicket?: Readonly<Record<string, TaskAttemptSummary>>;
   children: ReactNode;
@@ -130,10 +127,7 @@ export function CardStatusProvider({
   const [clock] = useState(() => createCardStatusClock(Date.now()));
   const featureAttemptsEnabled = useTaskAttemptsFeatureEnabled(projectId);
   const shouldFetchAttempts =
-    enabled &&
-    visible &&
-    providedAttemptsByTicket === undefined &&
-    (attemptsEnabled ?? featureAttemptsEnabled);
+    enabled && visible && providedAttemptsByTicket === undefined && featureAttemptsEnabled;
   const attemptsQuery = useQuery({
     queryKey: taskAttemptKeys.project(projectId),
     queryFn: ({ signal }) => listProjectTaskAttempts(projectId, signal),

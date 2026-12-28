@@ -41,8 +41,6 @@ from omnigent.factory.task_attempt_policy import (
 from omnigent.factory.task_attempts import (
     BRIEF_MAX_CHARS,
     EVIDENCE_TEXT_MAX_CHARS,
-    PROGRESS_DETAIL_MAX_CHARS,
-    PROGRESS_LABEL_MAX_CHARS,
     RESULT_MAX_CHARS,
     AttemptAccess,
     AttemptAuditEvent,
@@ -125,25 +123,19 @@ class _AttemptStart(_Args):
     supersede_existing: bool = False
 
 
-class _AttemptRenew(_Args):
+class _WorkerRef(_Args):
     attempt_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
     attempt_token: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
+
+
+class _AttemptRenew(_WorkerRef):
     lease_seconds: int | None = Field(default=None, ge=1, le=86_400)
     waiting: bool = False
     stage_id: str | None = Field(default=None, max_length=64)
 
 
-class _AttemptProgress(_Args):
-    label: str = Field(min_length=1, max_length=PROGRESS_LABEL_MAX_CHARS)
-    detail: str = Field(default="", max_length=PROGRESS_DETAIL_MAX_CHARS)
-    attempt_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
-    attempt_token: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
-
-
-class _AttemptComplete(_Args):
+class _AttemptComplete(_WorkerRef):
     result: str = Field(min_length=1, max_length=RESULT_MAX_CHARS)
-    attempt_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
-    attempt_token: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
     commit_sha: str | None = Field(default=None, max_length=128)
     mr_url: str | None = Field(default=None, max_length=500)
     test_summary: str | None = Field(default=None, max_length=EVIDENCE_TEXT_MAX_CHARS)
@@ -336,26 +328,6 @@ async def _attempt_renew(call: _AttemptCall, arguments: BaseModel) -> dict[str, 
     return await to_thread_joined(renew)
 
 
-async def _attempt_progress(call: _AttemptCall, arguments: BaseModel) -> dict[str, Any]:
-    assert isinstance(arguments, _AttemptProgress)
-    service: TaskAttemptService = call.factory.task_attempts()
-
-    def record() -> dict[str, Any]:
-        attempt_id, token = _resolve_worker_attempt(
-            service, call, arguments.attempt_id, arguments.attempt_token
-        )
-        updated = service.record_progress(
-            call.caller.project.id,
-            attempt_id,
-            arguments.label,
-            arguments.detail,
-            attempt_token=token,
-        )
-        return updated.summary()
-
-    return await to_thread_joined(record)
-
-
 async def _attempt_complete(call: _AttemptCall, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, _AttemptComplete)
     service: TaskAttemptService = call.factory.task_attempts()
@@ -466,13 +438,6 @@ ATTEMPT_TOOLS: tuple[_ToolSpec, ...] = (
         _attempt_renew,
     ),
     _ToolSpec(
-        "attempt_progress",
-        "Record a bounded progress checkpoint on the active attempt and refresh its lease."
-        + _SCOPE,
-        _AttemptProgress,
-        _attempt_progress,
-    ),
-    _ToolSpec(
         "attempt_complete",
         "Persist the final result and structured evidence (commit_sha, mr_url, test_summary) "
         "on an active attempt before waking its parent session." + _SCOPE,
@@ -580,7 +545,7 @@ class TaskAttemptToolProvider:
 
 
 def create_task_attempt_router(access: FactoryAccess) -> APIRouter:
-    """Read-only HTTP summary routes for Board cards and the ticket drawer (flag-gated)."""
+    """Read-only HTTP summary route for Board cards (flag-gated)."""
     router = APIRouter(include_in_schema=False)
 
     async def _reader(request: Request, project_id: str) -> FactoryCaller:

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { TicketEvent } from "@/lib/factoryApi";
 import {
   askingComments,
-  eventTag,
   groupTicketEvents,
   isSystemReminder,
   isTaskAttemptEvent,
@@ -259,6 +258,7 @@ describe("groupTicketEvents", () => {
         stage_id: "security",
         depth: 0,
         status: "completed",
+        access: "read",
         worker_session_id: "sess-1",
         result: "All 42 unit tests passed.",
         evidence: {
@@ -278,12 +278,12 @@ describe("groupTicketEvents", () => {
     expect(isTaskAttemptEvent(r1)).toBe(false);
     expect(isSystemReminder(started)).toBe(false);
     expect(isSystemReminder(completed)).toBe(false);
-    expect(eventTag(completed)).toBeNull();
     expect(parseTaskAttemptEvent(completed)).toMatchObject({
       attempt_id: "att-1",
       attempt_number: 1,
       stage_id: "security",
       status: "completed",
+      access: "read",
       result: "All 42 unit tests passed.",
       worker_session_id: "sess-1",
     });

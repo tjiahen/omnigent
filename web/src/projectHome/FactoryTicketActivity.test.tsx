@@ -250,6 +250,7 @@ describe("FactoryTicketActivity system reminder folding", () => {
         stage_id: "security",
         depth: 1,
         status: "failed",
+        access: "read",
         worker_session_id: "sess_helper_2222",
         result: "Security scan flagged outdated TLS cipher.",
         evidence: {},
@@ -266,6 +267,7 @@ describe("FactoryTicketActivity system reminder folding", () => {
     expect(screen.getByText("Helper · Attempt #1")).toBeVisible();
     expect(screen.getByText("Review ready")).toBeVisible();
     expect(screen.getByText("Failed")).toBeVisible();
+    expect(screen.getByText("read-only")).toBeVisible();
     expect(screen.getAllByText("Security Review")).toHaveLength(2);
     expect(screen.getByText("abc1234567")).toBeVisible();
     expect(screen.getByRole("link", { name: /MR \/ PR/ })).toHaveAttribute(

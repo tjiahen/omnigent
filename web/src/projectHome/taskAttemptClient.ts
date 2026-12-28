@@ -26,23 +26,13 @@ export interface TaskAttemptEvidence {
 
 export interface TaskAttemptSummary {
   id: string;
-  ticket_id: string;
   attempt_number: number;
-  stage_id: string;
-  parent_attempt_id: string | null;
-  depth: 0 | 1;
   status: TaskAttemptStatus;
   access: "read" | "write";
-  result: string | null;
-  evidence: TaskAttemptEvidence;
-  worker_session_id: string | null;
-  created_at: number;
-  updated_at: number;
 }
 
 export interface ProjectTaskAttemptsResponse {
   by_ticket: Record<string, TaskAttemptSummary>;
-  attempts: TaskAttemptSummary[];
 }
 
 type SettingsWithTaskAttempts = FactorySettings & { task_attempts_enabled?: boolean };
@@ -69,7 +59,7 @@ export async function listProjectTaskAttempts(
   );
   if (response.ok) return (await response.json()) as ProjectTaskAttemptsResponse;
   const error = await apiErrorFromResponse(response);
-  if (isLastingRefusal(error)) return { by_ticket: {}, attempts: [] };
+  if (isLastingRefusal(error)) return { by_ticket: {} };
   throw error;
 }
 

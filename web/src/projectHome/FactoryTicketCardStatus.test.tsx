@@ -1615,18 +1615,9 @@ it("suppresses attempt execution line when a person wait is already shown by ask
   };
   const runningAttempt = {
     id: "att-1",
-    ticket_id: "ticket-1",
     attempt_number: 2,
-    stage_id: "build",
-    parent_attempt_id: null,
-    depth: 0 as const,
     status: "running" as const,
     access: "write" as const,
-    result: null,
-    evidence: {},
-    worker_session_id: "sess-1",
-    created_at: nowSeconds(),
-    updated_at: nowSeconds(),
   };
 
   // Case 1: suppressed by waitChip="shown"
@@ -1669,18 +1660,9 @@ it("renders one quiet execution status line on TicketCard without exposing sessi
   const ticket = cardWith(null);
   const runningAttempt = {
     id: "att-2",
-    ticket_id: ticket.id,
     attempt_number: 2,
-    stage_id: "in_progress",
-    parent_attempt_id: null,
-    depth: 0 as const,
     status: "running" as const,
     access: "read" as const,
-    result: null,
-    evidence: {},
-    worker_session_id: "sess_never_show_on_card_9876",
-    created_at: nowSeconds(),
-    updated_at: nowSeconds(),
   };
   expect(formatAttemptCardStatus(runningAttempt)).toBe("working · attempt 2 · read-only");
   expect(formatAttemptCardStatus({ ...runningAttempt, status: "completed" })).toBeNull();
