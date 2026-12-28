@@ -399,6 +399,7 @@ def test_turn_end_final_text_and_comment_wakes_lead(
 ) -> None:
     from types import SimpleNamespace
 
+    from omnigent.factory.notification_outcomes import Decision
     from omnigent.factory.notifications import FactoryNotifications
 
     monkeypatch.setenv("OMNIGENT_FACTORY_TASK_SLIP", "1")
@@ -437,15 +438,17 @@ def test_turn_end_final_text_and_comment_wakes_lead(
     project = SimpleNamespace(id=PROJECT)
     ticket = SimpleNamespace(id=slip.task_id)
     event = SimpleNamespace(payload={"text": "also check auth path"}, position=7)
-    plan = worker._person_comment(project, ticket, event)  # type: ignore[arg-type]
+    plan = worker._person_comment(project, ticket, event, Decision())  # type: ignore[arg-type]
     tiers = list(plan.tiers)  # type: ignore[union-attr]
     assert tiers[0][0].session is lead
     assert "also check auth path" in tiers[0][0].text
     assert "not sent to any helper" in tiers[0][0].text
     # Same comment again + burst inside window coalesce to no new wake.
-    assert list(worker._person_comment(project, ticket, event).tiers) == []  # type: ignore[arg-type]
+    decision = Decision()
+    assert list(worker._person_comment(project, ticket, event, decision).tiers) == []  # type: ignore[arg-type]
+    assert decision.reason == "routine"  # coalesced, not a missed role delivery
     burst = SimpleNamespace(payload={"text": "and logging"}, position=8)
-    assert list(worker._person_comment(project, ticket, burst).tiers) == []  # type: ignore[arg-type]
+    assert list(worker._person_comment(project, ticket, burst, Decision()).tiers) == []  # type: ignore[arg-type]
 
 
 def test_task_tools_registered() -> None:
