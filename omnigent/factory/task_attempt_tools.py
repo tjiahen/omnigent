@@ -597,17 +597,6 @@ def create_task_attempt_router(access: FactoryAccess) -> APIRouter:
             factory.task_attempts().project_attempts_summary, caller.project.id
         )
 
-    @router.get("/projects/{project_id}/tickets/{ticket_id}/attempts")
-    async def get_ticket_attempts(
-        request: Request, ticket_id: str, caller: reader
-    ) -> dict[str, Any]:
-        if not task_attempts_enabled():
-            raise not_found()
-        factory = factory_for(request, caller.project.user_id)
-        return await asyncio.to_thread(
-            factory.task_attempts().ticket_summary, caller.project.id, ticket_id
-        )
-
     return router
 
 

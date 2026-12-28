@@ -664,7 +664,7 @@ def test_http_summary_endpoints_and_settings_flag(
     project = _create_project(runtime, project_store)
     stages = Stages.model_validate(project.config["factory"]["stages"])
     service = runtime.task_attempts()
-    attempt = service.start_attempt(
+    service.start_attempt(
         project.id, "t-http", "lead-1", stages, worker_session_id="w-http"
     )
 
@@ -698,9 +698,8 @@ def test_http_summary_endpoints_and_settings_flag(
 
     client = TestClient(app)
 
-    # Flag OFF: both HTTP endpoints return 404 and settings omits task_attempts_enabled.
+    # Flag OFF: HTTP endpoint returns 404 and settings omits task_attempts_enabled.
     assert client.get(f"/v1/projects/{project.id}/factory/attempts").status_code == 404
-    assert client.get(f"/v1/projects/{project.id}/tickets/t-http/attempts").status_code == 404
     settings_off = client.get(f"/v1/projects/{project.id}/factory")
     assert settings_off.status_code == 200
     assert "task_attempts_enabled" not in settings_off.json()
@@ -721,14 +720,6 @@ def test_http_summary_endpoints_and_settings_flag(
     assert summary["status"] == "running"
     assert summary["worker_session_id"] == "w-http"
     assert "attempt_token" not in summary
-
-    ticket_resp = client.get(f"/v1/projects/{project.id}/tickets/t-http/attempts")
-    assert ticket_resp.status_code == 200
-    ticket_data = ticket_resp.json()
-    assert ticket_data["ticket_id"] == "t-http"
-    assert len(ticket_data["attempts"]) == 1
-    assert ticket_data["attempts"][0]["id"] == attempt.id
-    assert "attempt_token" not in ticket_data["attempts"][0]
 
 
 def test_audit_hook_persists_durable_ticket_events_and_tolerates_missing_tickets(
