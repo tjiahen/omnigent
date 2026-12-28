@@ -3,6 +3,58 @@
 
 import type { TicketEvent, TicketLabel } from "@/lib/factoryApi";
 import { ASSIGNEE_LABEL, NEEDS_HUMAN_LABEL, labelText } from "./factoryTicketLabels";
+import type { TaskAttemptEvidence } from "./taskAttemptClient";
+
+export interface TaskAttemptEventPayload {
+  kind: string;
+  attempt_id: string;
+  attempt_number: number;
+  stage_id: string;
+  depth: number;
+  status: string;
+  worker_session_id: string | null;
+  result: string | null;
+  evidence: TaskAttemptEvidence;
+  at: number | null;
+}
+
+/**
+ * A durable task-attempt lifecycle event persisted to ticket activity.
+ * Identified strictly by explicit payload fields, never by English text.
+ */
+export function isTaskAttemptEvent(event: TicketEvent): boolean {
+  return (
+    event.kind === "execution" &&
+    typeof event.payload.attempt_id === "string" &&
+    typeof event.payload.status === "string"
+  );
+}
+
+/** Extracts typed attempt fields from a durable task-attempt activity event, or null if unrelated. */
+export function parseTaskAttemptEvent(event: TicketEvent): TaskAttemptEventPayload | null {
+  if (!isTaskAttemptEvent(event)) return null;
+  const { payload } = event;
+  const rawEvidence = payload.evidence;
+  const evidence: TaskAttemptEvidence =
+    typeof rawEvidence === "object" && rawEvidence !== null && !Array.isArray(rawEvidence)
+      ? (rawEvidence as TaskAttemptEvidence)
+      : {};
+  return {
+    kind: typeof payload.kind === "string" ? payload.kind : "",
+    attempt_id: payload.attempt_id as string,
+    attempt_number: typeof payload.attempt_number === "number" ? payload.attempt_number : 1,
+    stage_id: typeof payload.stage_id === "string" ? payload.stage_id : "",
+    depth: typeof payload.depth === "number" ? payload.depth : 0,
+    status: payload.status as string,
+    worker_session_id:
+      typeof payload.worker_session_id === "string" && payload.worker_session_id.trim()
+        ? payload.worker_session_id
+        : null,
+    result: typeof payload.result === "string" && payload.result.trim() ? payload.result : null,
+    evidence,
+    at: typeof payload.at === "number" ? payload.at : null,
+  };
+}
 
 /**
  * A note an agent session wrote for other agents; the timeline folds each run of them. A
@@ -31,6 +83,7 @@ export function isSystemReminder(event: TicketEvent): boolean {
   return (
     event.system === true &&
     (event.kind === "execution" || event.kind === "comment") &&
+    !isTaskAttemptEvent(event) &&
     !event.payload.changes &&
     !event.payload.cleared_needs_human
   );
@@ -249,6 +302,7 @@ export function eventBody(event: TicketEvent): string | null {
 
 /** "Final update" for an agent's closing summary, "Work update" for its progress reports. */
 export function eventTag(event: TicketEvent): string | null {
+  if (isTaskAttemptEvent(event)) return null;
   if (event.payload.final === true) return "Final update";
   if (event.kind === "execution") return "Work update";
   return null;

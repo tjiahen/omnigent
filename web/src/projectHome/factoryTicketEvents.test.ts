@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { TicketEvent } from "@/lib/factoryApi";
 import {
   askingComments,
+  eventTag,
   groupTicketEvents,
   isSystemReminder,
+  isTaskAttemptEvent,
+  parseTaskAttemptEvent,
   ticketEventFoldKeys,
 } from "./factoryTicketEvents";
 
@@ -226,6 +229,70 @@ describe("groupTicketEvents", () => {
     const r2 = reminder(3, "Stall 2");
     const e2 = edit(4);
     expect(groupTicketEvents([r1, e1, r2, e2])).toEqual([reminders(r1, r2), edits(e1, e2)]);
+  });
+
+  it("identifies durable task-attempt execution events and never folds them into system reminders", () => {
+    const started = event(
+      1,
+      "execution",
+      {
+        kind: "started",
+        attempt_id: "att-1",
+        attempt_number: 1,
+        stage_id: "build",
+        depth: 0,
+        status: "running",
+        worker_session_id: "sess-1",
+        result: null,
+        evidence: {},
+        at: 1_700_000_001,
+      },
+      { system: true },
+    );
+    const completed = event(
+      2,
+      "execution",
+      {
+        kind: "completed",
+        attempt_id: "att-1",
+        attempt_number: 1,
+        stage_id: "security",
+        depth: 0,
+        status: "completed",
+        worker_session_id: "sess-1",
+        result: "All 42 unit tests passed.",
+        evidence: {
+          commit_sha: "abc1234567890",
+          mr_url: "https://gitlab.example.com/team/repo/-/merge_requests/12",
+          test_summary: "42 passed",
+        },
+        at: 1_700_000_050,
+      },
+      { system: true },
+    );
+    const r1 = reminder(3, "Stall 1");
+    const r2 = reminder(4, "Stall 2");
+
+    expect(isTaskAttemptEvent(started)).toBe(true);
+    expect(isTaskAttemptEvent(completed)).toBe(true);
+    expect(isTaskAttemptEvent(r1)).toBe(false);
+    expect(isSystemReminder(started)).toBe(false);
+    expect(isSystemReminder(completed)).toBe(false);
+    expect(eventTag(completed)).toBeNull();
+    expect(parseTaskAttemptEvent(completed)).toMatchObject({
+      attempt_id: "att-1",
+      attempt_number: 1,
+      stage_id: "security",
+      status: "completed",
+      result: "All 42 unit tests passed.",
+      worker_session_id: "sess-1",
+    });
+
+    expect(groupTicketEvents([started, completed, r1, r2])).toEqual([
+      single(started),
+      single(completed),
+      reminders(r1, r2),
+    ]);
   });
 });
 

@@ -20,6 +20,7 @@ import {
   TicketCardStatusLine,
   TicketCardAgents,
 } from "./FactoryTicketCardStatus";
+import { formatAttemptCardStatus } from "./taskAttemptClient";
 import { TicketCard, TicketCards } from "./FactoryTicketCards";
 import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
 import { useSettingsHotkey } from "@/hooks/useSettingsHotkey";
@@ -1662,4 +1663,47 @@ it("suppresses attempt execution line when a person wait is already shown by ask
   } finally {
     spy.mockRestore();
   }
+});
+
+it("renders one quiet execution status line on TicketCard without exposing session IDs", () => {
+  const ticket = cardWith(null);
+  const runningAttempt = {
+    id: "att-2",
+    ticket_id: ticket.id,
+    attempt_number: 2,
+    stage_id: "in_progress",
+    parent_attempt_id: null,
+    depth: 0 as const,
+    status: "running" as const,
+    access: "read" as const,
+    result: null,
+    evidence: {},
+    worker_session_id: "sess_never_show_on_card_9876",
+    created_at: nowSeconds(),
+    updated_at: nowSeconds(),
+  };
+  expect(formatAttemptCardStatus(runningAttempt)).toBe("working · attempt 2 · read-only");
+  expect(formatAttemptCardStatus({ ...runningAttempt, status: "completed" })).toBeNull();
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <CardStatusProvider
+          projectId="project"
+          enabled
+          visible
+          attemptsByTicket={{ [ticket.id]: runningAttempt }}
+        >
+          <TicketCard ticket={ticket} unread={false} cancelled={false} selected={false} />
+        </CardStatusProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  expect(screen.getAllByTestId("factory-card-status")).toHaveLength(1);
+  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(
+    "working · attempt 2 · read-only",
+  );
+  expect(document.body.textContent).not.toContain("sess_never_show_on_card_9876");
 });

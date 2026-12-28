@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { BotIcon } from "lucide-react";
+import { BotIcon, ExternalLinkIcon, GitCommitHorizontalIcon } from "lucide-react";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,7 @@ import { useNow } from "@/hooks/useNow";
 import {
   factoryKeys,
   markTicketSeen,
+  type FactoryStage,
   type TicketReadPages,
   type TicketSeenAcknowledgements,
   type ProjectIdentity,
@@ -25,7 +26,9 @@ import {
   type TicketLabel,
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
-import { useSearchParams } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
+import { getSessionSharePath } from "@/lib/shareLink";
+import { cn } from "@/lib/utils";
 import { relativeTime } from "@/lib/relativeTime";
 import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -44,9 +47,16 @@ import {
   eventTag,
   groupTicketEvents,
   labelsBeforeChanges,
+  parseTaskAttemptEvent,
   ticketEventFoldKeys,
+  type TaskAttemptEventPayload,
   type TicketEventGroup,
 } from "./factoryTicketEvents";
+import {
+  TASK_ATTEMPT_STATUS_META,
+  type TaskAttemptEvidence,
+  type TaskAttemptStatus,
+} from "./taskAttemptClient";
 import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
@@ -140,6 +150,7 @@ export function FactoryTicketActivity({
   projectId,
   ticketId,
   openedAt,
+  stages,
   lastPosition,
   firstUnreadPosition,
   viewerId = null,
@@ -149,6 +160,8 @@ export function FactoryTicketActivity({
   projectId: string;
   ticketId: string;
   openedAt?: number;
+  /** Project stages, used to display custom stage names on inline task-attempt rows. */
+  stages?: readonly FactoryStage[];
   lastPosition?: number;
   firstUnreadPosition: number | null;
   viewerId?: string | null;
@@ -412,6 +425,7 @@ export function FactoryTicketActivity({
               projectId={projectId}
               key={rowKey}
               event={entry}
+              stages={stages}
               labelsBefore={labelsBefore.get(entry.id)}
               ask={askFor.get(entry.id)}
               roles={roles}
@@ -542,9 +556,116 @@ function ActivityTimestamp({ updatedAt, since }: { updatedAt: number; since?: nu
   );
 }
 
+function safeHttpUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function AttemptEvidenceRow({ evidence }: { evidence: TaskAttemptEvidence }) {
+  const commitSha =
+    typeof evidence.commit_sha === "string" && evidence.commit_sha.trim()
+      ? evidence.commit_sha.trim()
+      : null;
+  const mrUrl = safeHttpUrl(evidence.mr_url);
+  const testSummary =
+    typeof evidence.test_summary === "string" && evidence.test_summary.trim()
+      ? evidence.test_summary.trim()
+      : null;
+  if (!commitSha && !mrUrl && !testSummary) return null;
+  return (
+    <div
+      data-testid="factory-ticket-attempt-evidence"
+      className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+    >
+      {commitSha && (
+        <span className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 font-mono text-foreground">
+          <GitCommitHorizontalIcon aria-hidden className="size-3.5 text-muted-foreground" />
+          <span title={commitSha}>{commitSha.slice(0, 10)}</span>
+        </span>
+      )}
+      {mrUrl && (
+        <a
+          href={mrUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-foreground hover:underline"
+        >
+          MR / PR
+          <ExternalLinkIcon aria-hidden className="size-3 text-muted-foreground" />
+        </a>
+      )}
+      {testSummary && <span className="min-w-0 break-words">{testSummary}</span>}
+    </div>
+  );
+}
+
+function InlineTaskAttemptBody({
+  attempt,
+  stageName,
+  timestamp,
+}: {
+  attempt: TaskAttemptEventPayload;
+  stageName: string | null;
+  timestamp: ReactNode;
+}) {
+  const meta =
+    attempt.status in TASK_ATTEMPT_STATUS_META
+      ? TASK_ATTEMPT_STATUS_META[attempt.status as TaskAttemptStatus]
+      : { label: attempt.status, badgeVariant: "outline" as const };
+  const label =
+    attempt.depth === 1
+      ? `Helper · Attempt #${attempt.attempt_number}`
+      : `Attempt #${attempt.attempt_number}`;
+  return (
+    <div data-testid="factory-ticket-attempt-event" className="flex min-w-0 flex-1 flex-col gap-1.5">
+      <div className="flex items-start justify-between gap-3 text-muted-foreground">
+        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="font-medium text-foreground tabular-nums">{label}</span>
+          <Badge variant={meta.badgeVariant}>{meta.label}</Badge>
+          {stageName && <Badge variant="outline">{stageName}</Badge>}
+        </span>
+        {timestamp}
+      </div>
+      {attempt.result && (
+        <p
+          data-testid="factory-ticket-attempt-result"
+          className={cn(
+            "text-sm whitespace-pre-wrap break-words",
+            attempt.status === "failed" ? "text-destructive" : "text-foreground",
+          )}
+        >
+          {attempt.result}
+        </p>
+      )}
+      <AttemptEvidenceRow evidence={attempt.evidence} />
+      {attempt.worker_session_id && (
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer select-none hover:text-foreground">
+            Debug session
+          </summary>
+          <div className="mt-1 pl-3">
+            <Link
+              to={getSessionSharePath(attempt.worker_session_id)}
+              className="font-mono text-xs text-foreground underline underline-offset-2"
+            >
+              {attempt.worker_session_id}
+            </Link>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function ActivityEntry({
   projectId,
   event,
+  stages,
   labelsBefore,
   ask,
   roles,
@@ -560,6 +681,7 @@ function ActivityEntry({
 }: {
   projectId: string;
   event: TicketEvent;
+  stages?: readonly FactoryStage[];
   labelsBefore: readonly TicketLabel[] | undefined;
   /** The ask a question comment raised, which words its entry. */
   ask?: TicketEvent;
@@ -574,12 +696,16 @@ function ActivityEntry({
   since?: number;
   children?: ReactNode;
 }) {
-  const body = eventBody(event);
+  const attempt = parseTaskAttemptEvent(event);
+  const body = attempt ? null : eventBody(event);
   const tag = eventTag(event);
   const actor = useEntryActor(event, roles, viewerId);
   const onBehalfOf =
     event.session_id && event.user_id ? personLabel(event.user_id, viewerId) : null;
   const personMentions = useMemo(() => payloadPersonMentions(event.payload), [event.payload]);
+  const stageName = attempt?.stage_id
+    ? (stages?.find((stage) => stage.id === attempt.stage_id)?.name ?? attempt.stage_id)
+    : null;
   return (
     <li
       data-testid="factory-ticket-event"
@@ -599,46 +725,54 @@ function ActivityEntry({
           </span>
         )}
       </span>
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex items-start justify-between gap-3 text-muted-foreground">
-          <span className="min-w-0 wrap-anywhere">
-            <span
-              className="text-foreground"
-              title={onBehalfOf ? `${actor.name}, on behalf of ${onBehalfOf}` : actor.title}
-            >
-              {actor.name}
-              {onBehalfOf && <span className="sr-only">, on behalf of {onBehalfOf}</span>}
-            </span>{" "}
-            {summary ?? (ask ? eventSummary(ask) : eventSummary(event, labelsBefore))}
-            {tag && (
-              <>
-                {" "}
-                <Badge variant="secondary" className="align-middle">
-                  {tag}
-                </Badge>
-              </>
+      {attempt ? (
+        <InlineTaskAttemptBody
+          attempt={attempt}
+          stageName={stageName}
+          timestamp={<ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />}
+        />
+      ) : (
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex items-start justify-between gap-3 text-muted-foreground">
+            <span className="min-w-0 wrap-anywhere">
+              <span
+                className="text-foreground"
+                title={onBehalfOf ? `${actor.name}, on behalf of ${onBehalfOf}` : actor.title}
+              >
+                {actor.name}
+                {onBehalfOf && <span className="sr-only">, on behalf of {onBehalfOf}</span>}
+              </span>{" "}
+              {summary ?? (ask ? eventSummary(ask) : eventSummary(event, labelsBefore))}
+              {tag && (
+                <>
+                  {" "}
+                  <Badge variant="secondary" className="align-middle">
+                    {tag}
+                  </Badge>
+                </>
+              )}
+            </span>
+            <ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />
+          </div>
+          <ActivityMediaOpensViewer.Provider value={true}>
+            {children}
+            {event.kind === "output" && (
+              <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
             )}
-          </span>
-          <ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />
+            {body !== null && (
+              <FoldedTicketMarkdown
+                sessionId={fileSessionId}
+                projectId={projectId}
+                linkedPullRequests={linkedPullRequests}
+                personMentions={personMentions}
+                roleMentions={body.includes("@") ? roleMentions : undefined}
+              >
+                {body}
+              </FoldedTicketMarkdown>
+            )}
+          </ActivityMediaOpensViewer.Provider>
         </div>
-        <ActivityMediaOpensViewer.Provider value={true}>
-          {children}
-          {event.kind === "output" && (
-            <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
-          )}
-          {body !== null && (
-            <FoldedTicketMarkdown
-              sessionId={fileSessionId}
-              projectId={projectId}
-              linkedPullRequests={linkedPullRequests}
-              personMentions={personMentions}
-              roleMentions={body.includes("@") ? roleMentions : undefined}
-            >
-              {body}
-            </FoldedTicketMarkdown>
-          )}
-        </ActivityMediaOpensViewer.Provider>
-      </div>
+      )}
     </li>
   );
 }

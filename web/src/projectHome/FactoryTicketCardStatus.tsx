@@ -48,7 +48,7 @@ import {
   taskAttemptKeys,
   useTaskAttemptsFeatureEnabled,
   type TaskAttemptSummary,
-} from "./FactoryTicketRuns";
+} from "./taskAttemptClient";
 import { useOwnerSettingsPush } from "./useTicketActivityPush";
 
 const REFRESH_MS = 30_000;

@@ -86,7 +86,7 @@ import {
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
-import { askCommentText } from "./factoryTicketEvents";
+import { askCommentText, isTaskAttemptEvent } from "./factoryTicketEvents";
 import {
   factoryTicketActivityOptions,
   getTrustedTicketActivityEvents,
@@ -95,7 +95,7 @@ import {
 import type { ActivityData } from "./ticketActivityPages";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
-import { FactoryTicketRuns, useTicketTaskAttempts } from "./FactoryTicketRuns";
+import { useTaskAttemptsFeatureEnabled } from "./taskAttemptClient";
 import {
   TicketAssigneePicker,
   TicketLabelChips,
@@ -236,8 +236,8 @@ function FactoryTicketPanelBody({
   const identities = useFactoryIdentities(projectId);
   const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
-  const taskAttempts = useTicketTaskAttempts(projectId, ticketId, !activityPaused);
-  const hasTaskAttempts = taskAttempts.attempts.length > 0;
+  const taskAttemptsEnabled = useTaskAttemptsFeatureEnabled(projectId);
+  const tuckRolesInDebug = taskAttemptsEnabled || loadedEvents.some(isTaskAttemptEvent);
   const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
     null,
   );
@@ -593,7 +593,7 @@ function FactoryTicketPanelBody({
         </dl>
       </section>
       <div className="w-full empty:hidden">
-        {hasTaskAttempts ? (
+        {tuckRolesInDebug ? (
           <details
             data-testid="factory-ticket-roles-debug"
             className="text-xs text-muted-foreground"
@@ -809,22 +809,16 @@ function FactoryTicketPanelBody({
             }}
           />
           <FactoryTicketWaitCard projectId={projectId} labels={ticket.labels} />
-          <FactoryTicketRuns
-            attempts={taskAttempts.attempts}
-            stages={stages}
-            finalResult={
-              isEndStage(stages, stage) && stageSettingsFingerprint !== undefined ? (
-                <FactoryTicketFinalResult
-                  projectId={projectId}
-                  ticket={ticket}
-                  fingerprint={stageSettingsFingerprint}
-                  active={!activityPaused}
-                  updating={ticketQuery.isFetching}
-                  fallbackSessionId={leadSessionId}
-                />
-              ) : null
-            }
-          />
+          {isEndStage(stages, stage) && (
+            <FactoryTicketFinalResult
+              projectId={projectId}
+              ticket={ticket}
+              fingerprint={stageSettingsFingerprint ?? null}
+              active={!activityPaused}
+              updating={ticketQuery.isFetching}
+              fallbackSessionId={leadSessionId}
+            />
+          )}
           {changeStage.isError && !isSupersededWrite(changeStage.error) && (
             <WriteError error={changeStage.error} />
           )}
@@ -833,6 +827,7 @@ function FactoryTicketPanelBody({
             projectId={projectId}
             ticketId={ticketId}
             openedAt={opening.at}
+            stages={stages}
             lastPosition={ticket.last_position}
             paused={activityPaused}
             viewerId={viewerId}
@@ -1176,6 +1171,7 @@ function TicketActivity({
   projectId,
   ticketId,
   openedAt,
+  stages,
   lastPosition,
   paused,
   viewerId,
@@ -1185,6 +1181,7 @@ function TicketActivity({
   projectId: string;
   ticketId: string;
   openedAt: number;
+  stages?: readonly FactoryStage[];
   lastPosition: number;
   paused: boolean;
   viewerId: string | null;
@@ -1197,6 +1194,7 @@ function TicketActivity({
       projectId={projectId}
       ticketId={ticketId}
       openedAt={openedAt}
+      stages={stages}
       lastPosition={lastPosition}
       firstUnreadPosition={firstUnreadPosition}
       viewerId={viewerId}
