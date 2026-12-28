@@ -109,7 +109,18 @@ class AttemptRuntimeProtocol(Protocol):
     def project(self, project_id: str) -> _ProjectRef | None: ...
 
 
-SessionCreateFn = Callable[[Request, str, ProjectSessionCreateRequest], Awaitable[_SessionRef]]
+class SessionCreateProtocol(Protocol):
+    def __call__(
+        self,
+        request: Request,
+        user_id: str,
+        body: ProjectSessionCreateRequest,
+        *,
+        level_cap: int | None = None,
+    ) -> Awaitable[_SessionRef]: ...
+
+
+SessionCreateFn = SessionCreateProtocol
 
 
 @dataclass(frozen=True)
@@ -218,6 +229,8 @@ async def spawn_attempt_session(
     attempt: ExecutionAttempt,
     *,
     prompt_text: str | None = None,
+    actor_user_id: str | None = None,
+    level_cap: int | None = None,
 ) -> ExecutionAttempt:
     """Create, policy-lock, bind, and start an attempt session (fail closed, orphan-safe)."""
     deps = spawn_deps_from_app(deps_or_app)
@@ -232,7 +245,12 @@ async def spawn_attempt_session(
 
     parent = await asyncio.to_thread(runtime.session_conversation, attempt.parent_session_id)
     project = await asyncio.to_thread(runtime.project, attempt.project_id)
-    if parent is None or project is None or not parent.agent_id or project.user_id is None:
+    resolved_user_id = (
+        actor_user_id
+        if actor_user_id is not None
+        else (project.user_id if project is not None else None)
+    )
+    if parent is None or project is None or not parent.agent_id or resolved_user_id is None:
         raise RuntimeError(f"parent session or project unavailable for attempt {attempt.id}")
 
     text = prompt_text if prompt_text is not None else build_attempt_prompt(attempt)
@@ -247,7 +265,11 @@ async def spawn_attempt_session(
         }
     )
     request = Request({"type": "http", "app": deps.app, "headers": [], "query_string": b""})
-    session = await deps.session_create(request, project.user_id, body)
+    session = (
+        await deps.session_create(request, resolved_user_id, body, level_cap=level_cap)
+        if level_cap is not None
+        else await deps.session_create(request, resolved_user_id, body)
+    )
     session_id = str(session.id)
 
     try:
@@ -271,7 +293,7 @@ async def spawn_attempt_session(
                 project_id=attempt.project_id,
                 stable_id=uuid.uuid4().hex,
                 text=text,
-                user_id=project.user_id,
+                user_id=resolved_user_id,
                 automatic="ticket_update",
             ),
         )

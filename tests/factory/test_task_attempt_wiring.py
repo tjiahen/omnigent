@@ -680,8 +680,12 @@ def test_http_summary_endpoints_and_settings_flag(
     app.state.factory_push = None
     app.state.settings_dispatch = SimpleNamespace(publish=lambda *_a, **_k: None)
 
+    auth_calls = 0
+
     class _LocalAuth:
         def get_user_id(self, _request: Any) -> str:
+            nonlocal auth_calls
+            auth_calls += 1
             return OWNER
 
     access = FactoryAccess(
@@ -696,8 +700,9 @@ def test_http_summary_endpoints_and_settings_flag(
 
     client = TestClient(app)
 
-    # Flag OFF: HTTP endpoint returns 404 and settings omits task_attempts_enabled.
+    # Flag OFF: HTTP endpoint returns 404 before auth/require_project runs (zero DB queries).
     assert client.get(f"/v1/projects/{project.id}/factory/attempts").status_code == 404
+    assert auth_calls == 0
     settings_off = client.get(f"/v1/projects/{project.id}/factory")
     assert settings_off.status_code == 200
     assert "task_attempts_enabled" not in settings_off.json()
@@ -899,3 +904,176 @@ def test_supersede_and_lease_expiry_interrupt_workers_and_guard_missing_tickets(
     assert len(delivered) == 2
     assert delivered[1] != delivered[0]
     assert delivered[1] == service.get_attempt(project.id, second_data["id"]).wake_id
+
+
+def test_security_hardening_token_binding_parent_project_level_cap_and_fault_isolation(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    from omnigent.factory.background import BackgroundScopeUnavailableError
+    from omnigent.server.auth import LEVEL_EDIT
+
+    monkeypatch.setenv(TASK_ATTEMPTS_ENV_VAR, "1")
+    conversations: dict[str, Conversation] = {}
+    runtime, project_store = _make_runtime(db_uri, conversations=conversations)
+    proj_good = _create_project(runtime, project_store, name="Good")
+    proj_bad = _create_project(runtime, project_store, name="Bad")
+
+    lead_good = _make_conversation(proj_good.id, session_id="lead-good")
+    worker_good = _make_conversation(proj_good.id, session_id="worker-good")
+    intruder = _make_conversation(proj_good.id, session_id="intruder-session")
+    foreign_parent = _make_conversation(proj_bad.id, session_id="foreign-parent")
+    for conv in (lead_good, worker_good, intruder, foreign_parent):
+        conversations[conv.id] = conv
+
+    runtime.register_tool_provider(TaskAttemptToolProvider(runtime))
+    stages = Stages.model_validate(proj_good.config["factory"]["stages"])
+    service = runtime.task_attempts()
+
+    ticket = runtime.tickets.create_ticket(
+        proj_good.id,
+        title="Security checks",
+        description="Verify token binding and level_cap",
+        actor=EventActor(user_id=OWNER),
+        stage_id="intake",
+    )
+
+    # 1. Wrong-worker session with leaked (attempt_id, attempt_token) is rejected (FORBIDDEN).
+    bound = service.start_attempt(
+        proj_good.id, ticket.id, lead_good.id, stages, worker_session_id=worker_good.id
+    )
+    forged_renew = asyncio.run(
+        runtime.call_tool(
+            intruder,
+            "attempt_renew",
+            {"attempt_id": bound.id, "attempt_token": bound.attempt_token},
+            actor={"run_as": OWNER},
+        )
+    )
+    assert forged_renew["isError"] is True
+    assert "bound worker session" in forged_renew["result"]["output"]
+
+    forged_complete = asyncio.run(
+        runtime.call_tool(
+            intruder,
+            "attempt_complete",
+            {
+                "attempt_id": bound.id,
+                "attempt_token": bound.attempt_token,
+                "result": "forged",
+            },
+            actor={"run_as": OWNER},
+        )
+    )
+    assert forged_complete["isError"] is True
+    assert "bound worker session" in forged_complete["result"]["output"]
+    assert service.get_attempt(proj_good.id, bound.id).status == "running"
+
+    # 2. level_cap and principal_id are forwarded on server-side spawn (no escalation).
+    captured_spawn: list[dict[str, Any]] = []
+
+    async def fake_spawn(
+        _rt: Any,
+        _app: Any,
+        _svc: Any,
+        att: Any,
+        *,
+        actor_user_id: str | None = None,
+        level_cap: int | None = None,
+        **_kwargs: Any,
+    ) -> Any:
+        captured_spawn.append({"actor_user_id": actor_user_id, "level_cap": level_cap})
+        return att
+
+    class _StubDelivery:
+        async def deliver(self, _sid: str, _req: Any) -> bool:
+            return True
+
+    fake_app = SimpleNamespace(
+        state=SimpleNamespace(
+            session_create=lambda *_a, **_k: None,
+            turn_delivery=_StubDelivery(),
+            policy_store=None,
+        )
+    )
+    bind_task_attempt_app(runtime, fake_app)
+    monkeypatch.setattr("omnigent.factory.task_attempt_tools.spawn_attempt_session", fake_spawn)
+
+    capped = asyncio.run(
+        runtime.call_tool(
+            lead_good,
+            "attempt_start",
+            {"ticket_id": ticket.id, "brief": "capped spawn", "supersede_existing": True},
+            actor={"run_as": OWNER, "level_cap": str(LEVEL_EDIT)},
+        )
+    )
+    assert not capped["isError"], capped["result"]["output"]
+    assert captured_spawn == [{"actor_user_id": OWNER, "level_cap": LEVEL_EDIT}]
+
+    # 3. parent.project_id mismatch guard prevents cross-project wake delivery.
+    mismatched = service.start_attempt(
+        proj_good.id,
+        ticket.id,
+        foreign_parent.id,
+        stages,
+        worker_session_id="w-mismatch",
+        supersede_existing=True,
+    )
+    service.complete(
+        proj_good.id, mismatched.id, "finished", attempt_token=mismatched.attempt_token
+    )
+
+    # 4. Per-project fault isolation: a failing owner_scope on proj_bad does not starve proj_good.
+    ok_att = service.start_attempt(
+        proj_good.id, "t-ok", lead_good.id, stages, worker_session_id="w-ok"
+    )
+    service.complete(proj_good.id, ok_att.id, "ok result", attempt_token=ok_att.attempt_token)
+    bad_att = service.start_attempt(
+        proj_bad.id, "t-bad", foreign_parent.id, stages, worker_session_id="w-bad"
+    )
+    service.complete(proj_bad.id, bad_att.id, "bad result", attempt_token=bad_att.attempt_token)
+
+    delivered_to: list[str] = []
+
+    async def fake_deliver(
+        session: Conversation, _text: str, *, actor: Any, stable_id: str, automatic: str
+    ) -> bool:
+        delivered_to.append(session.id)
+        return True
+
+    def failing_owner_scope(user_id: str | None) -> Any:
+        # Fail only on the first project if it's proj_bad; inject failure via monkeypatch below.
+        return nullcontext()
+
+    orig_bg_scope = runtime.project
+    calls_for_bad = 0
+
+    def flaky_project(project_id: str, *, refresh_gate: bool = True) -> Project | None:
+        nonlocal calls_for_bad
+        if project_id == proj_bad.id:
+            calls_for_bad += 1
+            raise BackgroundScopeUnavailableError("principal unavailable")
+        return orig_bg_scope(project_id, refresh_gate=refresh_gate)
+
+    monkeypatch.setattr(runtime, "project", flaky_project)
+
+    delivered_count = asyncio.run(
+        run_task_attempt_dispatch_pass(runtime, fake_deliver, owner_scope=failing_owner_scope)
+    )
+    assert calls_for_bad >= 1
+    assert delivered_count == 1
+    assert delivered_to == [lead_good.id]
+    # Mismatched foreign_parent was NOT woken.
+    assert service.get_attempt(proj_good.id, mismatched.id).status == "wake_pending"
+
+    # 5. Unhandled dispatch exception inside notifications.run_pass does not starve ticket outbox.
+    async def boom_dispatch(*_a: Any, **_k: Any) -> int:
+        raise RuntimeError("unexpected dispatch failure")
+
+    monkeypatch.setattr(
+        "omnigent.factory.task_attempt_tools.run_task_attempt_dispatch_pass", boom_dispatch
+    )
+    notif = FactoryNotifications(runtime, fake_deliver)
+    # run_pass must catch and continue instead of raising RuntimeError.
+    asyncio.run(notif.run_pass())

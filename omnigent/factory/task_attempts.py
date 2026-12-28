@@ -13,6 +13,7 @@ Gated by ``OMNIGENT_FACTORY_TASK_SLIP=1`` (off by default).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import select
@@ -128,6 +130,26 @@ def _bound_text(value: str | None, limit: int) -> str | None:
     return cleaned[:limit] if cleaned else None
 
 
+def _validate_mr_url(value: str | None) -> str | None:
+    cleaned = value.strip() if value is not None else ""
+    if not cleaned:
+        return None
+    if len(cleaned) > 500:
+        raise TaskAttemptError("mr_url exceeds 500 characters")
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned):
+        raise TaskAttemptError("mr_url must not contain whitespace or control characters")
+    try:
+        parts = urlsplit(cleaned)
+        host = parts.hostname
+    except ValueError as exc:
+        raise TaskAttemptError("mr_url must be a valid HTTP or HTTPS URL") from exc
+    if parts.scheme not in ("http", "https") or not host:
+        raise TaskAttemptError("mr_url must be an HTTP or HTTPS URL with a host")
+    if parts.username is not None or parts.password is not None:
+        raise TaskAttemptError("mr_url must not contain embedded credentials")
+    return cleaned
+
+
 def resolve_stage(project_stages: Stages, stage_id: str | None) -> Stage:
     """Look up *stage_id* in the project's configured :class:`Stages` without hardcoding."""
     stage = project_stages.initial if stage_id is None else project_stages.get(stage_id)
@@ -155,7 +177,7 @@ class AttemptEvidence(BaseModel):
     def normalized(self) -> AttemptEvidence:
         return AttemptEvidence(
             commit_sha=_bound_text(self.commit_sha, 128),
-            mr_url=_bound_text(self.mr_url, 500),
+            mr_url=_validate_mr_url(self.mr_url),
             test_summary=_bound_text(self.test_summary, EVIDENCE_TEXT_MAX_CHARS),
         )
 
@@ -199,7 +221,9 @@ class ExecutionAttempt(BaseModel):
         return self
 
     def assert_token(self, attempt_token: str, op: str, *, require_started: bool = False) -> None:
-        if self.status not in ACTIVE_STATUSES or attempt_token != self.attempt_token:
+        if self.status not in ACTIVE_STATUSES or not hmac.compare_digest(
+            attempt_token.encode("utf-8"), self.attempt_token.encode("utf-8")
+        ):
             raise TaskAttemptError(
                 f"stale or superseded attempt {self.id} (#{self.attempt_number}): {op} rejected"
             )
@@ -513,13 +537,19 @@ class TaskAttemptService:
         ts: int,
         mutate_book: Callable[[TaskAttemptBook, int], list[ExecutionAttempt]],
     ) -> list[ExecutionAttempt]:
-        return [
-            item
-            for pid in self._store.list_project_ids(project_ids)
-            for item in self._store.update(
-                pid, mutate_book, allow_fit_fail=False, clock=lambda: ts
-            )
-        ]
+        results: list[ExecutionAttempt] = []
+        for pid in self._store.list_project_ids(project_ids):
+            try:
+                results.extend(
+                    self._store.update(pid, mutate_book, allow_fit_fail=False, clock=lambda: ts)
+                )
+            except TaskAttemptError:
+                _logger.warning(
+                    "Skipping corrupt task-attempt book during sweep for project %s",
+                    pid,
+                    exc_info=True,
+                )
+        return results
 
     def _new_attempt(
         self,
@@ -859,12 +889,19 @@ class TaskAttemptService:
 
     def pending_wakes(self, *, project_ids: Sequence[str] | None = None) -> list[ExecutionAttempt]:
         """Attempts awaiting wake delivery, scoped to *project_ids* when supplied."""
-        return [
-            a
-            for pid in self._store.list_project_ids(project_ids)
-            for a in self._store.get_book(pid).attempts.values()
-            if a.status == "wake_pending"
-        ]
+        wakes: list[ExecutionAttempt] = []
+        for pid in self._store.list_project_ids(project_ids):
+            try:
+                book = self._store.get_book(pid)
+            except TaskAttemptError:
+                _logger.warning(
+                    "Skipping corrupt task-attempt book while reading wakes for project %s",
+                    pid,
+                    exc_info=True,
+                )
+                continue
+            wakes.extend(a for a in book.attempts.values() if a.status == "wake_pending")
+        return wakes
 
     def get_attempt(self, project_id: str, attempt_id: str) -> ExecutionAttempt:
         return self._store.get_book(project_id).require(attempt_id)

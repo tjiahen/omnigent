@@ -10,12 +10,16 @@ import json
 import logging
 import weakref
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.db.db_models import current_workspace_id
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import tickets
@@ -27,10 +31,14 @@ from omnigent.factory.access import (
     not_found,
     require_project,
 )
-from omnigent.factory.background import ResolveProjects
+from omnigent.factory.background import (
+    BackgroundScopeUnavailableError,
+    ResolveProjects,
+    project_background_scope,
+)
 from omnigent.factory.identity_store import reviewer_identities
 from omnigent.factory.mentions import mentioned_roles
-from omnigent.factory.notifications import TurnActor, tool_turn
+from omnigent.factory.notifications import SessionLookupUnavailableError, TurnActor, tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import Stages, project_stages
 from omnigent.factory.task_attempt_policy import (
@@ -200,9 +208,16 @@ def _resolve_worker_attempt(
 ) -> tuple[str, str]:
     project_id = call.caller.project.id
     if attempt_id is not None:
-        if attempt_token is not None:
-            return attempt_id, attempt_token
         current = service.get_attempt(project_id, attempt_id)
+        if current.worker_session_id is not None and (
+            current.worker_session_id != call.conversation.id
+        ):
+            raise OmnigentError(
+                "Only the bound worker session may update this attempt",
+                code=ErrorCode.FORBIDDEN,
+            )
+        if attempt_token is not None:
+            return current.id, attempt_token
         if current.worker_session_id == call.conversation.id:
             return current.id, current.attempt_token
         raise TaskAttemptError("attempt_token is required")
@@ -218,8 +233,16 @@ async def _maybe_spawn(
     app = _resolve_app(call.factory, call.request.app if call.request is not None else None)
     if attempt.worker_session_id is not None or not attempt_spawn_available(app):
         return attempt, False, None
+    actor_user_id = call.caller.principal_id or call.caller.project.user_id
     try:
-        bound = await spawn_attempt_session(call.factory, app, service, attempt)
+        bound = await spawn_attempt_session(
+            call.factory,
+            app,
+            service,
+            attempt,
+            actor_user_id=actor_user_id,
+            level_cap=call.caller.level_cap,
+        )
         return bound, True, None
     except Exception as exc:  # noqa: BLE001 - persist spawn failure so parent wakes cleanly
         reason = f"{type(exc).__name__}: {exc}"
@@ -549,14 +572,14 @@ def create_task_attempt_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
 
     async def _reader(request: Request, project_id: str) -> FactoryCaller:
+        if not task_attempts_enabled():
+            raise not_found()
         return await require_project(request, project_id, access, min_level=LEVEL_READ)
 
     reader = Annotated[FactoryCaller, Depends(_reader)]
 
     @router.get("/projects/{project_id}/factory/attempts")
     async def get_project_attempts(request: Request, caller: reader) -> dict[str, Any]:
-        if not task_attempts_enabled():
-            raise not_found()
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(
             factory.task_attempts().project_attempts_summary, caller.project.id
@@ -643,6 +666,7 @@ async def run_task_attempt_dispatch_pass(
     *,
     resolve: ResolveProjects | None = None,
     app: Any | None = None,
+    owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
 ) -> int:
     """One bounded, owned-project-scoped sweep for lease expiry and wake redelivery."""
     if not task_attempts_enabled():
@@ -656,34 +680,63 @@ async def run_task_attempt_dispatch_pass(
         project_ids = [pid for pid in project_ids if pid in owned]
         if not project_ids:
             return 0
-    expiry = await asyncio.to_thread(service.expire_leases, project_ids=project_ids)
     target_app = _resolve_app(runtime, app)
-    if target_app is not None:
-        for expired_attempt in expiry.expired:
-            if expired_attempt.worker_session_id:
-                await cancel_attempt_session(runtime, target_app, expired_attempt)
-    await asyncio.to_thread(service.requeue_stale_unacked, project_ids=project_ids)
-    wakes = await asyncio.to_thread(service.pending_wakes, project_ids=project_ids)
+    workspace_id = current_workspace_id()
     delivered_count = 0
-    for attempt in wakes:
-        project = await asyncio.to_thread(runtime.project, attempt.project_id)
-        if project is None or not await asyncio.to_thread(runtime.project_active, project):
-            continue
-        parent = await asyncio.to_thread(runtime.session_conversation, attempt.parent_session_id)
-        if parent is None:
-            continue
+    for project_id in project_ids:
         try:
-            delivered = await deliver(
-                parent,
-                format_wake_message(attempt),
-                actor=TurnActor(project.user_id, level_cap=None),
-                stable_id=attempt.wake_id,
-                automatic="ticket_update",
+            async with project_background_scope(
+                runtime, workspace_id, project_id, owner_scope=owner_scope
+            ) as project:
+                if project is None or not await asyncio.to_thread(runtime.project_active, project):
+                    continue
+                expiry = await asyncio.to_thread(service.expire_leases, project_ids=[project_id])
+                if target_app is not None:
+                    for expired_attempt in expiry.expired:
+                        if expired_attempt.worker_session_id:
+                            await cancel_attempt_session(runtime, target_app, expired_attempt)
+                await asyncio.to_thread(service.requeue_stale_unacked, project_ids=[project_id])
+                wakes = await asyncio.to_thread(service.pending_wakes, project_ids=[project_id])
+                for attempt in wakes:
+                    parent = await asyncio.to_thread(
+                        runtime.session_conversation, attempt.parent_session_id
+                    )
+                    if parent is None or parent.project_id != attempt.project_id:
+                        continue
+                    actor_id = (
+                        await asyncio.to_thread(runtime.owner_of_session, parent)
+                        or project.user_id
+                    )
+                    try:
+                        delivered = await deliver(
+                            parent,
+                            format_wake_message(attempt),
+                            actor=TurnActor(actor_id, level_cap=None),
+                            stable_id=attempt.wake_id,
+                            automatic="ticket_update",
+                        )
+                    except Exception:
+                        _logger.warning(
+                            "Task attempt wake delivery failed for %s",
+                            attempt.id,
+                            exc_info=True,
+                        )
+                        continue
+                    if delivered:
+                        await asyncio.to_thread(
+                            service.mark_delivered, attempt.project_id, attempt.id
+                        )
+                        delivered_count += 1
+        except (
+            BackgroundScopeUnavailableError,
+            EnvelopeCipherUnavailableError,
+            SessionLookupUnavailableError,
+            TaskAttemptError,
+            SQLAlchemyError,
+        ) as exc:
+            _logger.warning(
+                "Skipped task-attempt dispatch for project %s (%s)",
+                project_id,
+                type(exc).__name__,
             )
-        except Exception:
-            _logger.warning("Task attempt wake delivery failed for %s", attempt.id, exc_info=True)
-            continue
-        if delivered:
-            await asyncio.to_thread(service.mark_delivered, attempt.project_id, attempt.id)
-            delivered_count += 1
     return delivered_count

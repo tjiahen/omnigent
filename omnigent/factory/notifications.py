@@ -1150,7 +1150,17 @@ class FactoryNotifications:
             if page_number == 0 and task_attempts_enabled():
                 from omnigent.factory.task_attempt_tools import run_task_attempt_dispatch_pass
 
-                await run_task_attempt_dispatch_pass(self._runtime, self._deliver, resolve=resolve)
+                try:
+                    await run_task_attempt_dispatch_pass(
+                        self._runtime,
+                        self._deliver,
+                        resolve=resolve,
+                        owner_scope=self._project_owner_scope,
+                    )
+                except Exception:
+                    _logger.exception(
+                        "Task attempt dispatch pass failed; continuing ticket outbox"
+                    )
             if leased and self._lease_until and self._monotonic() >= self._lease_until:
                 if not await asyncio.to_thread(self._take_lease):
                     return False

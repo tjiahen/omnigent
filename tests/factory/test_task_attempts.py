@@ -581,3 +581,129 @@ def test_lease_expiry_fences_expired_worker_and_corrupt_json_refuses_wipe(db_uri
     # Corrupt preference row refuses silent wipe on parse.
     with pytest.raises(TaskAttemptError, match="corrupt"):
         TaskAttemptBook.parse("{not valid json")
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "file:///etc/passwd",
+        "https://user:secret@example.test/mr/1",
+        "https://token@example.test/mr/1",
+        "https://example.test/mr/1 trailing",
+        "https://example.test/mr/1\ninjected",
+        "https://",
+        "not-a-url",
+    ],
+)
+def test_complete_rejects_unsafe_mr_url_and_non_ascii_token(db_uri: str, bad_url: str) -> None:
+    stages = _custom_stages()
+    service = TaskAttemptService(SqlAlchemyTaskAttemptStore(db_uri), lease_seconds=60)
+    att = service.start_attempt(
+        PROJECT, "ticket-url", "lead-1", stages, worker_session_id="worker-url"
+    )
+
+    with pytest.raises(TaskAttemptError, match="mr_url"):
+        service.complete(
+            PROJECT,
+            att.id,
+            "done",
+            attempt_token=att.attempt_token,
+            evidence=AttemptEvidence(mr_url=bad_url),
+        )
+    # Attempt stays active after validation failure, and non-ASCII wrong tokens fail cleanly.
+    assert service.get_attempt(PROJECT, att.id).status == "running"
+    with pytest.raises(TaskAttemptError, match="stale or superseded"):
+        service.complete(PROJECT, att.id, "done", attempt_token="tökén-non-ascii")
+
+    saved = service.complete(
+        PROJECT,
+        att.id,
+        "done",
+        attempt_token=att.attempt_token,
+        evidence=AttemptEvidence(mr_url="https://gitlab.example/group/repo/-/merge_requests/7"),
+    )
+    assert saved.evidence.mr_url == "https://gitlab.example/group/repo/-/merge_requests/7"
+
+
+def test_corrupt_sibling_project_does_not_starve_sweeps_or_pending_wakes(db_uri: str) -> None:
+    stages = _custom_stages()
+    corrupt_project = "b" * 32
+    now = [1_700_000_000]
+    store = SqlAlchemyTaskAttemptStore(db_uri)
+    service = TaskAttemptService(store, lease_seconds=60, clock=lambda: now[0])
+
+    exp_att = service.start_attempt(
+        PROJECT, "ticket-healthy-1", "lead-1", stages, worker_session_id="worker-h1"
+    )
+    requeue_att = service.start_attempt(
+        PROJECT, "ticket-healthy-2", "lead-1", stages, worker_session_id="worker-h2"
+    )
+    service.complete(PROJECT, requeue_att.id, "finished", attempt_token=requeue_att.attempt_token)
+    service.mark_delivered(PROJECT, requeue_att.id)
+
+    with store._session_immediate("seed_corrupt_sibling") as session:
+        session.add(
+            SqlPreference(
+                workspace_id=0,
+                user_id="",
+                key=f"{TASK_ATTEMPTS_KEY_PREFIX}{corrupt_project}",
+                value="{not valid json",
+            )
+        )
+
+    both = [corrupt_project, PROJECT]
+    expired = service.expire_leases(now=now[0] + 61, project_ids=both)
+    assert [a.id for a in expired.expired] == [exp_att.id]
+
+    requeued = service.requeue_stale_unacked(now=now[0] + 61, project_ids=both)
+    assert [a.id for a in requeued] == [requeue_att.id]
+
+    wakes = service.pending_wakes(project_ids=both)
+    assert {w.id for w in wakes} == {exp_att.id, requeue_att.id}
+
+    # Corrupt row itself still refuses silent wipe on direct access.
+    with pytest.raises(TaskAttemptError, match="corrupt"):
+        store.get_book(corrupt_project)
+
+
+def test_spawn_attempt_session_propagates_actor_user_id_and_level_cap(db_uri: str) -> None:
+    stages = _custom_stages()
+    service = TaskAttemptService(SqlAlchemyTaskAttemptStore(db_uri), lease_seconds=60)
+    runtime = SimpleNamespace(
+        session_conversation=lambda sid: SimpleNamespace(id=sid, agent_id="agent-1"),
+        project=lambda pid: SimpleNamespace(id=pid, user_id="owner-alice"),
+    )
+    att = service.start_attempt(PROJECT, "ticket-cap", "lead-1", stages)
+
+    create_calls: list[tuple[str, int | None]] = []
+    deliver_users: list[str | None] = []
+
+    async def capture_create(
+        request: object, user_id: str, body: object, *, level_cap: int | None = None
+    ) -> object:
+        create_calls.append((user_id, level_cap))
+        return SimpleNamespace(id="3" * 32)
+
+    async def capture_deliver(session_id: str, req: object) -> bool:
+        deliver_users.append(getattr(req, "user_id", None))
+        return True
+
+    deps = SpawnDependencies(
+        session_create=capture_create,  # type: ignore[arg-type]
+        turn_delivery=SimpleNamespace(deliver=capture_deliver),
+    )
+    bound = asyncio.run(
+        spawn_attempt_session(
+            runtime,
+            deps,
+            service,
+            att,
+            actor_user_id="editor-bob",
+            level_cap=2,
+        )
+    )
+    assert bound.worker_session_id == "3" * 32
+    assert create_calls == [("editor-bob", 2)]
+    assert deliver_users == ["editor-bob"]

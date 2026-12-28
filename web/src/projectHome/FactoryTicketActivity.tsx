@@ -592,7 +592,8 @@ function AttemptEvidenceRow({ evidence }: { evidence: TaskAttemptEvidence }) {
         <a
           href={mrUrl}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
+          title={mrUrl}
           className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-foreground hover:underline"
         >
           MR / PR
