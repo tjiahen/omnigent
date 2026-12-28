@@ -13,6 +13,7 @@ import { fetchConversationsPage, fetchPinnedConversations } from "@/hooks/useCon
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
 import { wireListRow } from "@/test/sessionListWire";
 import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
+import * as identityModule from "@/lib/identity";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   CardStatusProvider,
@@ -1593,4 +1594,72 @@ it("bounds working labels and keeps stalled agents and accessible names consiste
   status.agents[2].last_update = nowSeconds() - 31 * 60;
   view.rerender(tree());
   expect(screen.queryByText("working")).toBeNull();
+});
+
+it("suppresses attempt execution line when a person wait is already shown by askNeedsViewer or waitChip", () => {
+  const client = new QueryClient();
+  const personWaitStatus: TicketCardStatus = {
+    observed_at: nowSeconds(),
+    wait: {
+      kind: "person",
+      reason: "question",
+      responders: ["viewer@example.com"],
+      raised_at: nowSeconds(),
+      until: null,
+    },
+    agents: [],
+    agents_total: 0,
+    agents_total_capped: false,
+    stall: null,
+  };
+  const runningAttempt = {
+    id: "att-1",
+    ticket_id: "ticket-1",
+    attempt_number: 2,
+    stage_id: "build",
+    parent_attempt_id: null,
+    depth: 0 as const,
+    status: "running" as const,
+    access: "write" as const,
+    result: null,
+    evidence: {},
+    worker_session_id: "sess-1",
+    created_at: nowSeconds(),
+    updated_at: nowSeconds(),
+  };
+
+  // Case 1: suppressed by waitChip="shown"
+  const view = render(
+    <QueryClientProvider client={client}>
+      <CardStatusProvider projectId="project" enabled visible={false}>
+        <TicketCardStatusLine
+          status={personWaitStatus}
+          ask={{ reason: "question", question: "Approve?", responders: ["other@example.com"] }}
+          waitChip="shown"
+          attempt={runningAttempt}
+        />
+      </CardStatusProvider>
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByTestId("factory-card-status")).toBeNull();
+  view.unmount();
+
+  // Case 2: suppressed by askNeedsViewer (viewer is a responder, even without waitChip)
+  const spy = vi.spyOn(identityModule, "getCurrentUserId").mockReturnValue("viewer@example.com");
+  try {
+    render(
+      <QueryClientProvider client={client}>
+        <CardStatusProvider projectId="project" enabled visible={false}>
+          <TicketCardStatusLine
+            status={personWaitStatus}
+            ask={{ reason: "question", question: "Approve?", responders: ["viewer@example.com"] }}
+            attempt={runningAttempt}
+          />
+        </CardStatusProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("factory-card-status")).toBeNull();
+  } finally {
+    spy.mockRestore();
+  }
 });

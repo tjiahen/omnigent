@@ -43,9 +43,9 @@ import {
   eventSummary,
   eventTag,
   groupTicketEvents,
-  isAgentNote,
   labelsBeforeChanges,
   ticketEventFoldKeys,
+  type TicketEventGroup,
 } from "./factoryTicketEvents";
 import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
@@ -66,9 +66,20 @@ function sameEntries<Value>(left: ReadonlyMap<string, Value>, right: ReadonlyMap
   return left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
 }
 
-function groupTimelineEvent(group: TicketEvent | TicketEvent[]): TicketEvent {
-  if (!Array.isArray(group)) return group;
-  return isAgentNote(group[0]) ? group[0] : group[group.length - 1];
+function groupTimelineEvent(group: TicketEventGroup): TicketEvent {
+  switch (group.kind) {
+    case "single":
+      return group.event;
+    case "agent_notes":
+    case "system_reminders":
+      return group.events[0];
+    case "description_edits":
+      return group.events[group.events.length - 1];
+  }
+}
+
+function defaultFoldOpen(group: Exclude<TicketEventGroup, { kind: "single" }>): boolean {
+  return group.kind === "agent_notes";
 }
 
 function scrollTop(scroller: HTMLElement | Window): number {
@@ -200,10 +211,10 @@ export function FactoryTicketActivity({
   const nextOpenFolds = useMemo(() => {
     const next = new Map(openFolds);
     for (const group of grouped) {
-      if (!Array.isArray(group)) continue;
+      if (group.kind === "single") continue;
       let hasSaved = false;
       let open = false;
-      for (const entry of group) {
+      for (const entry of group.events) {
         const saved = openFolds.get(entry.id);
         if (saved !== undefined) {
           hasSaved = true;
@@ -211,7 +222,7 @@ export function FactoryTicketActivity({
         }
       }
       if (hasSaved) {
-        for (const entry of group) next.set(entry.id, open);
+        for (const entry of group.events) next.set(entry.id, open);
       }
     }
     return next;
@@ -229,15 +240,17 @@ export function FactoryTicketActivity({
     shownTarget === null
       ? undefined
       : grouped.find((group) =>
-          Array.isArray(group)
-            ? group.some((entry) => entry.position === shownTarget)
-            : group.position === shownTarget,
+          group.kind === "single"
+            ? group.event.position === shownTarget
+            : group.events.some((entry) => entry.position === shownTarget),
         );
   const targetPlacement =
-    Array.isArray(targetGroup) &&
-    !isAgentNote(targetGroup[0]) &&
+    targetGroup?.kind === "description_edits" &&
     groupTimelineEvent(targetGroup).position !== shownTarget
-      ? JSON.stringify(["nested", nextFoldKeys.get(targetGroup[0].id) ?? targetGroup[0].id])
+      ? JSON.stringify([
+          "nested",
+          nextFoldKeys.get(targetGroup.events[0].id) ?? targetGroup.events[0].id,
+        ])
       : targetGroup
         ? "summary"
         : null;
@@ -256,10 +269,12 @@ export function FactoryTicketActivity({
     followed.placement !== targetPlacement
   ) {
     setFollowed({ ticketId, target, placement: targetPlacement });
-    if (Array.isArray(targetGroup)) {
-      const notes = isAgentNote(targetGroup[0]);
-      const open = nextOpenFolds.get(targetGroup[0].id) ?? notes;
-      if (!open && (notes || targetPlacement !== "summary")) setFoldOpen(targetGroup, true);
+    if (targetGroup && targetGroup.kind !== "single") {
+      const open = nextOpenFolds.get(targetGroup.events[0].id) ?? defaultFoldOpen(targetGroup);
+      const expandableRun =
+        targetGroup.kind === "agent_notes" || targetGroup.kind === "system_reminders";
+      if (!open && (expandableRun || targetPlacement !== "summary"))
+        setFoldOpen(targetGroup.events, true);
     }
   }
   const programmaticScroll = useRef<ProgrammaticScroll | null>(null);
@@ -408,11 +423,12 @@ export function FactoryTicketActivity({
               {...overrides}
             />
           );
-          const firstEvent = Array.isArray(group) ? group[0] : group;
+          const firstEvent = group.kind === "single" ? group.event : group.events[0];
           const timelineEvent = groupTimelineEvent(group);
           const groupKey = nextFoldKeys.get(firstEvent.id) ?? firstEvent.id;
           const open =
-            Array.isArray(group) && (nextOpenFolds.get(firstEvent.id) ?? isAgentNote(firstEvent));
+            group.kind !== "single" &&
+            (nextOpenFolds.get(firstEvent.id) ?? defaultFoldOpen(group));
           const rows: ReactNode[] = [
             <FactoryTicketUnreadDivider
               key={`divider:${groupKey}`}
@@ -420,25 +436,45 @@ export function FactoryTicketActivity({
               eventPosition={timelineEvent.position}
             />,
           ];
-          if (Array.isArray(group)) {
-            if (isAgentNote(firstEvent)) {
+          switch (group.kind) {
+            case "agent_notes":
               rows.push(
                 <AgentNotesFold
                   key={`group:${groupKey}`}
-                  notes={group}
+                  notes={group.events}
                   open={open}
-                  onOpenChange={(nextOpen) => setFoldOpen(group, nextOpen)}
+                  onOpenChange={(nextOpen) => setFoldOpen(group.events, nextOpen)}
                 />,
               );
               if (open) {
-                rows.push(...group.map((note) => renderEntry(note, undefined, `note:${note.id}`)));
+                rows.push(
+                  ...group.events.map((note) => renderEntry(note, undefined, `note:${note.id}`)),
+                );
               }
-            } else {
+              break;
+            case "system_reminders":
+              rows.push(
+                <SystemRemindersFold
+                  key={`group:${groupKey}`}
+                  reminders={group.events}
+                  open={open}
+                  onOpenChange={(nextOpen) => setFoldOpen(group.events, nextOpen)}
+                />,
+              );
+              if (open) {
+                rows.push(
+                  ...group.events.map((reminder) =>
+                    renderEntry(reminder, undefined, `reminder:${reminder.id}`),
+                  ),
+                );
+              }
+              break;
+            case "description_edits":
               rows.push(
                 renderEntry(
                   timelineEvent,
                   {
-                    summary: `edited the description ${group.length} times`,
+                    summary: `edited the description ${group.events.length} times`,
                     updatedAt: timelineEvent.created_at,
                     since: firstEvent.created_at,
                     children: (
@@ -449,13 +485,13 @@ export function FactoryTicketActivity({
                           size="sm"
                           className="h-auto self-start px-0 text-sm text-muted-foreground"
                           aria-expanded={open}
-                          onClick={() => setFoldOpen(group, !open)}
+                          onClick={() => setFoldOpen(group.events, !open)}
                         >
                           {open ? "Hide description edits" : "Show description edits"}
                         </Button>
                         {open && (
                           <ol className="flex flex-col gap-3">
-                            {group.slice(0, -1).map((entry) => renderEntry(entry))}
+                            {group.events.slice(0, -1).map((entry) => renderEntry(entry))}
                           </ol>
                         )}
                       </>
@@ -464,9 +500,10 @@ export function FactoryTicketActivity({
                   `group:${groupKey}`,
                 ),
               );
-            }
-          } else {
-            rows.push(renderEntry(group, undefined, `group:${groupKey}`));
+              break;
+            case "single":
+              rows.push(renderEntry(group.event, undefined, `group:${groupKey}`));
+              break;
           }
           return rows;
         })}
@@ -617,6 +654,36 @@ function AgentNotesFold({
   onOpenChange: (open: boolean) => void;
 }) {
   const label = `${notes.length} agent ${notes.length === 1 ? "note" : "notes"}`;
+  return (
+    <li className="relative flex items-center gap-3 text-muted-foreground">
+      <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">
+        <BotIcon aria-hidden className="size-3.5" />
+      </span>
+      <Button
+        type="button"
+        variant="link"
+        size="sm"
+        className="h-auto px-0 text-sm text-muted-foreground hover:text-foreground"
+        aria-expanded={open}
+        onClick={() => onOpenChange(!open)}
+      >
+        {open ? `Hide ${label}` : label}
+      </Button>
+    </li>
+  );
+}
+
+/** The control for a collapsed run of consecutive automatic system reminders. */
+function SystemRemindersFold({
+  reminders,
+  open,
+  onOpenChange,
+}: {
+  reminders: TicketEvent[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const label = `${reminders.length} automatic ${reminders.length === 1 ? "reminder" : "reminders"}`;
   return (
     <li className="relative flex items-center gap-3 text-muted-foreground">
       <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">

@@ -1,0 +1,4 @@
+arm,repo,baseline_sha,work_class,risk,ticket_id,mr_id,stage_ids,admitted_at,review_ready_at,merged_at,primary_attempt_ids,helper_purposes,coordination_turns,coordination_tokens,total_cost_usd,human_minutes_review,human_minutes_steer,human_minutes_rescue,human_minutes_rework,human_minutes_setup,ci_sha,ci_status,outcome,recovery_faults,followup_defect_or_revert
+roles,example-org/sandbox-repo,,docs,low,,,,,,,,,,,,,,,,,,,,,
+stage_helpers,example-org/sandbox-repo,,docs,low,,,,,,,,,,,,,,,,,,,,,
+task_scoped_board,example-org/sandbox-repo,,docs,low,,,,,,,,,,,,,,,,,,,,,

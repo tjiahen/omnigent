@@ -17,6 +17,25 @@ export function isAgentNote(event: TicketEvent): boolean {
   );
 }
 
+export type TicketEventGroup =
+  | { kind: "single"; event: TicketEvent }
+  | { kind: "agent_notes"; events: TicketEvent[] }
+  | { kind: "description_edits"; events: TicketEvent[] }
+  | { kind: "system_reminders"; events: TicketEvent[] };
+
+/**
+ * A pure automatic system/stall-scanner reminder with no ticket mutations or ask-clearing side
+ * effects. Consecutive reminders fold collapsed so human notes and audit events stay visible.
+ */
+export function isSystemReminder(event: TicketEvent): boolean {
+  return (
+    event.system === true &&
+    (event.kind === "execution" || event.kind === "comment") &&
+    !event.payload.changes &&
+    !event.payload.cleared_needs_human
+  );
+}
+
 function isDescriptionEdit(event: TicketEvent): boolean {
   const { changes, stage } = event.payload;
   return (
@@ -29,12 +48,27 @@ function isDescriptionEdit(event: TicketEvent): boolean {
   );
 }
 
-/** Description edits fold at their newest entry; adjacent agent notes share a fold. */
+function canMergeAcrossBoundary(
+  firstPosition: number,
+  secondPosition: number,
+  breakBeforePosition: number | null,
+): boolean {
+  return (
+    breakBeforePosition === null ||
+    secondPosition < breakBeforePosition ||
+    firstPosition >= breakBeforePosition
+  );
+}
+
+/**
+ * Description edits fold at their newest entry; adjacent agent notes share a fold;
+ * consecutive pure automatic reminders fold collapsed without crossing the unread boundary.
+ */
 export function groupTicketEvents(
   events: readonly TicketEvent[],
   breakBeforePosition: number | null = null,
-): (TicketEvent | TicketEvent[])[] {
-  const entries: (TicketEvent | TicketEvent[] | null)[] = [];
+): TicketEventGroup[] {
+  const entries: (TicketEventGroup | null)[] = [];
   const editsByActor = new Map<string, { events: TicketEvent[]; index: number }>();
   let unread = false;
   for (const event of events) {
@@ -52,35 +86,69 @@ export function groupTicketEvents(
         entries[fold.index] = null;
         fold.events.push(event);
         fold.index = entries.length;
-        entries.push(fold.events);
+        entries.push({ kind: "description_edits", events: fold.events });
       } else {
         editsByActor.set(actor, { events: [event], index: entries.length });
-        entries.push(event);
+        entries.push({ kind: "single", event });
       }
     } else {
       const last = entries.at(-1);
       if (isAgentNote(event)) {
-        if (Array.isArray(last) && isAgentNote(last[0]) && !crossesUnread) last.push(event);
-        else entries.push([event]);
-      } else entries.push(event);
+        if (last?.kind === "agent_notes" && !crossesUnread) last.events.push(event);
+        else entries.push({ kind: "agent_notes", events: [event] });
+      } else if (isSystemReminder(event)) {
+        if (last?.kind === "system_reminders" && !crossesUnread) {
+          last.events.push(event);
+        } else if (last?.kind === "single" && isSystemReminder(last.event) && !crossesUnread) {
+          entries[entries.length - 1] = {
+            kind: "system_reminders",
+            events: [last.event, event],
+          };
+        } else {
+          entries.push({ kind: "single", event });
+        }
+      } else {
+        entries.push({ kind: "single", event });
+      }
     }
   }
-  // Removing moved edits can leave neighboring note runs.
-  const grouped: (TicketEvent | TicketEvent[])[] = [];
+  // Removing moved edits can leave neighboring note or reminder runs.
+  const grouped: TicketEventGroup[] = [];
   for (const entry of entries) {
     if (entry === null) continue;
     const last = grouped.at(-1);
     if (
-      Array.isArray(entry) &&
-      isAgentNote(entry[0]) &&
-      Array.isArray(last) &&
-      isAgentNote(last[0]) &&
-      (breakBeforePosition === null ||
-        entry[0].position < breakBeforePosition ||
-        last[0].position >= breakBeforePosition)
+      entry.kind === "agent_notes" &&
+      last?.kind === "agent_notes" &&
+      canMergeAcrossBoundary(last.events[0].position, entry.events[0].position, breakBeforePosition)
     ) {
-      for (const note of entry) last.push(note);
-    } else grouped.push(entry);
+      last.events.push(...entry.events);
+    } else if (
+      last !== undefined &&
+      ((entry.kind === "system_reminders" ||
+        (entry.kind === "single" && isSystemReminder(entry.event))) &&
+        (last.kind === "system_reminders" ||
+          (last.kind === "single" && isSystemReminder(last.event))))
+    ) {
+      const lastFirst = last.kind === "single" ? last.event : last.events[0];
+      const entryEvents = entry.kind === "single" ? [entry.event] : entry.events;
+      if (
+        canMergeAcrossBoundary(lastFirst.position, entryEvents[0].position, breakBeforePosition)
+      ) {
+        if (last.kind === "system_reminders") {
+          last.events.push(...entryEvents);
+        } else {
+          grouped[grouped.length - 1] = {
+            kind: "system_reminders",
+            events: [last.event, ...entryEvents],
+          };
+        }
+      } else {
+        grouped.push(entry);
+      }
+    } else {
+      grouped.push(entry);
+    }
   }
   return grouped;
 }
@@ -90,10 +158,10 @@ export function groupTicketEvents(
  * Growing groups keep an existing entry's key so their rows stay mounted.
  */
 export function ticketEventFoldKeys(
-  groups: readonly (TicketEvent | TicketEvent[])[],
+  groups: readonly TicketEventGroup[],
   previous: ReadonlyMap<string, string>,
 ): Map<string, string> {
-  const folds = groups.map((group) => (Array.isArray(group) ? group : [group]));
+  const folds = groups.map((group) => (group.kind === "single" ? [group.event] : group.events));
   const keys = new Map<string, string>();
   const claimed = new Set<string>();
   const selected = new Map<TicketEvent[], string>();
