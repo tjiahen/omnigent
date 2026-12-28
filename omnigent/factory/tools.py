@@ -63,7 +63,7 @@ from omnigent.factory.session_prompts import (
     prepare_prompt_answer,
 )
 from omnigent.factory.stage_edits import StageEdit, set_stages
-from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages
+from omnigent.factory.stages import STAGE_EDIT_TICKET_MAX, project_stages, review_stage
 from omnigent.factory.ticket_routes import (
     COMPLETED_SINCE_MAX,
     CommentCreate,
@@ -92,7 +92,7 @@ from omnigent.runtime.mcp_tool_result import (
     encode_mcp_image_bytes_result,
     valid_native_image_bytes,
 )
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -206,6 +206,44 @@ class _SessionUnlink(_TicketRef):
 
 class _SessionInterrupt(_Arguments):
     session_id: str = Id
+
+
+class _TaskSpawn(_Arguments):
+    brief: str = Field(min_length=1, max_length=4000)
+    title: str | None = Field(default=None, max_length=120)
+    task_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
+    stage_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
+    access: Literal["read", "write"] | None = None
+    skills: list[str] | None = Field(default=None, max_length=10)
+
+
+class _TaskRef(_Arguments):
+    task_id: str = Id
+
+
+class _TaskAttach(_TaskRef):
+    worker_session_id: str = Field(min_length=1, max_length=128)
+
+
+class _TaskComplete(_Arguments):
+    result: str = Field(min_length=1, max_length=8000)
+
+
+class _TaskProgress(_Arguments):
+    label: str = Field(min_length=1, max_length=120)
+    detail: str = Field(default="", max_length=500)
+
+
+class _TaskSteer(_TaskRef):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+class _TaskCancel(_TaskRef):
+    reason: str = Field(default="", max_length=500)
+
+
+class _TaskStageAdvance(_TaskRef):
+    evidence: str = Field(min_length=1, max_length=1000)
 
 
 class _ReviewerSet(_Arguments):
@@ -894,6 +932,334 @@ async def _file_comments(call: _Call, arguments: BaseModel) -> _ToolText:
     return _ToolText(files.fenced(comment))
 
 
+def _task_service(call: _Call) -> Any:
+    from omnigent.factory.task_slip import task_slip_enabled
+
+    if not task_slip_enabled():
+        raise OmnigentError(
+            "Helper runs are off (OMNIGENT_FACTORY_TASK_SLIP=1 enables them)",
+            code=ErrorCode.FORBIDDEN,
+        )
+    return call.factory.task_slip_service()
+
+
+def _board_stages(settings: Any) -> tuple[Any, ...]:
+    """Project board stages as slip snapshots; review stage flagged for approval."""
+    from omnigent.factory.task_slip import BoardStage
+
+    stages = project_stages(settings)
+    review = review_stage(settings, stages)
+    return tuple(
+        BoardStage(
+            id=stage.id,
+            name=stage.name,
+            instructions=stage.instructions,
+            is_complete=stage.is_complete,
+            is_review=review is not None and stage.id == review.id,
+        )
+        for stage in stages.stages
+    )
+
+
+async def _task_spawn(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskSpawn)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    settings = await to_thread_joined(factory_settings, call.caller.project.config)
+    board = _board_stages(settings)
+    stage_id = arguments.stage_id
+    title = arguments.title
+    if arguments.task_id is not None:
+        try:
+            ticket = await to_thread_joined(
+                tickets.get_ticket, call.factory, call.caller, arguments.task_id
+            )
+            stage_id = stage_id or ticket.get("stage_id")
+            title = title or ticket.get("title")
+        except OmnigentError:
+            pass  # Not a board ticket id: slip links by id, stage from arg/initial.
+    stage = next((x for x in board if x.id == stage_id), None) or board[0]
+
+    def create_slip() -> Any:
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            return service.task_spawn(
+                call.caller.project.id,
+                call.conversation.id,
+                arguments.brief,
+                access=arguments.access,
+                task_id=arguments.task_id,
+                title=title,
+                stage=stage,
+                skills=arguments.skills,
+                max_helpers=max_concurrent_helpers(settings),
+            )
+        except TaskSlipError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+    slip = await to_thread_joined(create_slip)
+    # Server-side spawn: claim, create child helper session, attach. When
+    # unavailable the slip stays queued for Lead-spawn + task_attach.
+    worker: str | None = None
+    spawn_error: str | None = None
+    if call.factory.helper_spawn_available():
+        claimed = await to_thread_joined(service.claim_for_spawn, call.caller.project.id, slip.id)
+        try:
+            worker = await call.factory.spawn_helper_session(claimed)
+        except Exception as exc:  # noqa: BLE001 - create failed: fail-with-result, parent wakes
+            spawn_error = f"{type(exc).__name__}: {exc}"
+    if worker is not None:
+        slip = await to_thread_joined(
+            service.attach_worker, call.caller.project.id, slip.id, worker
+        )
+    elif spawn_error is not None:
+        slip = await to_thread_joined(
+            service.fail_spawn, call.caller.project.id, slip.id, spawn_error
+        )
+    elif worker is None and spawn_error is None and call.factory.helper_spawn_available():
+        # Claimed but parent/project/agent gone: release back to queued.
+        slip = await to_thread_joined(service.release_claim, call.caller.project.id, slip.id)
+    return {
+        "task_id": slip.task_id,
+        "helper_id": slip.id,
+        "stage_id": slip.stage_id,
+        "stage_name": slip.stage_name,
+        "helper_run_id": slip.id,
+        "previous_run_id": slip.previous_run_id,
+        "skills": slip.skills,
+        "access": slip.access,
+        "phase": slip.phase,
+        "worker_session_id": slip.worker_session_id,
+        "spawned_by_server": worker is not None,
+        "next": (
+            "Helper session spawned by server and attached; progress and its "
+            "final report wake you automatically, no ack needed."
+            if worker is not None
+            else "Server spawn unavailable or failed; spawn the helper session "
+            "yourself (sys_session_send) with derived helper brief: "
+            f"{slip.brief} Then call helper_attach(task_id=helper_id, "
+            "worker_session_id=<child session>). The helper must call "
+            "helper_progress as it works; its final message wakes you "
+            "automatically, no ack needed."
+        ),
+    }
+
+
+async def _task_attach(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskAttach)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+
+    def attach() -> dict[str, Any]:
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            slip = service.attach_worker(
+                call.caller.project.id, arguments.task_id, arguments.worker_session_id
+            )
+        except (TaskSlipError, KeyError) as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        return slip.document()
+
+    return await to_thread_joined(attach)
+
+
+async def _task_complete(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskComplete)
+    service = _task_service(call)
+
+    def complete() -> dict[str, Any]:
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            slip = service.complete_by_worker(
+                call.caller.project.id, call.conversation.id, arguments.result
+            )
+        except TaskSlipError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        if slip is None:
+            raise OmnigentError(
+                "No running helper run for this session", code=ErrorCode.INVALID_INPUT
+            )
+        return slip.document()
+
+    return await to_thread_joined(complete)
+
+
+async def _task_progress(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskProgress)
+    service = _task_service(call)
+
+    def progress() -> dict[str, Any]:
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            slip = service.progress_by_worker(
+                call.caller.project.id, call.conversation.id, arguments.label, arguments.detail
+            )
+        except TaskSlipError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        if slip is None:
+            raise OmnigentError(
+                "No running helper run for this session", code=ErrorCode.INVALID_INPUT
+            )
+        return slip.document()
+
+    return await to_thread_joined(progress)
+
+
+async def _task_steer(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskSteer)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    from omnigent.factory.task_slip import TaskSlipError
+
+    try:
+        slip = await to_thread_joined(
+            service.require_lead_helper,
+            call.caller.project.id,
+            arguments.task_id,
+            call.conversation.id,
+        )
+    except (TaskSlipError, KeyError) as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    if not slip.worker_session_id:
+        raise OmnigentError("Helper has no session yet to steer", code=ErrorCode.INVALID_INPUT)
+    if not await call.factory.steer_helper_session(slip, arguments.message):
+        raise OmnigentError(
+            "Steer delivery unavailable on this server", code=ErrorCode.RUNNER_UNAVAILABLE
+        )
+    updated = await to_thread_joined(
+        service.record_steer,
+        call.caller.project.id,
+        arguments.task_id,
+        call.conversation.id,
+        arguments.message,
+    )
+    return {**updated.document(), "steered": True}
+
+
+async def _task_cancel(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskCancel)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    from omnigent.factory.task_slip import TaskSlipError
+
+    try:
+        slip = await to_thread_joined(
+            service.require_lead_helper,
+            call.caller.project.id,
+            arguments.task_id,
+            call.conversation.id,
+        )
+    except (TaskSlipError, KeyError) as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    stopped = await call.factory.cancel_helper_session(slip)
+    updated = await to_thread_joined(
+        service.cancel,
+        call.caller.project.id,
+        arguments.task_id,
+        call.conversation.id,
+        arguments.reason,
+    )
+    return {**updated.document(), "session_stop_requested": stopped}
+
+
+async def _task_ack(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskRef)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+
+    def ack() -> dict[str, Any]:
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            return service.ack(call.caller.project.id, arguments.task_id).document()
+        except (TaskSlipError, KeyError) as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+    return await to_thread_joined(ack)
+
+
+async def _task_list(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
+    tickets.require_level(call.caller, LEVEL_READ)
+    service = _task_service(call)
+    tasks = await to_thread_joined(service.task_list, call.caller.project.id)
+    return {"tasks": tasks}
+
+
+async def _task_stage_advance(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    assert isinstance(arguments, _TaskStageAdvance)
+    tickets.require_level(call.caller, LEVEL_EDIT)
+    service = _task_service(call)
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    await to_thread_joined(
+        service.ack_delivered_for_parent, call.caller.project.id, call.conversation.id
+    )
+    settings = await to_thread_joined(factory_settings, call.caller.project.config)
+    board = _board_stages(settings)
+    record = await to_thread_joined(service.get_record, call.caller.project.id, arguments.task_id)
+    if record is None:
+        raise OmnigentError(f"ticket {arguments.task_id} not found", code=ErrorCode.INVALID_INPUT)
+    ids = [stage.id for stage in board]
+    if record.stage_id not in ids:
+        raise OmnigentError(
+            f"ticket stage {record.stage_id!r} is not a board stage", code=ErrorCode.INVALID_INPUT
+        )
+    index = ids.index(record.stage_id)
+    current = board[index]
+    if current.is_review:
+        raise OmnigentError(
+            "Review approval is human-only; this tool cannot move it",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if current.is_complete or index >= len(board) - 1:
+        raise OmnigentError("ticket already in an end stage", code=ErrorCode.INVALID_INPUT)
+    nxt = board[index + 1]
+    board_moved = False
+    try:
+        await to_thread_joined(
+            tickets.update_ticket,
+            call.factory,
+            call.caller,
+            arguments.task_id,
+            stage_id=nxt.id,
+            comment=arguments.evidence,
+        )
+        board_moved = True
+    except OmnigentError:
+        board_moved = False  # No such board ticket: record evidence/intent only.
+
+    def advance() -> dict[str, Any]:
+        from omnigent.factory.task_slip import TaskSlipError
+
+        try:
+            moved = service.advance_stage(
+                call.caller.project.id,
+                arguments.task_id,
+                arguments.evidence,
+                stages=board,
+                actor_kind="lead",
+            )
+        except TaskSlipError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        return {**moved.document(), "board_moved": board_moved}
+
+    return await to_thread_joined(advance)
+
+
 TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_ticket_file",
@@ -1164,6 +1530,78 @@ TOOLS: tuple[_Tool, ...] = (
         _set_home_space,
     ),
     _Tool(
+        "helper_spawn",
+        "Spawn a helper on a ticket under you (Lead parent, no role session). "
+        "Runtime records a durable helper run first, linked by ticket id (task_id); stage follows "
+        "the ticket's board stage; helper brief derived from stage name/instructions "
+        "at spawn, helper limit enforced. Server spawns/attaches the helper when it can; "
+        "otherwise spawn it yourself and helper_attach. One ticket, many helper "
+        "runs; retry is a new run linked to the previous run. Progress and final report "
+        "wake you automatically, no ack. Flag OMNIGENT_FACTORY_TASK_SLIP=1." + _SCOPE,
+        _TaskSpawn,
+        _task_spawn,
+    ),
+    _Tool(
+        "helper_attach",
+        "Attach the helper session you spawned to its run (task_id is the helper_id "
+        "from helper_spawn); starts its lease." + _SCOPE,
+        _TaskAttach,
+        _task_attach,
+    ),
+    _Tool(
+        "helper_complete",
+        "Helper only, optional: save explicit evidence result on your run. "
+        "Without it your final message is delivered automatically at turn end." + _SCOPE,
+        _TaskComplete,
+        _task_complete,
+    ),
+    _Tool(
+        "helper_ack",
+        "Parent only, fallback: ack a delivered helper report (task_id is the "
+        "helper_id). Normal reports ack when your turn ends or you take a next task action."
+        + _SCOPE,
+        _TaskRef,
+        _task_ack,
+    ),
+    _Tool(
+        "helper_progress",
+        "Helper only: record one progress step on your run timeline; extends "
+        "your lease. Lead sees it in helper_list and on the board card." + _SCOPE,
+        _TaskProgress,
+        _task_progress,
+    ),
+    _Tool(
+        "helper_steer",
+        "Lead parent only: send a steer message to your running helper "
+        "(task_id is the helper_id). Ticket comments wake you, not the helper; "
+        "you decide steer, spawn, or ignore." + _SCOPE,
+        _TaskSteer,
+        _task_steer,
+    ),
+    _Tool(
+        "helper_cancel",
+        "Lead parent only: cancel your queued/running helper (task_id is the "
+        "helper_id), request session Stop, and wake yourself with the "
+        "cancelled result." + _SCOPE,
+        _TaskCancel,
+        _task_cancel,
+    ),
+    _Tool(
+        "helper_list",
+        "List tickets with helper runs: each ticket's board stage and its runs "
+        "with phase, lease, previous_run_id, result and ack state." + _SCOPE,
+        _NoArguments,
+        _task_list,
+    ),
+    _Tool(
+        "ticket_stage_advance",
+        "Move a ticket to the next board stage on evidence, through the existing "
+        "ticket mechanism. Leaving Review is human approval only; this tool cannot do it."
+        + _SCOPE,
+        _TaskStageAdvance,
+        _task_stage_advance,
+    ),
+    _Tool(
         "home_space_suggest",
         "Record a Space as the project's suggested Home, which the board offers the owner "
         "with Set as Home while no Home space is linked. Use it when home_space_set "
@@ -1191,7 +1629,22 @@ TOOLS: tuple[_Tool, ...] = (
         None,
     ),
 )
+# Legacy task_* names alias the helper_* tools (same handlers/schemas).
+_LEGACY_TOOL_ALIASES = {
+    "task_spawn": "helper_spawn",
+    "task_attach": "helper_attach",
+    "task_complete": "helper_complete",
+    "task_ack": "helper_ack",
+    "task_progress": "helper_progress",
+    "task_steer": "helper_steer",
+    "task_cancel": "helper_cancel",
+    "task_list": "helper_list",
+    "task_stage_advance": "ticket_stage_advance",
+}
 _BY_NAME = {tool.name: tool for tool in TOOLS}
+for _legacy, _primary in _LEGACY_TOOL_ALIASES.items():
+    _tool = _BY_NAME[_primary]
+    _BY_NAME[_legacy] = _Tool(_legacy, _tool.description, _tool.arguments, _tool.run)
 
 
 def _schema(model: type[BaseModel]) -> dict[str, Any]:

@@ -347,6 +347,17 @@ export function TicketCard({
         descriptionId={descriptionId}
         chipLinkProps={overlayLinkProps}
       />
+      {ticket.card_status?.helpers && ticket.card_status.helpers.total > 0 && (
+        <span
+          data-testid="factory-card-helpers"
+          className="inline-flex w-fit items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-muted-foreground"
+        >
+          {ticket.card_status.helpers.running > 0
+            ? `${ticket.card_status.helpers.running} helper${ticket.card_status.helpers.running === 1 ? "" : "s"} running`
+            : `${ticket.card_status.helpers.total} helper${ticket.card_status.helpers.total === 1 ? "" : "s"}`}
+          {ticket.card_status.helpers.latest ? ` · ${ticket.card_status.helpers.latest}` : ""}
+        </span>
+      )}
       <TicketCardStall
         ticketId={ticket.id}
         status={ticket.card_status}

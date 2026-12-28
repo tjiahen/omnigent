@@ -1556,3 +1556,19 @@ it("bounds working labels and keeps stalled agents and accessible names consiste
   view.rerender(tree());
   expect(screen.queryByText("working")).toBeNull();
 });
+
+it("shows task-slip helpers running on the board card", () => {
+  stubNetwork();
+  const ticket = cardWith(null);
+  ticket.card_status!.helpers = {
+    total: 2,
+    running: 1,
+    waiting: 0,
+    done: 1,
+    latest: "Tests running",
+  };
+  renderCard(ticket);
+  expect(screen.getByTestId("factory-card-helpers")).toHaveTextContent(
+    "1 helper running · Tests running",
+  );
+});

@@ -691,6 +691,11 @@ class FactoryNotifications:
         caller's.
         """
         self._enabled = turn_end_enabled
+        self._stops = [
+            self._runtime.on_turn_end(
+                self._task_slip_turn_end, enabled=lambda: True, eligible=turn_end_enabled
+            )
+        ]
         self._stop_when_closed = stop_when_closed
         if self._owned_projects is not None:
             # Local writes are already durable. Coalesce them into the next scheduled pass.
@@ -708,7 +713,7 @@ class FactoryNotifications:
         if self._owned_projects is not None:
             return
         self._loop = asyncio.get_running_loop()
-        self._stops = [
+        self._stops += [
             self._runtime.on_ticket_events(lambda _change: self.wake()),
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
@@ -1049,6 +1054,119 @@ class FactoryNotifications:
                 del self._poll_delivery_tasks[task]
                 task.cancel()
 
+    async def _task_slip_pass(self) -> None:
+        """Deliver pending task-slip wakes to parent sessions (flag-gated, no load off)."""
+        from omnigent.factory.task_slip import task_slip_enabled
+
+        if not task_slip_enabled():
+            return
+        service = self._runtime.task_slip_service()
+        # Lease expiry: new linked helper run, respawn server-side when
+        # available, else the run stays queued for Lead attach.
+        expired = await asyncio.to_thread(service.expire_leases)
+        if self._runtime.helper_spawn_available():
+            for slip in expired["requeued"]:
+                claimed = await asyncio.to_thread(
+                    service.claim_for_spawn, slip.project_id, slip.id
+                )
+                try:
+                    worker = await self._runtime.spawn_helper_session(claimed)
+                except Exception as exc:  # noqa: BLE001 - respawn failed: fail-with-result
+                    await asyncio.to_thread(
+                        service.fail_spawn,
+                        slip.project_id,
+                        slip.id,
+                        f"respawn failed: {type(exc).__name__}: {exc}",
+                    )
+                    continue
+                if worker is not None:
+                    await asyncio.to_thread(
+                        service.attach_worker, slip.project_id, slip.id, worker
+                    )
+                else:
+                    await asyncio.to_thread(service.release_claim, slip.project_id, slip.id)
+        # Redeliver delivered-but-unacked reports past the window (Lead
+        # crash mid-turn) and settle internal retried markers, so the
+        # pending-wake delivery below resends under the same stable id.
+        await asyncio.to_thread(service.prepare_wake_pass)
+        for slip in await asyncio.to_thread(service.pending_wakes):
+            parent = await asyncio.to_thread(
+                self._runtime.session_conversation, slip.parent_session_id
+            )
+            project = await asyncio.to_thread(self._runtime.project, slip.project_id)
+            if parent is None or project is None:
+                continue
+            text = (
+                f"[ticket {slip.task_id} stage {slip.stage_name} helper {slip.id}] "
+                f"report:\n{slip.result}"
+            )
+            delivered = await self._deliver(
+                parent,
+                text,
+                actor=TurnActor(project.user_id, level_cap=None),
+                stable_id=hashlib.sha256(f"task-slip:{slip.id}".encode()).hexdigest()[:32],
+                automatic="ticket_update",
+            )
+            _record_outcome("delivered" if delivered else "failed")
+            if delivered:
+                # Delivered, not acked: ack waits for Lead incorporation
+                # (its turn ends / next task action), so a Lead crash
+                # mid-turn redelivers after the window instead of losing it.
+                await asyncio.to_thread(service.mark_delivered, slip.project_id, slip.id)
+
+    def _task_slip_turn_end(self, end: Any) -> None:
+        """Turn-end completion: final assistant text reports to Lead.
+
+        Explicit helper_complete evidence already saved wins; complete_by_worker
+        only completes a still-running slip, so this is a no-op then.
+        """
+        from omnigent.factory.task_slip import task_slip_enabled
+
+        if not task_slip_enabled() or end.conversation.project_id is None:
+            return
+        try:
+            final_text = self._helper_final_text(end.conversation)
+            if final_text:
+                result = (
+                    final_text if end.status == "completed" else f"[{end.status}] {final_text}"
+                )
+            else:
+                result = f"helper turn ended: {end.status} (no final text)"
+            service = self._runtime.task_slip_service()
+            completed = service.complete_by_worker(
+                end.conversation.project_id, end.conversation.id, result[:8000]
+            )
+            if completed is None:
+                # Lead turn that received wakes ended: incorporation signal.
+                service.ack_delivered_for_parent(end.conversation.project_id, end.conversation.id)
+        except Exception:
+            _logger.exception("Task slip turn-end completion failed")
+
+    def _helper_final_text(self, conversation: Any) -> str:
+        store = self._runtime.conversation_store
+        if store is None:
+            return ""
+        page = store.list_items(
+            conversation.id,
+            limit=10,
+            order="desc",
+            type="message",
+            before_position=conversation.next_position,
+        )
+        for item in page.data:
+            data = item.data
+            if getattr(data, "role", None) != "assistant" or getattr(data, "is_meta", False):
+                continue
+            parts = [
+                str(block.get("text") or "")
+                for block in getattr(data, "content", [])
+                if isinstance(block, dict) and block.get("type") in ("output_text", "text")
+            ]
+            text = "\n".join(part for part in parts if part).strip()
+            if text:
+                return text
+        return ""
+
     async def run_pass(
         self, *, leased: bool = False, resolve: ResolveProjects | None = None
     ) -> bool:
@@ -1065,6 +1183,7 @@ class FactoryNotifications:
 
         :returns: Whether events are left that a later pass may deliver.
         """
+        await self._task_slip_pass()
         again = False
         exhausted: set[int] = set()
         self._pass_roles.clear()
@@ -2892,6 +3011,40 @@ class FactoryNotifications:
     def _person_comment(
         self, project: Project, ticket: Ticket, event: TicketEvent, decision: Decision
     ) -> _Plan:
+        # Ticket-as-task: a comment wakes the Lead parent, never the helper.
+        # Lead decides steer, spawn, or ignore (Muse: cannot reply to task).
+        from omnigent.factory.task_slip import task_slip_enabled
+
+        if task_slip_enabled():
+            lead_id = self._runtime.task_slip_service().lead_parent_for_ticket(
+                project.id, ticket.id
+            )
+            lead = self._runtime.project_session(project, lead_id) if lead_id is not None else None
+            if lead is not None and not self._runtime.task_slip_service().claim_comment_wake(
+                project.id, ticket.id, event.position
+            ):
+                # Reuse upstream routing evidence: a coalesced burst is a
+                # routine skip, not a missed role delivery or ticket notice.
+                decision.reason = "routine"
+                decision.message = "Ticket comment coalesced into Lead wake"
+                return _Plan([])
+            if lead is not None:
+                text = str(event.payload.get("text") or "")
+                return _Plan(
+                    [
+                        [
+                            _Delivery(
+                                lead,
+                                f"[ticket {ticket.id} comment] {text}\n"
+                                "You own this ticket. Decide: helper_steer a running "
+                                "helper, helper_spawn a new helper, or ignore. "
+                                "The comment was not sent to any helper. "
+                                "Check the ticket for latest comments; bursts coalesce.",
+                                False,
+                            )
+                        ]
+                    ]
+                )
         if self._resolve_sessions is None:
             roles = self._roles(project)
         else:

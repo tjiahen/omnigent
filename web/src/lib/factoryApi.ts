@@ -335,6 +335,14 @@ export interface TicketCardStatus {
   agents_total_capped: boolean | null;
   /** The stall clock the board scanner reads, or null when the card can't stall; older servers omit it. */
   stall?: { idle_since: number; after_s: number } | null;
+  /** Task-slip helpers on this ticket; present only when the flag is on. */
+  helpers?: {
+    total: number;
+    running: number;
+    waiting: number;
+    done: number;
+    latest: string;
+  } | null;
 }
 
 export interface Ticket {

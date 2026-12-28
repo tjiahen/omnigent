@@ -561,6 +561,8 @@ class FactoryRuntime:
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None
+        # App state for server-side helper spawn; set by configure_task_helpers.
+        self._task_helper_app: Any = None
         # Terminates the sandbox under a watcher's own automation host; refuses any other host.
         self.slack_manager_teardown: Callable[[ScheduledTask], None] | None = None
         self.slack_manager_session_problem: (
@@ -2432,6 +2434,41 @@ class FactoryRuntime:
         if refresh_gate:
             self.refresh_project_gate(project_id, project)
         return project
+
+    def task_slip_service(self) -> Any:
+        """Task-slip service over this runtime's storage (flag checked by callers)."""
+        from omnigent.factory.task_slip import SqlAlchemyTaskSlipStore, TaskSlipService
+
+        return self._store(
+            "task_slips",
+            lambda: TaskSlipService(SqlAlchemyTaskSlipStore(self._storage_location)),
+        )
+
+    def configure_task_helpers(self, app: Any) -> None:
+        """Remember the app so helper_spawn can create helper sessions server-side."""
+        self._task_helper_app = app
+
+    def helper_spawn_available(self) -> bool:
+        """Whether server-side helper spawn can be attempted (no queries)."""
+        from omnigent.factory.task_helpers import helper_spawn_available
+
+        return helper_spawn_available(self._task_helper_app)
+
+    async def spawn_helper_session(self, slip: Any) -> str | None:
+        """Create a child helper session for *slip*; see task_helpers."""
+        from omnigent.factory.task_helpers import spawn_helper_session
+
+        return await spawn_helper_session(self, self._task_helper_app, slip)
+
+    async def steer_helper_session(self, slip: Any, message: str) -> bool:
+        from omnigent.factory.task_helpers import steer_helper_session
+
+        return await steer_helper_session(self, self._task_helper_app, slip, message)
+
+    async def cancel_helper_session(self, slip: Any) -> bool:
+        from omnigent.factory.task_helpers import cancel_helper_session
+
+        return await cancel_helper_session(self._task_helper_app, slip)
 
     def projects(self, project_ids: Iterable[str]) -> dict[str, Project]:
         """Read distinct projects for any owner in one query."""
