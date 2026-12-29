@@ -543,9 +543,9 @@ class TaskAttemptService:
                 results.extend(
                     self._store.update(pid, mutate_book, allow_fit_fail=False, clock=lambda: ts)
                 )
-            except TaskAttemptError:
+            except Exception:
                 _logger.warning(
-                    "Skipping corrupt task-attempt book during sweep for project %s",
+                    "Skipping task-attempt sweep for project %s",
                     pid,
                     exc_info=True,
                 )
@@ -712,6 +712,10 @@ class TaskAttemptService:
                 a.assert_token(attempt_token, "bind_worker")
             elif a.status not in ACTIVE_STATUSES:
                 raise TaskAttemptError(f"cannot bind worker in status {a.status}")
+            if a.worker_session_id is not None and a.worker_session_id != worker_session_id:
+                raise TaskAttemptError(
+                    f"attempt {a.id} already bound to worker {a.worker_session_id}"
+                )
             if a.status == "queued":
                 a.transition("running", now)
             a.worker_session_id, a.lease_expires_at, a.updated_at = (
@@ -825,10 +829,39 @@ class TaskAttemptService:
 
         return self._update_one(project_id, attempt_id, mutate, allow_fit_fail=False)
 
-    def ack(self, project_id: str, attempt_id: str) -> ExecutionAttempt:
+    def claim_wake(
+        self, project_id: str, attempt_id: str, wake_id: str
+    ) -> ExecutionAttempt | None:
+        """Atomically claim one pending wake generation for delivery, or return None."""
+        claimed: list[ExecutionAttempt] = []
+
+        def mutate(a: ExecutionAttempt, now: int) -> None:
+            if a.status == "wake_pending" and a.wake_id == wake_id:
+                a.transition("delivered", now)
+                a.delivered_at = now
+                claimed.append(a.model_copy(deep=True))
+
+        self._update_one(project_id, attempt_id, mutate, allow_fit_fail=False)
+        return claimed[0] if claimed else None
+
+    def release_wake_claim(self, project_id: str, attempt_id: str, wake_id: str) -> None:
+        """Return a claimed wake to pending after delivery failure."""
+
+        def mutate(a: ExecutionAttempt, now: int) -> None:
+            if a.status == "delivered" and a.wake_id == wake_id:
+                a.transition("wake_pending", now)
+                a.delivered_at = None
+
+        self._update_one(project_id, attempt_id, mutate, allow_fit_fail=False)
+
+    def ack(
+        self, project_id: str, attempt_id: str, *, parent_session_id: str | None = None
+    ) -> ExecutionAttempt:
         """Acknowledge a delivered wake into its terminal status (never fails ``fit()``)."""
 
         def mutate(a: ExecutionAttempt, now: int) -> None:
+            if parent_session_id is not None and a.parent_session_id != parent_session_id:
+                raise TaskAttemptError("Only the parent session may acknowledge this attempt")
             if a.status != "delivered" or a.final_status is None:
                 raise TaskAttemptError(f"cannot ack attempt in status {a.status}")
             a.transition(a.final_status, now)
@@ -893,9 +926,9 @@ class TaskAttemptService:
         for pid in self._store.list_project_ids(project_ids):
             try:
                 book = self._store.get_book(pid)
-            except TaskAttemptError:
+            except Exception:
                 _logger.warning(
-                    "Skipping corrupt task-attempt book while reading wakes for project %s",
+                    "Skipping task-attempt book while reading wakes for project %s",
                     pid,
                     exc_info=True,
                 )
@@ -922,25 +955,53 @@ class TaskAttemptService:
         return self._store.get_book(project_id).active_primary_for_ticket(ticket_id) is not None
 
     def list_attempts(
-        self, project_id: str, *, ticket_id: str | None = None
+        self,
+        project_id: str,
+        *,
+        ticket_id: str | None = None,
+        session_id: str | None = None,
     ) -> list[ExecutionAttempt]:
         book = self._store.get_book(project_id)
-        if ticket_id is not None:
-            return book.for_ticket(ticket_id)
-        return sorted(
-            book.attempts.values(), key=lambda a: (a.ticket_id, a.attempt_number, a.created_at)
+        attempts = (
+            book.for_ticket(ticket_id)
+            if ticket_id is not None
+            else sorted(
+                book.attempts.values(), key=lambda a: (a.ticket_id, a.attempt_number, a.created_at)
+            )
         )
+        if session_id is not None:
+            owned = {
+                a.id
+                for a in book.attempts.values()
+                if session_id in (a.parent_session_id, a.worker_session_id)
+            }
+            changed = True
+            while changed:
+                changed = False
+                for a in book.attempts.values():
+                    if a.id not in owned and a.parent_attempt_id in owned:
+                        owned.add(a.id)
+                        changed = True
+            attempts = [a for a in attempts if a.id in owned]
+        return attempts
 
-    def ticket_summary(self, project_id: str, ticket_id: str) -> dict[str, Any]:
-        """Read-only HTTP payload for a ticket's execution attempts."""
+    def ticket_summary(
+        self, project_id: str, ticket_id: str, *, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """Read-only payload for a ticket's execution attempts."""
         return {
             "ticket_id": ticket_id,
-            "attempts": [a.summary() for a in self.list_attempts(project_id, ticket_id=ticket_id)],
+            "attempts": [
+                a.summary()
+                for a in self.list_attempts(project_id, ticket_id=ticket_id, session_id=session_id)
+            ],
         }
 
-    def project_attempts_summary(self, project_id: str) -> dict[str, Any]:
-        """Read-only batch HTTP payload for Board cards (latest primary per ticket, no N+1)."""
-        attempts = self.list_attempts(project_id)
+    def project_attempts_summary(
+        self, project_id: str, *, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """Read-only batch payload for Board cards (latest primary per ticket, no N+1)."""
+        attempts = self.list_attempts(project_id, session_id=session_id)
         by_ticket: dict[str, ExecutionAttempt] = {}
         for a in attempts:
             cur = by_ticket.get(a.ticket_id)

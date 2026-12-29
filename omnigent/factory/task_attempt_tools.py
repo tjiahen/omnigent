@@ -422,13 +422,11 @@ async def _attempt_ack(call: _AttemptCall, arguments: BaseModel) -> dict[str, An
     service: TaskAttemptService = call.factory.task_attempts()
 
     def acknowledge() -> dict[str, Any]:
-        current = service.get_attempt(call.caller.project.id, arguments.attempt_id)
-        if current.parent_session_id != call.conversation.id:
-            raise OmnigentError(
-                "Only the parent session may acknowledge this attempt",
-                code=ErrorCode.FORBIDDEN,
-            )
-        return service.ack(call.caller.project.id, arguments.attempt_id).summary()
+        return service.ack(
+            call.caller.project.id,
+            arguments.attempt_id,
+            parent_session_id=call.conversation.id,
+        ).summary()
 
     return await to_thread_joined(acknowledge)
 
@@ -439,9 +437,16 @@ async def _attempt_list(call: _AttemptCall, arguments: BaseModel) -> dict[str, A
     service: TaskAttemptService = call.factory.task_attempts()
     if arguments.ticket_id is not None:
         return await to_thread_joined(
-            service.ticket_summary, call.caller.project.id, arguments.ticket_id
+            service.ticket_summary,
+            call.caller.project.id,
+            arguments.ticket_id,
+            session_id=call.conversation.id,
         )
-    return await to_thread_joined(service.project_attempts_summary, call.caller.project.id)
+    return await to_thread_joined(
+        service.project_attempts_summary,
+        call.caller.project.id,
+        session_id=call.conversation.id,
+    )
 
 
 ATTEMPT_TOOLS: tuple[_ToolSpec, ...] = (
@@ -672,11 +677,19 @@ async def run_task_attempt_dispatch_pass(
     if not task_attempts_enabled():
         return 0
     service: TaskAttemptService = runtime.task_attempts()
-    project_ids = await asyncio.to_thread(service._store.list_project_ids)
+    try:
+        project_ids = await asyncio.to_thread(service._store.list_project_ids)
+    except Exception:
+        _logger.warning("Task attempt project scan failed", exc_info=True)
+        return 0
     if not project_ids:
         return 0
     if resolve is not None:
-        owned = (await resolve(project_ids)).owned
+        try:
+            owned = (await resolve(project_ids)).owned
+        except Exception:
+            _logger.warning("Task attempt ownership resolve failed", exc_info=True)
+            return 0
         project_ids = [pid for pid in project_ids if pid in owned]
         if not project_ids:
             return 0
@@ -690,43 +703,81 @@ async def run_task_attempt_dispatch_pass(
             ) as project:
                 if project is None or not await asyncio.to_thread(runtime.project_active, project):
                     continue
-                expiry = await asyncio.to_thread(service.expire_leases, project_ids=[project_id])
-                if target_app is not None:
+                try:
+                    expiry = await asyncio.to_thread(
+                        service.expire_leases, project_ids=[project_id]
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Task attempt lease expiry failed for %s", project_id, exc_info=True
+                    )
+                    expiry = None
+                if expiry is not None and target_app is not None:
                     for expired_attempt in expiry.expired:
                         if expired_attempt.worker_session_id:
-                            await cancel_attempt_session(runtime, target_app, expired_attempt)
-                await asyncio.to_thread(service.requeue_stale_unacked, project_ids=[project_id])
+                            try:
+                                await cancel_attempt_session(runtime, target_app, expired_attempt)
+                            except Exception:
+                                _logger.warning(
+                                    "Expired attempt interrupt failed for %s",
+                                    expired_attempt.id,
+                                    exc_info=True,
+                                )
+                try:
+                    await asyncio.to_thread(
+                        service.requeue_stale_unacked, project_ids=[project_id]
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Task attempt stale wake requeue failed for %s",
+                        project_id,
+                        exc_info=True,
+                    )
                 wakes = await asyncio.to_thread(service.pending_wakes, project_ids=[project_id])
                 for attempt in wakes:
-                    parent = await asyncio.to_thread(
-                        runtime.session_conversation, attempt.parent_session_id
-                    )
-                    if parent is None or parent.project_id != attempt.project_id:
-                        continue
-                    actor_id = (
-                        await asyncio.to_thread(runtime.owner_of_session, parent)
-                        or project.user_id
-                    )
                     try:
-                        delivered = await deliver(
-                            parent,
-                            format_wake_message(attempt),
-                            actor=TurnActor(actor_id, level_cap=None),
-                            stable_id=attempt.wake_id,
-                            automatic="ticket_update",
+                        parent = await asyncio.to_thread(
+                            runtime.session_conversation, attempt.parent_session_id
                         )
+                        if parent is None or parent.project_id != attempt.project_id:
+                            continue
+                        actor_id = (
+                            await asyncio.to_thread(runtime.owner_of_session, parent)
+                            or project.user_id
+                        )
+                        claimed = await asyncio.to_thread(
+                            service.claim_wake, attempt.project_id, attempt.id, attempt.wake_id
+                        )
+                        if claimed is None:
+                            continue
+                        try:
+                            delivered = await deliver(
+                                parent,
+                                format_wake_message(claimed),
+                                actor=TurnActor(actor_id, level_cap=None),
+                                stable_id=claimed.wake_id,
+                                automatic="ticket_update",
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "Task attempt wake delivery failed for %s",
+                                attempt.id,
+                                exc_info=True,
+                            )
+                            delivered = False
+                        if delivered:
+                            delivered_count += 1
+                        else:
+                            await asyncio.to_thread(
+                                service.release_wake_claim,
+                                attempt.project_id,
+                                attempt.id,
+                                attempt.wake_id,
+                            )
                     except Exception:
                         _logger.warning(
-                            "Task attempt wake delivery failed for %s",
-                            attempt.id,
-                            exc_info=True,
+                            "Task attempt wake skipped for %s", attempt.id, exc_info=True
                         )
-                        continue
-                    if delivered:
-                        await asyncio.to_thread(
-                            service.mark_delivered, attempt.project_id, attempt.id
-                        )
-                        delivered_count += 1
         except (
             BackgroundScopeUnavailableError,
             EnvelopeCipherUnavailableError,
@@ -738,5 +789,9 @@ async def run_task_attempt_dispatch_pass(
                 "Skipped task-attempt dispatch for project %s (%s)",
                 project_id,
                 type(exc).__name__,
+            )
+        except Exception:
+            _logger.warning(
+                "Skipped task-attempt dispatch for project %s", project_id, exc_info=True
             )
     return delivered_count

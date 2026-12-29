@@ -1077,3 +1077,95 @@ def test_security_hardening_token_binding_parent_project_level_cap_and_fault_iso
     notif = FactoryNotifications(runtime, fake_deliver)
     # run_pass must catch and continue instead of raising RuntimeError.
     asyncio.run(notif.run_pass())
+
+
+def test_dispatch_isolates_poison_wake_and_stage_failures(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(TASK_ATTEMPTS_ENV_VAR, "1")
+    conversations: dict[str, Conversation] = {}
+    runtime, project_store = _make_runtime(db_uri, conversations=conversations)
+    project = _create_project(runtime, project_store)
+    stages = Stages.model_validate(project.config["factory"]["stages"])
+    service = runtime.task_attempts()
+    attempts = []
+    for name in ("lead-poison", "lead-good"):
+        lead = _make_conversation(project.id, session_id=name)
+        conversations[lead.id] = lead
+        attempt = service.start_attempt(
+            project.id, f"t-{name}", lead.id, stages, worker_session_id=f"w-{name}"
+        )
+        service.complete(project.id, attempt.id, "done", attempt_token=attempt.attempt_token)
+        attempts.append(attempt)
+
+    def _boom(**_kwargs: Any) -> Any:
+        raise RuntimeError("poison expiry")
+
+    monkeypatch.setattr(service, "expire_leases", _boom)
+    delivered: list[str] = []
+
+    async def fake_deliver(
+        session: Conversation, _text: str, *, actor: Any, stable_id: str, automatic: str
+    ) -> bool:
+        if session.id == "lead-poison":
+            raise RuntimeError("poison wake")
+        delivered.append(session.id)
+        return True
+
+    assert asyncio.run(run_task_attempt_dispatch_pass(runtime, fake_deliver)) == 1
+    assert delivered == ["lead-good"]
+    assert service.get_attempt(project.id, attempts[0].id).status == "wake_pending"
+    assert service.get_attempt(project.id, attempts[1].id).status == "delivered"
+
+
+def test_wake_claim_bind_and_parent_scope_races(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(TASK_ATTEMPTS_ENV_VAR, "1")
+    conversations: dict[str, Conversation] = {}
+    runtime, project_store = _make_runtime(db_uri, conversations=conversations)
+    project = _create_project(runtime, project_store)
+    lead = _make_conversation(project.id, session_id="lead-owner")
+    other = _make_conversation(project.id, session_id="lead-other")
+    conversations[lead.id] = lead
+    conversations[other.id] = other
+    stages = Stages.model_validate(project.config["factory"]["stages"])
+    service = runtime.task_attempts()
+    attempt = service.start_attempt(project.id, "t-race", lead.id, stages)
+    bound = service.bind_worker(
+        project.id, attempt.id, "worker-1", attempt_token=attempt.attempt_token
+    )
+    assert (
+        service.bind_worker(
+            project.id, attempt.id, "worker-1", attempt_token=attempt.attempt_token
+        ).worker_session_id
+        == "worker-1"
+    )
+    with pytest.raises(Exception, match="already bound"):
+        service.bind_worker(
+            project.id, attempt.id, "worker-2", attempt_token=attempt.attempt_token
+        )
+    helper = service.spawn_helper(
+        project.id, "t-race", "worker-1", stages, parent_attempt_id=attempt.id, brief="check"
+    )
+    assert {a.id for a in service.list_attempts(project.id, session_id=lead.id)} == {
+        attempt.id,
+        helper.id,
+    }
+    assert service.list_attempts(project.id, session_id=other.id) == []
+
+    service.complete(project.id, attempt.id, "done", attempt_token=bound.attempt_token)
+    claimed = service.claim_wake(project.id, attempt.id, attempt.wake_id)
+    assert claimed is not None and claimed.status == "delivered"
+    assert service.claim_wake(project.id, attempt.id, attempt.wake_id) is None
+    with pytest.raises(Exception, match="Only the parent"):
+        service.ack(project.id, attempt.id, parent_session_id=other.id)
+    # Parent turn end never acks a queued/delivered wake unseen.
+    handle_task_attempt_turn_end(runtime, SessionTurnEnd(lead, OWNER, "completed"))
+    assert service.get_attempt(project.id, attempt.id).status == "delivered"
+    assert service.ack(project.id, attempt.id, parent_session_id=lead.id).status == "completed"
+
+    async def fake_deliver(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("acked wake must not redeliver")
+
+    assert asyncio.run(run_task_attempt_dispatch_pass(runtime, fake_deliver)) == 0
