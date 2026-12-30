@@ -38,6 +38,7 @@ from omnigent.runtime.policies.builder import (
     _load_session_policy_specs,
     invalidate_session_policy_specs_cache,
 )
+from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 
 PROJECT = "a" * 32
@@ -707,3 +708,77 @@ def test_spawn_attempt_session_propagates_actor_user_id_and_level_cap(db_uri: st
     assert bound.worker_session_id == "3" * 32
     assert create_calls == [("editor-bob", 2)]
     assert deliver_users == ["editor-bob"]
+
+
+def test_spawn_attempt_session_forwards_model_and_effort_overrides(db_uri: str) -> None:
+    stages = _custom_stages()
+    service = TaskAttemptService(SqlAlchemyTaskAttemptStore(db_uri), lease_seconds=60)
+    captured_bodies: list[ProjectSessionCreateRequest] = []
+    next_id = [0]
+
+    async def capture_create(
+        request: object, user_id: str, body: ProjectSessionCreateRequest
+    ) -> object:
+        captured_bodies.append(body)
+        next_id[0] += 1
+        return SimpleNamespace(id=f"{next_id[0]:032x}")
+
+    async def ok_deliver(session_id: str, req: object) -> bool:
+        return True
+
+    deps = SpawnDependencies(
+        session_create=capture_create,  # type: ignore[arg-type]
+        turn_delivery=SimpleNamespace(deliver=ok_deliver),
+    )
+
+    # 1. Parent model_override + reasoning_effort take precedence over project.config defaults.
+    runtime_parent = SimpleNamespace(
+        session_conversation=lambda sid: SimpleNamespace(
+            id=sid,
+            agent_id="agent-1",
+            model_override="bedrock.claude-sonnet-4-6",
+            reasoning_effort="high",
+        ),
+        project=lambda pid: SimpleNamespace(
+            id=pid,
+            user_id="owner-alice",
+            config={"model": "other-model", "effort": "low"},
+        ),
+    )
+    att1 = service.start_attempt(PROJECT, "ticket-m1", "lead-1", stages)
+    asyncio.run(spawn_attempt_session(runtime_parent, deps, service, att1))
+    assert captured_bodies[-1].model_override == "bedrock.claude-sonnet-4-6"
+    assert captured_bodies[-1].reasoning_effort == "high"
+    assert {"model_override", "reasoning_effort"} <= captured_bodies[-1].model_fields_set
+
+    # 2. Falls back to project.config["model"] / ["effort"] when parent has no override.
+    runtime_project = SimpleNamespace(
+        session_conversation=lambda sid: SimpleNamespace(
+            id=sid, agent_id="agent-1", model_override=None, reasoning_effort=None
+        ),
+        project=lambda pid: SimpleNamespace(
+            id=pid,
+            user_id="owner-alice",
+            config={"model": "bedrock.claude-sonnet-4-6", "effort": "medium"},
+        ),
+    )
+    att2 = service.start_attempt(PROJECT, "ticket-m2", "lead-1", stages)
+    asyncio.run(spawn_attempt_session(runtime_project, deps, service, att2))
+    assert captured_bodies[-1].model_override == "bedrock.claude-sonnet-4-6"
+    assert captured_bodies[-1].reasoning_effort == "medium"
+
+    # 3. Omitted cleanly when unset (or blank) on both parent and project.
+    runtime_unset = SimpleNamespace(
+        session_conversation=lambda sid: SimpleNamespace(
+            id=sid, agent_id="agent-1", model_override="   ", reasoning_effort=""
+        ),
+        project=lambda pid: SimpleNamespace(
+            id=pid, user_id="owner-alice", config={"model": " ", "effort": ""}
+        ),
+    )
+    att3 = service.start_attempt(PROJECT, "ticket-m3", "lead-1", stages)
+    asyncio.run(spawn_attempt_session(runtime_unset, deps, service, att3))
+    assert captured_bodies[-1].model_override is None
+    assert captured_bodies[-1].reasoning_effort is None
+    assert "model_override" not in captured_bodies[-1].model_fields_set
+    assert "reasoning_effort" not in captured_bodies[-1].model_fields_set

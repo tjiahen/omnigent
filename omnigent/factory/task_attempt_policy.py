@@ -17,7 +17,7 @@ import hashlib
 import inspect
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -222,6 +222,28 @@ def build_attempt_prompt(attempt: ExecutionAttempt) -> str:
     return "\n".join(lines)
 
 
+def _non_empty_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _resolve_model_overrides(
+    parent: _ConversationRef, project: _ProjectRef
+) -> tuple[str | None, str | None]:
+    """Resolve model/effort for a spawned attempt: parent override first, then project defaults."""
+    raw_config = getattr(project, "config", None)
+    config = raw_config if isinstance(raw_config, Mapping) else {}
+    model_override = _non_empty_str(getattr(parent, "model_override", None)) or _non_empty_str(
+        config.get("model")
+    )
+    reasoning_effort = _non_empty_str(
+        getattr(parent, "reasoning_effort", None)
+    ) or _non_empty_str(config.get("effort"))
+    return model_override, reasoning_effort
+
+
 async def spawn_attempt_session(
     runtime: AttemptRuntimeProtocol,
     deps_or_app: object | None,
@@ -256,14 +278,18 @@ async def spawn_attempt_session(
     text = prompt_text if prompt_text is not None else build_attempt_prompt(attempt)
     role_tag = "worker" if attempt.depth == 0 else "helper"
     title_brief = (attempt.brief or attempt.stage_name or attempt.stage_id)[:48]
-    body = ProjectSessionCreateRequest.model_validate(
-        {
-            "agent_id": parent.agent_id,
-            "project_id": attempt.project_id,
-            "parent_session_id": attempt.parent_session_id,
-            "title": f"{role_tag} #{attempt.attempt_number}-{attempt.id[:6]}: {title_brief}",
-        }
-    )
+    create_payload: dict[str, object] = {
+        "agent_id": parent.agent_id,
+        "project_id": attempt.project_id,
+        "parent_session_id": attempt.parent_session_id,
+        "title": f"{role_tag} #{attempt.attempt_number}-{attempt.id[:6]}: {title_brief}",
+    }
+    model_override, reasoning_effort = _resolve_model_overrides(parent, project)
+    if model_override is not None:
+        create_payload["model_override"] = model_override
+    if reasoning_effort is not None:
+        create_payload["reasoning_effort"] = reasoning_effort
+    body = ProjectSessionCreateRequest.model_validate(create_payload)
     request = Request({"type": "http", "app": deps.app, "headers": [], "query_string": b""})
     session = (
         await deps.session_create(request, resolved_user_id, body, level_cap=level_cap)
