@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,6 +8,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { factoryKeys, type FactoryStage, type Ticket, type TicketEvent } from "@/lib/factoryApi";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import { ticketActivityOrderPreference } from "./ticketActivityOrder";
 
 const PROJECT_ID = "project-1";
 const TICKET_ID = "ticket-1";
@@ -55,7 +57,9 @@ function stubActivityServer(events: TicketEvent[], pageSize = 50) {
       if (url.pathname.endsWith("/events")) {
         const after = url.searchParams.get("after");
         const start = after ? Number(after) : 0;
-        const slice = events.slice(start, start + pageSize);
+        const ordered =
+          url.searchParams.get("newest_first") === "true" ? [...events].reverse() : events;
+        const slice = ordered.slice(start, start + pageSize);
         const next = start + pageSize < events.length ? String(start + pageSize) : null;
         return Response.json({ data: slice, next_cursor: next });
       }
@@ -108,11 +112,13 @@ function renderActivity({
   stages,
   firstUnreadPosition = null,
   initialEntry = `/?ticket=${TICKET_ID}`,
+  supportsNewestFirst = false,
 }: {
   events: TicketEvent[];
   stages?: readonly FactoryStage[];
   firstUnreadPosition?: number | null;
   initialEntry?: string;
+  supportsNewestFirst?: boolean;
 }) {
   stubActivityServer(events);
   const client = new QueryClient({
@@ -120,7 +126,9 @@ function renderActivity({
   });
   return render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={TEST_INFO}>
+      <CapabilitiesProvider
+        info={{ ...TEST_INFO, factory_ticket_events_newest_first: supportsNewestFirst }}
+      >
         <MemoryRouter initialEntries={[initialEntry]}>
           <FactoryTicketActivity
             projectId={PROJECT_ID}
@@ -138,6 +146,7 @@ function renderActivity({
 
 afterEach(() => {
   cleanup();
+  ticketActivityOrderPreference.write("oldest");
   vi.unstubAllGlobals();
 });
 
@@ -201,6 +210,35 @@ describe("FactoryTicketActivity system reminder folding", () => {
     const divider = screen.getByTestId("factory-ticket-unread-divider");
     expect(divider).toBeVisible();
     expect(divider.nextElementSibling).toHaveTextContent("2 automatic reminders");
+  });
+
+  it("orders expanded reminders and attempt results together around the unread divider", async () => {
+    const user = userEvent.setup();
+    renderActivity({
+      supportsNewestFirst: true,
+      firstUnreadPosition: 2,
+      events: [
+        attemptEvent(1, { kind: "attempt_completed" }),
+        stallReminder(2, "First reminder"),
+        stallReminder(3, "Second reminder"),
+        attemptEvent(4, {
+          kind: "attempt_failed",
+          status: "wake_pending",
+          result: "Lease expired",
+        }),
+      ],
+    });
+    const positions = () =>
+      screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition);
+    await user.click(await screen.findByRole("button", { name: "2 automatic reminders" }));
+    expect(positions()).toEqual(["1", "2", "3", "4"]);
+    await user.click(screen.getByRole("button", { name: "Sort activity: Oldest first" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Newest first" }));
+    expect(positions()).toEqual(["4", "3", "2", "1"]);
+    const divider = screen.getByTestId("factory-ticket-unread-divider");
+    expect(divider.previousElementSibling).toHaveTextContent("First reminder");
+    expect(divider.nextElementSibling).toHaveTextContent("All tests green.");
+    expect(screen.getByText("Failed")).toBeVisible();
   });
 
   it("auto-expands a collapsed system_reminders fold when deep-linked via ?event=<pos>", async () => {
