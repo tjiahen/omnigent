@@ -659,6 +659,7 @@ function FactoryTicketPanelBody({
   const renderAsk = (pendingSignOffs?: ReactNode, hasSignableApproval = false) =>
     ticket.ask ? (
       <FactoryTicketDecision
+        projectId={projectId}
         ask={ticket.ask}
         hasSignableApproval={hasSignableApproval}
         linkedPullRequests={linkedPullRequests}
