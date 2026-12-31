@@ -572,6 +572,9 @@ def test_lease_expiry_fences_expired_worker_and_corrupt_json_refuses_wipe(db_uri
     assert [e.id for e in summary.expired] == [att.id]
     assert summary.expired[0].status == "wake_pending"
     assert audit[-1].kind == "attempt_failed"
+    card = service.project_attempts_summary(PROJECT)["by_ticket"]["ticket-exp"]
+    assert card["status"] == "wake_pending"
+    assert card["final_status"] == "failed"
 
     # Expired attempt cannot write stale results or renew its lease.
     with pytest.raises(TaskAttemptError, match="stale or superseded"):

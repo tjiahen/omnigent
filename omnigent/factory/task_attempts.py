@@ -1015,6 +1015,9 @@ class TaskAttemptService:
             ):
                 by_ticket[a.ticket_id] = a
         return {
-            "by_ticket": {tid: att.summary() for tid, att in by_ticket.items()},
+            "by_ticket": {
+                tid: {**att.summary(), "final_status": att.final_status}
+                for tid, att in by_ticket.items()
+            },
             "attempts": [a.summary() for a in attempts],
         }

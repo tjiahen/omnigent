@@ -1666,6 +1666,12 @@ it("renders one quiet execution status line on TicketCard without exposing sessi
   };
   expect(formatAttemptCardStatus(runningAttempt)).toBe("working · attempt 2 · read-only");
   expect(formatAttemptCardStatus({ ...runningAttempt, status: "completed" })).toBeNull();
+  expect(
+    formatAttemptCardStatus({ ...runningAttempt, status: "wake_pending", final_status: "failed" }),
+  ).toBe("failed · attempt 2");
+  expect(
+    formatAttemptCardStatus({ ...runningAttempt, status: "delivered", final_status: "cancelled" }),
+  ).toBeNull();
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(

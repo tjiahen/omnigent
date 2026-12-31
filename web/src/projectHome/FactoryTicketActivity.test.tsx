@@ -229,7 +229,7 @@ describe("FactoryTicketActivity system reminder folding", () => {
     const events: TicketEvent[] = [
       ticketEvent(0, "created", {}),
       attemptEvent(1, {
-        kind: "completed",
+        kind: "attempt_completed",
         attempt_id: "att-2",
         attempt_number: 2,
         stage_id: "security",
@@ -244,29 +244,36 @@ describe("FactoryTicketActivity system reminder folding", () => {
         },
       }),
       attemptEvent(2, {
-        kind: "completed",
+        kind: "attempt_failed",
         attempt_id: "att-helper",
         attempt_number: 1,
         stage_id: "security",
         depth: 1,
-        status: "failed",
+        status: "wake_pending",
         access: "read",
         worker_session_id: "sess_helper_2222",
         result: "Security scan flagged outdated TLS cipher.",
         evidence: {},
       }),
-      stallReminder(3, "Stall ping 1"),
-      stallReminder(4, "Stall ping 2"),
+      attemptEvent(3, {
+        kind: "attempt_cancelled",
+        status: "wake_pending",
+        worker_session_id: null,
+        result: "Stopped by Lead.",
+      }),
+      stallReminder(4, "Stall ping 1"),
+      stallReminder(5, "Stall ping 2"),
     ];
 
     renderActivity({ events, stages: CUSTOM_STAGES });
 
     await screen.findByText("All 42 unit tests passed; ready for review.");
-    expect(screen.getAllByTestId("factory-ticket-attempt-event")).toHaveLength(2);
+    expect(screen.getAllByTestId("factory-ticket-attempt-event")).toHaveLength(3);
     expect(screen.getByText("Attempt #2")).toBeVisible();
     expect(screen.getByText("Helper · Attempt #1")).toBeVisible();
     expect(screen.getByText("Review ready")).toBeVisible();
     expect(screen.getByText("Failed")).toBeVisible();
+    expect(screen.getByText("Cancelled")).toBeVisible();
     expect(screen.getByText("read-only")).toBeVisible();
     expect(screen.getAllByText("Security Review")).toHaveLength(2);
     expect(screen.getByText("abc1234567")).toBeVisible();

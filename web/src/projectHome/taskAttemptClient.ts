@@ -1,11 +1,12 @@
 // Shared task-attempt wire types, feature-flag check, and board-card batch client.
 // Renders strictly from explicit fields (zero positional zipping or English string sniffing).
 
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
+import { readFactorySettings } from "./useFactoryProject";
 
 export type TaskAttemptStatus =
   | "queued"
@@ -28,6 +29,7 @@ export interface TaskAttemptSummary {
   id: string;
   attempt_number: number;
   status: TaskAttemptStatus;
+  final_status?: "completed" | "failed" | "cancelled" | null;
   access: "read" | "write";
 }
 
@@ -44,7 +46,8 @@ export const taskAttemptKeys = {
 export function useTaskAttemptsFeatureEnabled(projectId: string): boolean {
   const { data } = useQuery<SettingsWithTaskAttempts>({
     queryKey: factoryKeys.settings(projectId),
-    queryFn: skipToken,
+    queryFn: () => readFactorySettings(projectId),
+    enabled: false,
   });
   return data?.task_attempts_enabled === true;
 }
@@ -89,6 +92,8 @@ export function formatAttemptCardStatus(attempt: TaskAttemptSummary): string | n
       return `waiting · attempt ${attempt.attempt_number}${readSuffix}`;
     case "wake_pending":
     case "delivered":
+      if (attempt.final_status === "cancelled") return null;
+      if (attempt.final_status === "failed") return `failed · attempt ${attempt.attempt_number}`;
       return `review ready · attempt ${attempt.attempt_number}${readSuffix}`;
     case "failed":
       return `failed · attempt ${attempt.attempt_number}`;

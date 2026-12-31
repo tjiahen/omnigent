@@ -35,6 +35,11 @@ export function isTaskAttemptEvent(event: TicketEvent): boolean {
 export function parseTaskAttemptEvent(event: TicketEvent): TaskAttemptEventPayload | null {
   if (!isTaskAttemptEvent(event)) return null;
   const { payload } = event;
+  // The audit row records the outcome before the parent acknowledges the wake.
+  let status = payload.status as string;
+  if (payload.kind === "attempt_failed") status = "failed";
+  if (payload.kind === "attempt_cancelled" || payload.kind === "attempt_superseded")
+    status = "cancelled";
   const rawEvidence = payload.evidence;
   const evidence: TaskAttemptEvidence =
     typeof rawEvidence === "object" && rawEvidence !== null && !Array.isArray(rawEvidence)
@@ -46,7 +51,7 @@ export function parseTaskAttemptEvent(event: TicketEvent): TaskAttemptEventPaylo
     attempt_number: typeof payload.attempt_number === "number" ? payload.attempt_number : 1,
     stage_id: typeof payload.stage_id === "string" ? payload.stage_id : "",
     depth: typeof payload.depth === "number" ? payload.depth : 0,
-    status: payload.status as string,
+    status,
     access: payload.access === "read" || payload.access === "write" ? payload.access : undefined,
     worker_session_id:
       typeof payload.worker_session_id === "string" && payload.worker_session_id.trim()
@@ -180,10 +185,9 @@ export function groupTicketEvents(
       last.events.push(...entry.events);
     } else if (
       last !== undefined &&
-      ((entry.kind === "system_reminders" ||
+      (entry.kind === "system_reminders" ||
         (entry.kind === "single" && isSystemReminder(entry.event))) &&
-        (last.kind === "system_reminders" ||
-          (last.kind === "single" && isSystemReminder(last.event))))
+      (last.kind === "system_reminders" || (last.kind === "single" && isSystemReminder(last.event)))
     ) {
       const lastFirst = last.kind === "single" ? last.event : last.events[0];
       const entryEvents = entry.kind === "single" ? [entry.event] : entry.events;
