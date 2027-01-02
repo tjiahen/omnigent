@@ -207,6 +207,7 @@ def test_flag_off_has_zero_effect_and_tools_py_untouched(db_uri: str) -> None:
         lambda: (),
         beta_available=False,
         owner_handoffs_available=False,
+        creator=caller.is_owner,
     )
     assert "task_attempts_enabled" not in view
 
