@@ -385,6 +385,7 @@ export const TicketCard = memo(function TicketCard({
       </span>
       <span id={metadataId("status")} className="contents">
         <TicketCardStatusLine
+          ticketId={ticket.id}
           status={ticket.card_status}
           ask={ticket.ask}
           // The attention badge already names the question's audience on every pointer type.
@@ -487,6 +488,7 @@ function TicketCardLink({
     ticket.card_status,
     activityMark,
     ticket.ask,
+    ticket.id,
   );
   return (
     <Link

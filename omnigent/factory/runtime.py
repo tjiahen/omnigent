@@ -2472,6 +2472,19 @@ class FactoryRuntime:
         reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
         return reader.get_many(project_ids)
 
+    def task_attempts(self) -> Any:
+        """Task-attempt service over this runtime's storage (flag checked by callers)."""
+        from omnigent.factory.task_attempt_tools import record_attempt_audit_event
+        from omnigent.factory.task_attempts import SqlAlchemyTaskAttemptStore, TaskAttemptService
+
+        return self._store(
+            "task_attempts",
+            lambda: TaskAttemptService(
+                SqlAlchemyTaskAttemptStore(self._storage_location),
+                audit_hook=lambda event: record_attempt_audit_event(self, event),
+            ),
+        )
+
     @property
     def settings(self) -> SqlAlchemyFactorySettingsStore:
         return self._store(

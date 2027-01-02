@@ -13,12 +13,14 @@ import { fetchConversationsPage, fetchPinnedConversations } from "@/hooks/useCon
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
 import { wireListRow } from "@/test/sessionListWire";
 import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
+import * as identityModule from "@/lib/identity";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   CardStatusProvider,
   TicketCardStatusLine,
   TicketCardAgents,
 } from "./FactoryTicketCardStatus";
+import { formatAttemptCardStatus } from "./taskAttemptClient";
 import { TicketCard, TicketCards } from "./FactoryTicketCards";
 import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
 import { useSettingsHotkey } from "@/hooks/useSettingsHotkey";
@@ -1593,4 +1595,103 @@ it("bounds working labels and keeps stalled agents and accessible names consiste
   status.agents[2].last_update = nowSeconds() - 31 * 60;
   view.rerender(tree());
   expect(screen.queryByText("working")).toBeNull();
+});
+
+it("suppresses attempt execution line when a person wait is already shown by askNeedsViewer or waitChip", () => {
+  const client = new QueryClient();
+  const personWaitStatus: TicketCardStatus = {
+    observed_at: nowSeconds(),
+    wait: {
+      kind: "person",
+      reason: "question",
+      responders: ["viewer@example.com"],
+      raised_at: nowSeconds(),
+      until: null,
+    },
+    agents: [],
+    agents_total: 0,
+    agents_total_capped: false,
+    stall: null,
+  };
+  const runningAttempt = {
+    id: "att-1",
+    attempt_number: 2,
+    status: "running" as const,
+    access: "write" as const,
+  };
+
+  // Case 1: suppressed by waitChip="shown"
+  const view = render(
+    <QueryClientProvider client={client}>
+      <CardStatusProvider projectId="project" enabled visible={false}>
+        <TicketCardStatusLine
+          status={personWaitStatus}
+          ask={{ reason: "question", question: "Approve?", responders: ["other@example.com"] }}
+          waitChip="shown"
+          attempt={runningAttempt}
+        />
+      </CardStatusProvider>
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByTestId("factory-card-status")).toBeNull();
+  view.unmount();
+
+  // Case 2: suppressed by askNeedsViewer (viewer is a responder, even without waitChip)
+  const spy = vi.spyOn(identityModule, "getCurrentUserId").mockReturnValue("viewer@example.com");
+  try {
+    render(
+      <QueryClientProvider client={client}>
+        <CardStatusProvider projectId="project" enabled visible={false}>
+          <TicketCardStatusLine
+            status={personWaitStatus}
+            ask={{ reason: "question", question: "Approve?", responders: ["viewer@example.com"] }}
+            attempt={runningAttempt}
+          />
+        </CardStatusProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("factory-card-status")).toBeNull();
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("renders one quiet execution status line on TicketCard without exposing session IDs", () => {
+  const ticket = cardWith(null);
+  const runningAttempt = {
+    id: "att-2",
+    attempt_number: 2,
+    status: "running" as const,
+    access: "read" as const,
+  };
+  expect(formatAttemptCardStatus(runningAttempt)).toBe("working · attempt 2 · read-only");
+  expect(formatAttemptCardStatus({ ...runningAttempt, status: "completed" })).toBeNull();
+  expect(
+    formatAttemptCardStatus({ ...runningAttempt, status: "wake_pending", final_status: "failed" }),
+  ).toBe("failed · attempt 2");
+  expect(
+    formatAttemptCardStatus({ ...runningAttempt, status: "delivered", final_status: "cancelled" }),
+  ).toBeNull();
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <CardStatusProvider
+          projectId="project"
+          enabled
+          visible
+          attemptsByTicket={{ [ticket.id]: runningAttempt }}
+        >
+          <TicketCard ticket={ticket} unread={false} cancelled={false} selected={false} />
+        </CardStatusProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  expect(screen.getAllByTestId("factory-card-status")).toHaveLength(1);
+  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(
+    "working · attempt 2 · read-only",
+  );
+  expect(document.body.textContent).not.toContain("sess_never_show_on_card_9876");
 });

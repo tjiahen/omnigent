@@ -9,7 +9,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, CircleDashedIcon, HourglassIcon } from "lucide-react";
 import { AvatarStack } from "@/components/PresenceAvatars";
 import { RunningDot } from "@/components/RunningDot";
@@ -42,17 +42,26 @@ import {
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId, defaultAssigneeRoleId, personName } from "./factoryTicketLabels";
 import { useFactoryIdentities } from "./FactoryTicketRoles";
+import {
+  formatAttemptCardStatus,
+  listProjectTaskAttempts,
+  taskAttemptKeys,
+  useTaskAttemptsFeatureEnabled,
+  type TaskAttemptSummary,
+} from "./taskAttemptClient";
 import { useOwnerSettingsPush } from "./useTicketActivityPush";
 
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
 const STALL_MS = 30 * 60_000;
 const NO_WORKING_AGENTS = { stale: false, workingId: undefined };
+const EMPTY_ATTEMPTS_BY_TICKET: Readonly<Record<string, TaskAttemptSummary>> = {};
 const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
   projectId: "",
   canEdit: false,
+  attemptsByTicket: EMPTY_ATTEMPTS_BY_TICKET,
 });
 function createCardStatusClock(now: number) {
   const listeners = new Set<() => void>();
@@ -97,6 +106,7 @@ export function CardStatusProvider({
   canEdit = false,
   refreshSettings = false,
   watchSettings = false,
+  attemptsByTicket: providedAttemptsByTicket,
   children,
 }: {
   projectId: string;
@@ -108,11 +118,27 @@ export function CardStatusProvider({
   refreshSettings?: boolean;
   /** Owner only: keep the settings connection open so a pushed change re-reads settings. */
   watchSettings?: boolean;
+  /** Pre-supplied task-attempt summaries by ticket id (tests / SSR). */
+  attemptsByTicket?: Readonly<Record<string, TaskAttemptSummary>>;
   children: ReactNode;
 }) {
   const client = useQueryClient();
   useOwnerSettingsPush(projectId, watchSettings && visible);
   const [clock] = useState(() => createCardStatusClock(Date.now()));
+  const featureAttemptsEnabled = useTaskAttemptsFeatureEnabled(projectId);
+  const shouldFetchAttempts =
+    enabled && visible && providedAttemptsByTicket === undefined && featureAttemptsEnabled;
+  const attemptsQuery = useQuery({
+    queryKey: taskAttemptKeys.project(projectId),
+    queryFn: ({ signal }) => listProjectTaskAttempts(projectId, signal),
+    enabled: shouldFetchAttempts,
+    refetchInterval: shouldFetchAttempts ? REFRESH_MS : false,
+  });
+  const attemptsByTicket =
+    providedAttemptsByTicket ??
+    (shouldFetchAttempts
+      ? (attemptsQuery.data?.by_ticket ?? EMPTY_ATTEMPTS_BY_TICKET)
+      : EMPTY_ATTEMPTS_BY_TICKET);
   // The shell resolves identity; subscribing here adds no identity request when beta is off.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
   const refreshedAt = useRef(Date.now());
@@ -150,8 +176,8 @@ export function CardStatusProvider({
     };
   }, [client, projectId, enabled, visible, refreshSettings, clock]);
   const value = useMemo(
-    () => ({ enabled, viewerId, projectId, canEdit }),
-    [enabled, viewerId, projectId, canEdit],
+    () => ({ enabled, viewerId, projectId, canEdit, attemptsByTicket }),
+    [enabled, viewerId, projectId, canEdit, attemptsByTicket],
   );
   return (
     <CardStatusContext.Provider value={value}>
@@ -194,37 +220,60 @@ function isStale(status: TicketCardStatus, now: number): boolean {
   return now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
 }
 
-/** The card's wait, as one line; its sessions' activity is the corner mark. */
+/** The card's wait or active execution run, as one quiet line; session activity stays in the corner mark. */
 export function TicketCardStatusLine({
   status,
   ask,
   waitChip,
+  ticketId,
+  attempt,
 }: {
   status: TicketCardStatus | null | undefined;
   ask?: TicketAsk | null;
   /** The card's needs-human chip already names who it waits on: always, or on coarse pointers. */
   waitChip?: "shown" | "coarse";
+  /** Looks up the ticket's latest primary attempt from CardStatusProvider when `attempt` is omitted. */
+  ticketId?: string;
+  /** Explicit attempt override for callers and unit tests. */
+  attempt?: TaskAttemptSummary | null;
 }) {
-  const { enabled, viewerId } = useCardStatus();
+  const { enabled, viewerId, attemptsByTicket } = useCardStatus();
+  const resolvedAttempt =
+    attempt !== undefined ? attempt : ticketId ? (attemptsByTicket[ticketId] ?? null) : null;
+  const executionText = resolvedAttempt ? formatAttemptCardStatus(resolvedAttempt) : null;
   const personWait = status?.wait?.kind === "person";
-  const text = useCardClock((now) => {
+  const waitDisplayText = useCardClock((now) => {
     if (!enabled || !status?.wait) return null;
     // The card's hand mark already says the ticket waits on the viewer.
     if (personWait && (askNeedsViewer(ask, viewerId) || waitChip === "shown")) return null;
     const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
     return waitText(status.wait, serverNow, viewerId, ask);
   });
-  if (text === null) return null;
+  if (!enabled && attempt === undefined) return null;
+  if (enabled && status?.wait) {
+    if (waitDisplayText === null) return null;
+    return (
+      <span
+        data-testid="factory-card-status"
+        className={cn(
+          "flex min-w-0 items-center gap-2 text-xs text-muted-foreground",
+          personWait && waitChip === "coarse" && "pointer-coarse:hidden",
+        )}
+      >
+        <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate">
+          {waitDisplayText}
+        </span>
+      </span>
+    );
+  }
+  if (!executionText) return null;
   return (
     <span
       data-testid="factory-card-status"
-      className={cn(
-        "flex min-w-0 items-center gap-2 text-xs text-muted-foreground",
-        personWait && waitChip === "coarse" && "pointer-coarse:hidden",
-      )}
+      className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
     >
       <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate">
-        {text}
+        {executionText}
       </span>
     </span>
   );
@@ -548,8 +597,11 @@ export function useCardLinkMetadata(
   status: TicketCardStatus | null | undefined,
   activityMark: boolean,
   ask?: TicketAsk | null,
+  ticketId?: string,
 ): { title: string | undefined; statusParts: string[] } {
-  const { enabled, viewerId } = useCardStatus();
+  const { enabled, viewerId, attemptsByTicket } = useCardStatus();
+  const attempt = enabled && ticketId ? (attemptsByTicket[ticketId] ?? null) : null;
+  const execution = attempt ? formatAttemptCardStatus(attempt) : null;
   const select = useMemo(() => {
     const read = (now: number) => {
       const activity =
@@ -567,12 +619,15 @@ export function useCardLinkMetadata(
       const lines = [
         ownerId ? `Owner: ${personName(ownerId)}` : null,
         activity,
-        wait,
+        wait ?? execution,
         agents,
       ].filter(Boolean);
       const statusParts = [
         activity && "activity",
-        enabled && status?.wait && !(status.wait.kind === "person" && ask) && "status",
+        enabled &&
+          ((status?.wait && !(status.wait.kind === "person" && ask)) ||
+            (!status?.wait && execution !== null)) &&
+          "status",
         enabled && stalledFor(status, now) !== null && "stall",
         enabled && status?.agents_total != null && status.agents_total > 0 && "agents",
       ].filter((part): part is string => typeof part === "string");
@@ -584,7 +639,7 @@ export function useCardLinkMetadata(
       return () => value;
     }
     return read;
-  }, [enabled, viewerId, ownerId, status, activityMark, ask]);
+  }, [enabled, viewerId, ownerId, status, activityMark, ask, execution]);
   return useCardClock(
     select,
     (previous, next) =>

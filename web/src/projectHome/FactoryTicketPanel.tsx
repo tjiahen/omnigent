@@ -86,7 +86,7 @@ import {
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
-import { askCommentText } from "./factoryTicketEvents";
+import { askCommentText, isTaskAttemptEvent } from "./factoryTicketEvents";
 import {
   factoryTicketActivityOptions,
   getTrustedTicketActivityEvents,
@@ -95,6 +95,7 @@ import {
 import type { ActivityData } from "./ticketActivityPages";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
+import { useTaskAttemptsFeatureEnabled } from "./taskAttemptClient";
 import {
   TicketAssigneePicker,
   TicketLabelChips,
@@ -235,6 +236,8 @@ function FactoryTicketPanelBody({
   const identities = useFactoryIdentities(projectId);
   const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
   const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
+  const taskAttemptsEnabled = useTaskAttemptsFeatureEnabled(projectId);
+  const tuckRolesInDebug = taskAttemptsEnabled || loadedEvents.some(isTaskAttemptEvent);
   const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
     null,
   );
@@ -590,15 +593,37 @@ function FactoryTicketPanelBody({
         </dl>
       </section>
       <div className="w-full empty:hidden">
-        <FactoryTicketRoles
-          projectId={projectId}
-          ticketId={ticketId}
-          labels={ticket.labels}
-          ask={ticket.ask}
-          viewerId={viewerId}
-          returnFocusSessionId={returnFocusSessionId}
-          onFocusReturned={onFocusReturned}
-        />
+        {tuckRolesInDebug ? (
+          <details
+            data-testid="factory-ticket-roles-debug"
+            className="text-xs text-muted-foreground"
+          >
+            <summary className="cursor-pointer select-none py-1 hover:text-foreground">
+              Session details (debug)
+            </summary>
+            <div className="mt-2">
+              <FactoryTicketRoles
+                projectId={projectId}
+                ticketId={ticketId}
+                labels={ticket.labels}
+                ask={ticket.ask}
+                viewerId={viewerId}
+                returnFocusSessionId={returnFocusSessionId}
+                onFocusReturned={onFocusReturned}
+              />
+            </div>
+          </details>
+        ) : (
+          <FactoryTicketRoles
+            projectId={projectId}
+            ticketId={ticketId}
+            labels={ticket.labels}
+            ask={ticket.ask}
+            viewerId={viewerId}
+            returnFocusSessionId={returnFocusSessionId}
+            onFocusReturned={onFocusReturned}
+          />
+        )}
       </div>
       <div className="w-full empty:hidden">
         <FactoryTicketPullRequests
@@ -803,6 +828,7 @@ function FactoryTicketPanelBody({
             projectId={projectId}
             ticketId={ticketId}
             openedAt={opening.at}
+            stages={stages}
             lastPosition={ticket.last_position}
             paused={activityPaused}
             viewerId={viewerId}
@@ -1146,6 +1172,7 @@ function TicketActivity({
   projectId,
   ticketId,
   openedAt,
+  stages,
   lastPosition,
   paused,
   viewerId,
@@ -1155,6 +1182,7 @@ function TicketActivity({
   projectId: string;
   ticketId: string;
   openedAt: number;
+  stages?: readonly FactoryStage[];
   lastPosition: number;
   paused: boolean;
   viewerId: string | null;
@@ -1167,6 +1195,7 @@ function TicketActivity({
       projectId={projectId}
       ticketId={ticketId}
       openedAt={openedAt}
+      stages={stages}
       lastPosition={lastPosition}
       firstUnreadPosition={firstUnreadPosition}
       viewerId={viewerId}

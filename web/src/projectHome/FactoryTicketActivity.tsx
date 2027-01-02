@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { ArrowUpDownIcon, BotIcon } from "lucide-react";
+import { ArrowUpDownIcon, BotIcon, ExternalLinkIcon, GitCommitHorizontalIcon } from "lucide-react";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,6 +25,7 @@ import { useNow } from "@/hooks/useNow";
 import {
   factoryKeys,
   markTicketSeen,
+  type FactoryStage,
   type TicketReadPages,
   type TicketSeenAcknowledgements,
   type ProjectIdentity,
@@ -32,7 +33,9 @@ import {
   type TicketLabel,
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
-import { useSearchParams } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
+import { getSessionSharePath } from "@/lib/shareLink";
+import { cn } from "@/lib/utils";
 import { relativeTime } from "@/lib/relativeTime";
 import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -50,10 +53,17 @@ import {
   eventSummary,
   eventTag,
   groupTicketEvents,
-  isAgentNote,
   labelsBeforeChanges,
+  parseTaskAttemptEvent,
   ticketEventFoldKeys,
+  type TaskAttemptEventPayload,
+  type TicketEventGroup,
 } from "./factoryTicketEvents";
+import {
+  TASK_ATTEMPT_STATUS_META,
+  type TaskAttemptEvidence,
+  type TaskAttemptStatus,
+} from "./taskAttemptClient";
 import { apiRoleId, personLabel, personName } from "./factoryTicketLabels";
 import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
@@ -78,9 +88,20 @@ function sameEntries<Value>(left: ReadonlyMap<string, Value>, right: ReadonlyMap
   return left.size === right.size && [...left].every(([key, value]) => right.get(key) === value);
 }
 
-function groupTimelineEvent(group: TicketEvent | TicketEvent[]): TicketEvent {
-  if (!Array.isArray(group)) return group;
-  return isAgentNote(group[0]) ? group[0] : group[group.length - 1];
+function groupTimelineEvent(group: TicketEventGroup): TicketEvent {
+  switch (group.kind) {
+    case "single":
+      return group.event;
+    case "agent_notes":
+    case "system_reminders":
+      return group.events[0];
+    case "description_edits":
+      return group.events[group.events.length - 1];
+  }
+}
+
+function defaultFoldOpen(group: Exclude<TicketEventGroup, { kind: "single" }>): boolean {
+  return group.kind === "agent_notes";
 }
 
 function scrollTop(scroller: HTMLElement | Window): number {
@@ -141,6 +162,7 @@ export function FactoryTicketActivity({
   projectId,
   ticketId,
   openedAt,
+  stages,
   lastPosition,
   firstUnreadPosition,
   viewerId = null,
@@ -150,6 +172,8 @@ export function FactoryTicketActivity({
   projectId: string;
   ticketId: string;
   openedAt?: number;
+  /** Project stages, used to display custom stage names on inline task-attempt rows. */
+  stages?: readonly FactoryStage[];
   lastPosition?: number;
   firstUnreadPosition: number | null;
   viewerId?: string | null;
@@ -215,10 +239,10 @@ export function FactoryTicketActivity({
   const nextOpenFolds = useMemo(() => {
     const next = new Map(openFolds);
     for (const group of grouped) {
-      if (!Array.isArray(group)) continue;
+      if (group.kind === "single") continue;
       let hasSaved = false;
       let open = false;
-      for (const entry of group) {
+      for (const entry of group.events) {
         const saved = openFolds.get(entry.id);
         if (saved !== undefined) {
           hasSaved = true;
@@ -226,7 +250,7 @@ export function FactoryTicketActivity({
         }
       }
       if (hasSaved) {
-        for (const entry of group) next.set(entry.id, open);
+        for (const entry of group.events) next.set(entry.id, open);
       }
     }
     return next;
@@ -244,15 +268,17 @@ export function FactoryTicketActivity({
     shownTarget === null
       ? undefined
       : grouped.find((group) =>
-          Array.isArray(group)
-            ? group.some((entry) => entry.position === shownTarget)
-            : group.position === shownTarget,
+          group.kind === "single"
+            ? group.event.position === shownTarget
+            : group.events.some((entry) => entry.position === shownTarget),
         );
   const targetPlacement =
-    Array.isArray(targetGroup) &&
-    !isAgentNote(targetGroup[0]) &&
+    targetGroup?.kind === "description_edits" &&
     groupTimelineEvent(targetGroup).position !== shownTarget
-      ? JSON.stringify(["nested", nextFoldKeys.get(targetGroup[0].id) ?? targetGroup[0].id])
+      ? JSON.stringify([
+          "nested",
+          nextFoldKeys.get(targetGroup.events[0].id) ?? targetGroup.events[0].id,
+        ])
       : targetGroup
         ? "summary"
         : null;
@@ -271,10 +297,12 @@ export function FactoryTicketActivity({
     followed.placement !== targetPlacement
   ) {
     setFollowed({ ticketId, target, placement: targetPlacement });
-    if (Array.isArray(targetGroup)) {
-      const notes = isAgentNote(targetGroup[0]);
-      const open = nextOpenFolds.get(targetGroup[0].id) ?? notes;
-      if (!open && (notes || targetPlacement !== "summary")) setFoldOpen(targetGroup, true);
+    if (targetGroup && targetGroup.kind !== "single") {
+      const open = nextOpenFolds.get(targetGroup.events[0].id) ?? defaultFoldOpen(targetGroup);
+      const expandableRun =
+        targetGroup.kind === "agent_notes" || targetGroup.kind === "system_reminders";
+      if (!open && (expandableRun || targetPlacement !== "summary"))
+        setFoldOpen(targetGroup.events, true);
     }
   }
   const programmaticScroll = useRef<ProgrammaticScroll | null>(null);
@@ -430,6 +458,7 @@ export function FactoryTicketActivity({
               projectId={projectId}
               key={rowKey}
               event={entry}
+              stages={stages}
               labelsBefore={labelsBefore.get(entry.id)}
               ask={askFor.get(entry.id)}
               roles={roles}
@@ -441,11 +470,11 @@ export function FactoryTicketActivity({
               {...overrides}
             />
           );
-          const firstEvent = Array.isArray(group) ? group[0] : group;
+          const firstEvent = group.kind === "single" ? group.event : group.events[0];
           const timelineEvent = groupTimelineEvent(group);
           const groupKey = nextFoldKeys.get(firstEvent.id) ?? firstEvent.id;
           const open =
-            Array.isArray(group) && (nextOpenFolds.get(firstEvent.id) ?? isAgentNote(firstEvent));
+            group.kind !== "single" && (nextOpenFolds.get(firstEvent.id) ?? defaultFoldOpen(group));
           const divider = (
             <FactoryTicketUnreadDivider
               key={`divider:${groupKey}`}
@@ -458,27 +487,47 @@ export function FactoryTicketActivity({
           const rows: ReactNode[] = newestFirst ? [] : [divider];
           const inOrder = <Item,>(items: readonly Item[]) =>
             newestFirst ? [...items].reverse() : items;
-          if (Array.isArray(group)) {
-            if (isAgentNote(firstEvent)) {
+          switch (group.kind) {
+            case "agent_notes":
               rows.push(
                 <AgentNotesFold
                   key={`group:${groupKey}`}
-                  notes={group}
+                  notes={group.events}
                   open={open}
-                  onOpenChange={(nextOpen) => setFoldOpen(group, nextOpen)}
+                  onOpenChange={(nextOpen) => setFoldOpen(group.events, nextOpen)}
                 />,
               );
               if (open) {
                 rows.push(
-                  ...inOrder(group).map((note) => renderEntry(note, undefined, `note:${note.id}`)),
+                  ...inOrder(group.events).map((note) =>
+                    renderEntry(note, undefined, `note:${note.id}`),
+                  ),
                 );
               }
-            } else {
+              break;
+            case "system_reminders":
+              rows.push(
+                <SystemRemindersFold
+                  key={`group:${groupKey}`}
+                  reminders={group.events}
+                  open={open}
+                  onOpenChange={(nextOpen) => setFoldOpen(group.events, nextOpen)}
+                />,
+              );
+              if (open) {
+                rows.push(
+                  ...inOrder(group.events).map((reminder) =>
+                    renderEntry(reminder, undefined, `reminder:${reminder.id}`),
+                  ),
+                );
+              }
+              break;
+            case "description_edits":
               rows.push(
                 renderEntry(
                   timelineEvent,
                   {
-                    summary: `edited the description ${group.length} times`,
+                    summary: `edited the description ${group.events.length} times`,
                     updatedAt: timelineEvent.created_at,
                     since: firstEvent.created_at,
                     children: (
@@ -489,13 +538,13 @@ export function FactoryTicketActivity({
                           size="sm"
                           className="h-auto self-start px-0 text-sm text-muted-foreground"
                           aria-expanded={open}
-                          onClick={() => setFoldOpen(group, !open)}
+                          onClick={() => setFoldOpen(group.events, !open)}
                         >
                           {open ? "Hide description edits" : "Show description edits"}
                         </Button>
                         {open && (
                           <ol className="flex flex-col gap-3">
-                            {inOrder(group.slice(0, -1)).map((entry) => renderEntry(entry))}
+                            {inOrder(group.events.slice(0, -1)).map((entry) => renderEntry(entry))}
                           </ol>
                         )}
                       </>
@@ -504,9 +553,10 @@ export function FactoryTicketActivity({
                   `group:${groupKey}`,
                 ),
               );
-            }
-          } else {
-            rows.push(renderEntry(group, undefined, `group:${groupKey}`));
+              break;
+            case "single":
+              rows.push(renderEntry(group.event, undefined, `group:${groupKey}`));
+              break;
           }
           if (newestFirst) rows.push(divider);
           return rows;
@@ -570,9 +620,121 @@ function ActivityTimestamp({ updatedAt, since }: { updatedAt: number; since?: nu
   );
 }
 
+function safeHttpUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function AttemptEvidenceRow({ evidence }: { evidence: TaskAttemptEvidence }) {
+  const commitSha =
+    typeof evidence.commit_sha === "string" && evidence.commit_sha.trim()
+      ? evidence.commit_sha.trim()
+      : null;
+  const mrUrl = safeHttpUrl(evidence.mr_url);
+  const testSummary =
+    typeof evidence.test_summary === "string" && evidence.test_summary.trim()
+      ? evidence.test_summary.trim()
+      : null;
+  if (!commitSha && !mrUrl && !testSummary) return null;
+  return (
+    <div
+      data-testid="factory-ticket-attempt-evidence"
+      className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+    >
+      {commitSha && (
+        <span className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 font-mono text-foreground">
+          <GitCommitHorizontalIcon aria-hidden className="size-3.5 text-muted-foreground" />
+          <span title={commitSha}>{commitSha.slice(0, 10)}</span>
+        </span>
+      )}
+      {mrUrl && (
+        <a
+          href={mrUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={mrUrl}
+          className="inline-flex items-center gap-1 rounded-md border bg-background px-1.5 py-0.5 text-foreground hover:underline"
+        >
+          MR / PR
+          <ExternalLinkIcon aria-hidden className="size-3 text-muted-foreground" />
+        </a>
+      )}
+      {testSummary && <span className="min-w-0 break-words">{testSummary}</span>}
+    </div>
+  );
+}
+
+function InlineTaskAttemptBody({
+  attempt,
+  stageName,
+  timestamp,
+}: {
+  attempt: TaskAttemptEventPayload;
+  stageName: string | null;
+  timestamp: ReactNode;
+}) {
+  const meta =
+    attempt.status in TASK_ATTEMPT_STATUS_META
+      ? TASK_ATTEMPT_STATUS_META[attempt.status as TaskAttemptStatus]
+      : { label: attempt.status, badgeVariant: "outline" as const };
+  const label =
+    attempt.depth === 1
+      ? `Helper · Attempt #${attempt.attempt_number}`
+      : `Attempt #${attempt.attempt_number}`;
+  return (
+    <div
+      data-testid="factory-ticket-attempt-event"
+      className="flex min-w-0 flex-1 flex-col gap-1.5"
+    >
+      <div className="flex items-start justify-between gap-3 text-muted-foreground">
+        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="font-medium text-foreground tabular-nums">{label}</span>
+          <Badge variant={meta.badgeVariant}>{meta.label}</Badge>
+          {stageName && <Badge variant="outline">{stageName}</Badge>}
+          {attempt.access === "read" && <Badge variant="outline">read-only</Badge>}
+        </span>
+        {timestamp}
+      </div>
+      {attempt.result && (
+        <p
+          data-testid="factory-ticket-attempt-result"
+          className={cn(
+            "text-sm whitespace-pre-wrap break-words",
+            attempt.status === "failed" ? "text-destructive" : "text-foreground",
+          )}
+        >
+          {attempt.result}
+        </p>
+      )}
+      <AttemptEvidenceRow evidence={attempt.evidence} />
+      {attempt.worker_session_id && (
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer select-none hover:text-foreground">
+            Debug session
+          </summary>
+          <div className="mt-1 pl-3">
+            <Link
+              to={getSessionSharePath(attempt.worker_session_id)}
+              className="font-mono text-xs text-foreground underline underline-offset-2"
+            >
+              {attempt.worker_session_id}
+            </Link>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function ActivityEntry({
   projectId,
   event,
+  stages,
   labelsBefore,
   ask,
   roles,
@@ -588,6 +750,7 @@ function ActivityEntry({
 }: {
   projectId: string;
   event: TicketEvent;
+  stages?: readonly FactoryStage[];
   labelsBefore: readonly TicketLabel[] | undefined;
   /** The ask a question comment raised, which words its entry. */
   ask?: TicketEvent;
@@ -602,12 +765,16 @@ function ActivityEntry({
   since?: number;
   children?: ReactNode;
 }) {
-  const body = eventBody(event);
+  const attempt = parseTaskAttemptEvent(event);
+  const body = attempt ? null : eventBody(event);
   const tag = eventTag(event);
   const actor = useEntryActor(event, roles, viewerId);
   const onBehalfOf =
     event.session_id && event.user_id ? personLabel(event.user_id, viewerId) : null;
   const personMentions = useMemo(() => payloadPersonMentions(event.payload), [event.payload]);
+  const stageName = attempt?.stage_id
+    ? (stages?.find((stage) => stage.id === attempt.stage_id)?.name ?? attempt.stage_id)
+    : null;
   return (
     <li
       data-testid="factory-ticket-event"
@@ -627,46 +794,54 @@ function ActivityEntry({
           </span>
         )}
       </span>
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex items-start justify-between gap-3 text-muted-foreground">
-          <span className="min-w-0 wrap-anywhere">
-            <span
-              className="text-foreground"
-              title={onBehalfOf ? `${actor.name}, on behalf of ${onBehalfOf}` : actor.title}
-            >
-              {actor.name}
-              {onBehalfOf && <span className="sr-only">, on behalf of {onBehalfOf}</span>}
-            </span>{" "}
-            {summary ?? (ask ? eventSummary(ask) : eventSummary(event, labelsBefore))}
-            {tag && (
-              <>
-                {" "}
-                <Badge variant="secondary" className="align-middle">
-                  {tag}
-                </Badge>
-              </>
+      {attempt ? (
+        <InlineTaskAttemptBody
+          attempt={attempt}
+          stageName={stageName}
+          timestamp={<ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />}
+        />
+      ) : (
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex items-start justify-between gap-3 text-muted-foreground">
+            <span className="min-w-0 wrap-anywhere">
+              <span
+                className="text-foreground"
+                title={onBehalfOf ? `${actor.name}, on behalf of ${onBehalfOf}` : actor.title}
+              >
+                {actor.name}
+                {onBehalfOf && <span className="sr-only">, on behalf of {onBehalfOf}</span>}
+              </span>{" "}
+              {summary ?? (ask ? eventSummary(ask) : eventSummary(event, labelsBefore))}
+              {tag && (
+                <>
+                  {" "}
+                  <Badge variant="secondary" className="align-middle">
+                    {tag}
+                  </Badge>
+                </>
+              )}
+            </span>
+            <ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />
+          </div>
+          <ActivityMediaOpensViewer.Provider value={true}>
+            {children}
+            {event.kind === "output" && (
+              <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
             )}
-          </span>
-          <ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />
+            {body !== null && (
+              <FoldedTicketMarkdown
+                sessionId={fileSessionId}
+                projectId={projectId}
+                linkedPullRequests={linkedPullRequests}
+                personMentions={personMentions}
+                roleMentions={body.includes("@") ? roleMentions : undefined}
+              >
+                {body}
+              </FoldedTicketMarkdown>
+            )}
+          </ActivityMediaOpensViewer.Provider>
         </div>
-        <ActivityMediaOpensViewer.Provider value={true}>
-          {children}
-          {event.kind === "output" && (
-            <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
-          )}
-          {body !== null && (
-            <FoldedTicketMarkdown
-              sessionId={fileSessionId}
-              projectId={projectId}
-              linkedPullRequests={linkedPullRequests}
-              personMentions={personMentions}
-              roleMentions={body.includes("@") ? roleMentions : undefined}
-            >
-              {body}
-            </FoldedTicketMarkdown>
-          )}
-        </ActivityMediaOpensViewer.Provider>
-      </div>
+      )}
     </li>
   );
 }
@@ -682,6 +857,36 @@ function AgentNotesFold({
   onOpenChange: (open: boolean) => void;
 }) {
   const label = `${notes.length} agent ${notes.length === 1 ? "note" : "notes"}`;
+  return (
+    <li className="relative flex items-center gap-3 text-muted-foreground">
+      <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">
+        <BotIcon aria-hidden className="size-3.5" />
+      </span>
+      <Button
+        type="button"
+        variant="link"
+        size="sm"
+        className="h-auto px-0 text-sm text-muted-foreground hover:text-foreground"
+        aria-expanded={open}
+        onClick={() => onOpenChange(!open)}
+      >
+        {open ? `Hide ${label}` : label}
+      </Button>
+    </li>
+  );
+}
+
+/** The control for a collapsed run of consecutive automatic system reminders. */
+function SystemRemindersFold({
+  reminders,
+  open,
+  onOpenChange,
+}: {
+  reminders: TicketEvent[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const label = `${reminders.length} automatic ${reminders.length === 1 ? "reminder" : "reminders"}`;
   return (
     <li className="relative flex items-center gap-3 text-muted-foreground">
       <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">

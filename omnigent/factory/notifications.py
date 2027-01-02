@@ -120,6 +120,7 @@ from omnigent.factory.responder import (
 )
 from omnigent.factory.signoffs import APPROVED_LABEL, label_values
 from omnigent.factory.stages import project_stages, review_stage
+from omnigent.factory.task_attempts import task_attempts_enabled
 from omnigent.factory.ticket_store import (
     AGENT_MENTIONS_KEY,
     BATCH_PAYLOAD_KEY,
@@ -741,6 +742,8 @@ class FactoryNotifications:
         self._enabled = turn_end_enabled
         self._stop_when_closed = stop_when_closed
         if self._owned_projects is not None:
+            if task_attempts_enabled():
+                self._subscribe()
             # Local writes are already durable. Coalesce them into the next scheduled pass.
             self._task = asyncio.create_task(
                 self._poll_projects(), name="factory-notifications", context=context
@@ -753,10 +756,21 @@ class FactoryNotifications:
 
     def _subscribe(self) -> None:
         """Wake the loop on local ticket events and turn ends; owned-project loops need neither."""
+        self._stops = []
+        if task_attempts_enabled():
+            from omnigent.factory.task_attempt_tools import handle_task_attempt_turn_end
+
+            self._stops.append(
+                self._runtime.on_turn_end(
+                    lambda end: handle_task_attempt_turn_end(self._runtime, end),
+                    enabled=task_attempts_enabled,
+                    eligible=lambda: self._enabled() and task_attempts_enabled(),
+                )
+            )
         if self._owned_projects is not None:
             return
         self._loop = asyncio.get_running_loop()
-        self._stops = [
+        self._stops += [
             self._runtime.on_ticket_events(lambda _change: self.wake()),
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
@@ -1137,6 +1151,20 @@ class FactoryNotifications:
                 if resolve is None:
                     resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
                 await self._drop_lost_projects(resolve)
+            if page_number == 0 and task_attempts_enabled():
+                from omnigent.factory.task_attempt_tools import run_task_attempt_dispatch_pass
+
+                try:
+                    await run_task_attempt_dispatch_pass(
+                        self._runtime,
+                        self._deliver,
+                        resolve=resolve,
+                        owner_scope=self._project_owner_scope,
+                    )
+                except Exception:
+                    _logger.exception(
+                        "Task attempt dispatch pass failed; continuing ticket outbox"
+                    )
             if leased and self._lease_until and self._monotonic() >= self._lease_until:
                 if not await asyncio.to_thread(self._take_lease):
                     return False
@@ -3311,6 +3339,11 @@ class FactoryNotifications:
     ) -> _Plan | int:
         """Hand a ticket moving into review to each listed reviewer, or pass an agent's
         comment on it between the first reviewer and the worker."""
+        if task_attempts_enabled():
+            from omnigent.factory.task_attempt_tools import should_suppress_review
+
+            if should_suppress_review(self._runtime, project, ticket, event, load_roles):
+                return NOTIFICATION_DIGEST_PENDING
         settings = factory_settings(project.config)
         stage = review_stage(settings, project_stages(settings))
         reviewer_ids = reviewer_identities(settings)

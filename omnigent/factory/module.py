@@ -193,6 +193,10 @@ def settings_view(
     # Read only for an opted-in project, so a project with Factory off shows no limit.
     if factory_turned_on(snapshot):
         view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)
+        from omnigent.factory.task_attempts import task_attempts_enabled
+
+        if task_attempts_enabled():
+            view["task_attempts_enabled"] = True
     return view
 
 
@@ -612,15 +616,23 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     from omnigent.factory.intake_routes import create_intake_router
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.session_defaults import create_session_defaults_router
+    from omnigent.factory.task_attempt_tools import (
+        TaskAttemptToolProvider,
+        bind_task_attempt_app,
+        create_task_attempt_router,
+    )
     from omnigent.factory.ticket_routes import create_ticket_router
     from omnigent.factory.ticket_updates import create_updates_router, install_settings_dispatch
 
     if app.state.factory is not None:
         # The process's one settings listener, registered once here rather than per socket.
         install_settings_dispatch(app.state)
+        bind_task_attempt_app(app.state.factory, app)
+        app.state.factory.register_tool_provider(TaskAttemptToolProvider(app.state.factory))
     if app.state.factory is not None and app.state.factory.may_be_enabled():
         app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_task_attempt_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_session_defaults_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_placement_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_board_read_router(access), prefix="/v1", tags=["factory"])
